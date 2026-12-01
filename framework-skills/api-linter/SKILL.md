@@ -93,7 +93,7 @@ Fires when a discovered definition file (`*.tool.ts`, `*.resource.ts`, `*.prompt
 
 Why this family exists: different MCP clients forward different surfaces of a tool response to the model. Claude Code reads `structuredContent` (from your handler's return value, typed by `output`). Claude Desktop reads `content[]` (from your `format()` function). Every field must be visible on both surfaces or one class of client sees less than another. The linter enforces this by synthesizing sample values where every leaf is a uniquely identifiable sentinel, calling `format()` on each sample, then verifying each sentinel (or its key name, for permissive types like booleans) appears in the rendered text.
 
-**How many samples.** `format()` runs `count(output)` times, where `count` is 1 for a leaf, the element's count for an array or record, the sum of its branches' counts for a union, and the largest child count for an object or tuple (a node past the [depth limit](#format-parity-depth-limit) counts 1). A schema with no union is checked against one sample. Sibling fields share samples rather than multiplying them: sample `i` gives each object field and tuple item its own sample `i mod count(child)`, and each union branch owns a consecutive run of indexes, so together the samples reach every branch of every union at any depth.
+**How many samples.** `format()` runs `count(output)` times, where `count` is 1 for a leaf, the element's count for an array or record, the sum of its branches' counts for a union, and the largest child count for an object or tuple (a node past the [depth limit](#format-parity-depth-limit) counts 1). A schema with no union is checked against one sample. Sibling fields share samples: sample `i` gives each object field and tuple item its own sample `i mod count(child)`, and each union branch owns a consecutive run of indexes, so together the samples reach every branch of every union at any depth.
 
 **How leaves are matched.** Two strategies, picked by leaf type:
 
@@ -134,7 +134,7 @@ format: (result) => {
 }
 ```
 
-A union nested *below* the root is fine — the walker samples every branch of it at least once. The constraint is the output root alone. Sibling fields share samples rather than combining, so a `format()` that renders a field only when a sibling union takes one particular branch is not checked against every pairing.
+A union nested *below* the root is fine — the walker samples every branch of it at least once. The constraint is the output root alone. Sibling fields share samples, so a `format()` that renders a field only when a sibling union takes one particular branch is not checked against every pairing.
 
 **Escape hatch:** if the output schema was over-typed for a genuinely dynamic upstream API (e.g., a third-party JSON blob whose shape you can't nail down), relax it:
 
