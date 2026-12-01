@@ -433,7 +433,7 @@ describe('validateDefinitions on a self-referential schema', () => {
 
 describe('checkSchemaSerializable', () => {
   it('returns null for a non-ZodObject (nothing to check at this call site)', () => {
-    expect(checkSchemaSerializable(z.string(), 'input', 'tool', 'x')).toBeNull();
+    expect(checkSchemaSerializable(z.string(), 'input', 'tool', 'x', 'input')).toBeNull();
   });
 
   it('returns null for a fully serializable object schema', () => {
@@ -443,6 +443,7 @@ describe('checkSchemaSerializable', () => {
         'input',
         'tool',
         'x',
+        'input',
       ),
     ).toBeNull();
   });
@@ -453,20 +454,80 @@ describe('checkSchemaSerializable', () => {
       'input',
       'tool',
       'x',
+      'input',
     );
     expect(diagnostic).toMatchObject({ rule: 'schema-serializable', severity: 'error' });
   });
 
   it('errors on z.date()', () => {
     expect(
-      checkSchemaSerializable(z.object({ when: z.date().describe('when') }), 'input', 'tool', 'x'),
+      checkSchemaSerializable(
+        z.object({ when: z.date().describe('when') }),
+        'input',
+        'tool',
+        'x',
+        'input',
+      ),
     ).toMatchObject({ rule: 'schema-serializable' });
   });
 
   it('errors on z.bigint()', () => {
     expect(
-      checkSchemaSerializable(z.object({ n: z.bigint().describe('n') }), 'output', 'tool', 'x'),
+      checkSchemaSerializable(
+        z.object({ n: z.bigint().describe('n') }),
+        'output',
+        'tool',
+        'x',
+        'output',
+      ),
     ).toMatchObject({ rule: 'schema-serializable', message: expect.stringContaining('output') });
+  });
+
+  describe('conversion side (#708)', () => {
+    const tags = z.object({
+      tags: z
+        .string()
+        .describe('Comma-separated tags')
+        .transform((s) => s.split(',')),
+    });
+
+    it('accepts a .transform() converted on the input side, which advertises its input type', () => {
+      expect(checkSchemaSerializable(tags, 'input', 'tool', 'x', 'input')).toBeNull();
+    });
+
+    it('rejects the same .transform() converted on the output side, naming z.transform()', () => {
+      const diagnostic = checkSchemaSerializable(tags, 'output', 'tool', 'x', 'output');
+      expect(diagnostic).toMatchObject({ rule: 'schema-serializable', severity: 'error' });
+      expect(diagnostic?.message).toContain('z.transform()');
+    });
+
+    it('rejects z.date(), z.custom(), and z.bigint() on either side', () => {
+      for (const [label, field] of [
+        ['z.date()', z.date()],
+        ['z.custom()', z.custom<unknown>()],
+        ['z.bigint()', z.bigint()],
+      ] as const) {
+        for (const io of ['input', 'output'] as const) {
+          expect(
+            checkSchemaSerializable(z.object({ v: field.describe('v') }), io, 'tool', 'x', io),
+            `${label} / ${io}`,
+          ).toMatchObject({ rule: 'schema-serializable' });
+        }
+      }
+    });
+
+    it('does not name z.transform() among the non-serializable types on the input side', () => {
+      const message =
+        checkSchemaSerializable(
+          z.object({ when: z.date().describe('when') }),
+          'args',
+          'prompt',
+          'x',
+          'input',
+        )?.message ?? '';
+      expect(message).toContain('z.date()');
+      expect(message).not.toContain('z.transform()');
+    });
   });
 });
 
@@ -486,6 +547,7 @@ describe('checkSchemaSatisfiable', () => {
         'input',
         'tool',
         'x',
+        'input',
       ),
     ).toEqual([]);
   });
@@ -496,6 +558,7 @@ describe('checkSchemaSatisfiable', () => {
       'input',
       'tool',
       'x',
+      'input',
     );
     expect(diagnostics).toHaveLength(1);
     expect(diagnostics[0]).toMatchObject({ rule: 'schema-unsatisfiable', severity: 'error' });
@@ -513,6 +576,7 @@ describe('checkSchemaSatisfiable', () => {
       'input',
       'tool',
       'x',
+      'input',
     );
     expect(diagnostics).toHaveLength(1);
     expect(diagnostics[0]?.message).toContain('input.priority');
@@ -525,6 +589,7 @@ describe('checkSchemaSatisfiable', () => {
         'output',
         'tool',
         'x',
+        'output',
       ),
     ).toHaveLength(1);
     expect(
@@ -533,6 +598,7 @@ describe('checkSchemaSatisfiable', () => {
         'output',
         'tool',
         'x',
+        'output',
       ),
     ).toHaveLength(1);
   });
@@ -551,6 +617,7 @@ describe('checkSchemaSatisfiable', () => {
       'output',
       'tool',
       'x',
+      'output',
     );
     expect(diagnostics).toHaveLength(1);
     expect(diagnostics[0]?.message).toContain('output.rows[].tag');
@@ -565,15 +632,37 @@ describe('checkSchemaSatisfiable', () => {
         'input',
         'tool',
         'x',
+        'input',
       ),
     ).toEqual([]);
   });
 
   it('stays silent for a non-object or non-serializable schema', () => {
-    expect(checkSchemaSatisfiable(z.string(), 'input', 'tool', 'x')).toEqual([]);
+    expect(checkSchemaSatisfiable(z.string(), 'input', 'tool', 'x', 'input')).toEqual([]);
     expect(
-      checkSchemaSatisfiable(z.object({ when: z.date().describe('w') }), 'input', 'tool', 'x'),
+      checkSchemaSatisfiable(
+        z.object({ when: z.date().describe('w') }),
+        'input',
+        'tool',
+        'x',
+        'input',
+      ),
     ).toEqual([]);
+  });
+
+  it('reaches an unsatisfiable field beside an input .transform() on the input side only (#708)', () => {
+    const schema = z.object({
+      tags: z
+        .string()
+        .describe('tags')
+        .transform((s) => s.split(',')),
+      nothing: z.never().describe('nothing'),
+    });
+    const diagnostics = checkSchemaSatisfiable(schema, 'input', 'tool', 'x', 'input');
+    expect(diagnostics.map((d) => d.rule)).toEqual(['schema-unsatisfiable']);
+    expect(diagnostics[0]?.message).toContain('input.nothing');
+    // On the output side the transform fails conversion — schema-serializable's diagnostic.
+    expect(checkSchemaSatisfiable(schema, 'output', 'tool', 'x', 'output')).toEqual([]);
   });
 });
 
@@ -738,13 +827,13 @@ describe('discriminated-union roots', () => {
   });
 
   it('checks serializability of a union root', () => {
-    expect(checkSchemaSerializable(union, 'input', 'tool', 't')).toBeNull();
+    expect(checkSchemaSerializable(union, 'input', 'tool', 't', 'input')).toBeNull();
 
     const unserializable = z.discriminatedUnion('mode', [
       z.object({ mode: z.literal('a').describe('a'), when: z.date().describe('when') }),
       z.object({ mode: z.literal('b').describe('b'), id: z.string().describe('id') }),
     ]);
-    expect(checkSchemaSerializable(unserializable, 'input', 'tool', 't')).toMatchObject({
+    expect(checkSchemaSerializable(unserializable, 'input', 'tool', 't', 'input')).toMatchObject({
       rule: 'schema-serializable',
     });
   });
@@ -758,7 +847,7 @@ describe('discriminated-union roots', () => {
         pick: z.enum([1, 2, 3] as unknown as [string, ...string[]]).describe('pick'),
       }),
     ]);
-    const diagnostics = checkSchemaSatisfiable(unsatisfiable, 'input', 'tool', 't');
+    const diagnostics = checkSchemaSatisfiable(unsatisfiable, 'input', 'tool', 't', 'input');
 
     expect(diagnostics.map((d) => d.rule)).toEqual(['schema-unsatisfiable']);
     expect(diagnostics[0]?.message).toContain('input|1.pick');

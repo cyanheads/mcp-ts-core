@@ -89,9 +89,11 @@ export function lintResourceDefinition(
     });
   }
 
-  // Params schema (optional, but must be ZodObject when present)
+  // Params schema (optional, but must be ZodObject when present); parses
+  // caller-supplied values, so it converts on the input side
   if (d?.params !== undefined) {
     const paramsRoot = lintSchemaRoot(d.params, 'params', 'resource', displayName, {
+      io: 'input',
       portability,
     });
     diagnostics.push(...paramsRoot.diagnostics);
@@ -109,7 +111,8 @@ export function lintResourceDefinition(
   // Output schema (optional, but must be ZodObject when present)
   if (d?.output !== undefined) {
     diagnostics.push(
-      ...lintSchemaRoot(d.output, 'output', 'resource', displayName, { portability }).diagnostics,
+      ...lintSchemaRoot(d.output, 'output', 'resource', displayName, { io: 'output', portability })
+        .diagnostics,
     );
   }
 

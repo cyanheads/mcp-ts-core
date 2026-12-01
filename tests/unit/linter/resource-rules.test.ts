@@ -132,6 +132,34 @@ describe('lintResourceDefinition', () => {
       ).toContain('schema-serializable');
     });
 
+    it('converts params on the input side, so a .transform() param draws no error (#708)', () => {
+      const diagnostics = lintResourceDefinition({
+        uriTemplate: 'widget://{id}',
+        name: 'w',
+        description: 'x',
+        handler,
+        params: z.object({
+          id: z
+            .string()
+            .describe('Widget identifier')
+            .transform((s) => Number(s)),
+        }),
+      });
+      expect(diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
+    });
+
+    it('still errors on z.bigint() in params, without naming z.transform()', () => {
+      const serial = lintResourceDefinition({
+        uriTemplate: 'widget://{n}',
+        name: 'w',
+        description: 'x',
+        handler,
+        params: z.object({ n: z.bigint().describe('n') }),
+      }).find((d) => d.rule === 'schema-serializable');
+      expect(serial?.message).toContain("resource 'w' params");
+      expect(serial?.message).not.toContain('z.transform()');
+    });
+
     it('errors when emitted params contain an unsatisfiable field', () => {
       const diagnostics = lintResourceDefinition({
         uriTemplate: 'widget://{priority}',
@@ -209,6 +237,23 @@ describe('lintResourceDefinition', () => {
           output: z.object({ when: z.date().describe('when') }),
         }),
       ).toContain('schema-serializable');
+    });
+
+    it('converts output on the output side, so a .transform() output still errors (#708)', () => {
+      const serial = lintResourceDefinition({
+        uriTemplate: 'widget://x',
+        name: 'w',
+        description: 'x',
+        handler,
+        output: z.object({
+          size: z
+            .string()
+            .describe('Size')
+            .transform((s) => s.length),
+        }),
+      }).find((d) => d.rule === 'schema-serializable');
+      expect(serial?.message).toContain("resource 'w' output");
+      expect(serial?.message).toContain('z.transform()');
     });
 
     it('errors when emitted output contains an unsatisfiable field', () => {

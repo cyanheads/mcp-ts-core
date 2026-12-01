@@ -6,7 +6,6 @@
  */
 
 import type { ZodObject, ZodRawShape } from 'zod';
-import { toJSONSchema } from 'zod/v4/core';
 
 import {
   formatDesignationPath,
@@ -20,7 +19,12 @@ import {
 } from '@/mcp-server/tools/utils/schemaShape.js';
 import { readStrictenDiscard } from '@/mcp-server/tools/utils/strictenRecord.js';
 import type { LintDiagnostic } from '../types.js';
-import { lintSchemaPortability, type PortabilityOptions } from './portability-rules.js';
+import {
+  lintSchemaPortability,
+  type PortabilityOptions,
+  type SchemaIo,
+  toListedJsonSchema,
+} from './portability-rules.js';
 
 /**
  * Checks that a schema is a ZodObject (required for tool inputSchema).
@@ -72,6 +76,10 @@ export interface SchemaRootResult {
  * serializes — satisfiability and portability. Callers chain the rules that
  * apply to one root only (header designations, format parity, template
  * alignment) off `isObject` / `serializable`.
+ *
+ * `io` picks the side every conversion reads (see {@link SchemaIo}). The three
+ * JSON Schema checks share it: a serializable failure returns before the other
+ * two run, so a root converted on the wrong side would hide them too.
  */
 export function lintSchemaRoot(
   schema: unknown,
@@ -79,9 +87,10 @@ export function lintSchemaRoot(
   definitionType: LintDiagnostic['definitionType'],
   definitionName: string,
   options: {
+    io: SchemaIo;
     allowDiscriminatedUnion?: boolean;
     portability?: PortabilityOptions | undefined;
-  } = {},
+  },
 ): SchemaRootResult {
   const objectCheck = checkIsZodObject(schema, fieldName, definitionType, definitionName, {
     ...(options.allowDiscriminatedUnion && { allowDiscriminatedUnion: true }),
@@ -89,10 +98,18 @@ export function lintSchemaRoot(
   if (objectCheck) return { diagnostics: [objectCheck], isObject: false, serializable: false };
 
   const diagnostics = checkFieldDescriptions(schema, fieldName, definitionType, definitionName);
-  const serial = checkSchemaSerializable(schema, fieldName, definitionType, definitionName);
+  const serial = checkSchemaSerializable(
+    schema,
+    fieldName,
+    definitionType,
+    definitionName,
+    options.io,
+  );
   if (serial) return { diagnostics: [...diagnostics, serial], isObject: true, serializable: false };
 
-  diagnostics.push(...checkSchemaSatisfiable(schema, fieldName, definitionType, definitionName));
+  diagnostics.push(
+    ...checkSchemaSatisfiable(schema, fieldName, definitionType, definitionName, options.io),
+  );
   if (options.portability) {
     diagnostics.push(
       ...lintSchemaPortability(
@@ -101,6 +118,7 @@ export function lintSchemaRoot(
         definitionType,
         definitionName,
         options.portability,
+        options.io,
       ),
     );
   }
@@ -278,30 +296,34 @@ export function getCoreDefType(field: unknown): string | undefined {
 }
 
 /**
- * Checks that a Zod schema can be converted to JSON Schema.
- * The MCP SDK serializes schemas via `toJSONSchema()` when handling `tools/list`.
- * Types like `z.custom()`, `z.date()`, `z.transform()`, etc. throw at serialization
- * time, causing a hard runtime failure for any client that enumerates tools.
+ * Checks that a Zod schema can be converted to JSON Schema on the side the SDK
+ * lists it (see {@link SchemaIo}). Types like `z.custom()`, `z.date()`, and
+ * `z.bigint()` throw on either side, and `z.transform()` on the output side,
+ * causing a hard runtime failure for any client that enumerates tools. On the
+ * input side a `.transform()` converts as its input type, which is what lists.
  */
 export function checkSchemaSerializable(
   schema: unknown,
   fieldName: string,
   definitionType: LintDiagnostic['definitionType'],
   definitionName: string,
+  io: SchemaIo,
 ): LintDiagnostic | null {
   if (!isSchemaRoot(schema)) return null;
 
   try {
-    toJSONSchema(schema as ZodObject<ZodRawShape>);
+    toListedJsonSchema(schema, io);
     return null;
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Schema contains non-serializable types';
+    const examples =
+      io === 'input'
+        ? 'z.custom(), z.date(), z.bigint()'
+        : 'z.custom(), z.date(), z.transform(), z.bigint()';
     return {
       rule: 'schema-serializable',
       severity: 'error',
-      message:
-        `${definitionType} '${definitionName}' ${fieldName} cannot be converted to JSON Schema: ${message}. ` +
-        'Replace non-serializable types (z.custom(), z.date(), z.transform(), z.bigint(), etc.) with structural Zod types.',
+      message: `${definitionType} '${definitionName}' ${fieldName} cannot be converted to JSON Schema: ${message}. Replace non-serializable types (${examples}, etc.) with structural Zod types.`,
       definitionType,
       definitionName,
     };
@@ -323,20 +345,21 @@ export function checkSchemaSerializable(
  * matches everything), and empty `required` / `properties` / `prefixItems`,
  * which are absent constraints rather than impossible ones.
  *
- * Serializability failures are `checkSchemaSerializable`'s diagnostic, so this
- * check stays silent when conversion throws.
+ * Converts on the same `io` side as `checkSchemaSerializable`, whose diagnostic
+ * a conversion failure is, so this check stays silent when conversion throws.
  */
 export function checkSchemaSatisfiable(
   schema: unknown,
   fieldName: string,
   definitionType: LintDiagnostic['definitionType'],
   definitionName: string,
+  io: SchemaIo,
 ): LintDiagnostic[] {
   if (!isSchemaRoot(schema)) return [];
 
   let json: unknown;
   try {
-    json = toJSONSchema(schema as ZodObject<ZodRawShape>);
+    json = toListedJsonSchema(schema, io);
   } catch {
     return [];
   }

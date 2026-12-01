@@ -49,10 +49,11 @@ export function lintPromptDefinition(
     });
   }
 
-  // Args schema (optional, but must be ZodObject when present)
+  // Args schema (optional, but must be ZodObject when present); listed on the input side
   if (d?.args !== undefined) {
     diagnostics.push(
-      ...lintSchemaRoot(d.args, 'args', 'prompt', displayName, { portability }).diagnostics,
+      ...lintSchemaRoot(d.args, 'args', 'prompt', displayName, { io: 'input', portability })
+        .diagnostics,
     );
   }
 

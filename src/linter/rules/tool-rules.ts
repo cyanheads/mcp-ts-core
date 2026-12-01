@@ -72,8 +72,9 @@ export function lintToolDefinition(
   }
 
   // Input schema: a ZodObject, or a discriminated union of them for a
-  // multi-mode tool; serializable to JSON Schema either way.
+  // multi-mode tool; serializable to JSON Schema on the input side either way.
   const inputRoot = lintSchemaRoot(d?.input, 'input', 'tool', displayName, {
+    io: 'input',
     allowDiscriminatedUnion: true,
     portability,
   });
@@ -92,8 +93,11 @@ export function lintToolDefinition(
     diagnostics.push(...lintInputAliases(d.inputAliases, d?.input, displayName));
   }
 
-  // Output schema: must be ZodObject, serializable to JSON Schema
-  const outputRoot = lintSchemaRoot(d?.output, 'output', 'tool', displayName, { portability });
+  // Output schema: must be ZodObject, serializable to JSON Schema on the output side
+  const outputRoot = lintSchemaRoot(d?.output, 'output', 'tool', displayName, {
+    io: 'output',
+    portability,
+  });
   diagnostics.push(...outputRoot.diagnostics);
   // Format parity: skip when output isn't serializable (synthetic sample may misbehave).
   if (outputRoot.serializable && typeof d?.format === 'function') {

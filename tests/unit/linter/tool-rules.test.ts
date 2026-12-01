@@ -216,6 +216,71 @@ describe('lintToolDefinition — malformed entry', () => {
 });
 
 // ---------------------------------------------------------------------------
+// lintToolDefinition — conversion side per root (#708)
+// ---------------------------------------------------------------------------
+
+describe('lintToolDefinition — conversion side per root (#708)', () => {
+  it('converts input on the input side, so a .transform() input lints clean', () => {
+    const tagged = tool('tagged', {
+      description: 'Tags.',
+      input: z.object({
+        tags: z
+          .string()
+          .describe('Comma-separated tags')
+          .transform((s) => s.split(',')),
+      }),
+      output: z.object({ n: z.number().describe('Count') }),
+      handler: async ({ tags }) => ({ n: tags.length }),
+    });
+    expect(validateDefinitions({ tools: [tagged] }).errors).toEqual([]);
+  });
+
+  it('reaches schema-unsatisfiable and schema-format-portability beside an input .transform()', () => {
+    const report = validateDefinitions({
+      tools: [
+        validTool({
+          input: z.object({
+            tags: z
+              .string()
+              .describe('tags')
+              .transform((s) => s.split(',')),
+            nothing: z.never().describe('nothing'),
+            link: z.url().describe('a link'),
+          }),
+        }),
+      ],
+    });
+    expect(report.errors.map((d) => d.rule).sort()).toEqual([
+      'schema-format-portability',
+      'schema-unsatisfiable',
+    ]);
+  });
+
+  it('still rejects z.date() in input, without naming z.transform()', () => {
+    const serial = lintToolDefinition(
+      validTool({ input: z.object({ when: z.date().describe('When') }) }),
+    ).find((d) => d.rule === 'schema-serializable');
+    expect(serial?.message).toContain("tool 'test_tool' input");
+    expect(serial?.message).not.toContain('z.transform()');
+  });
+
+  it('converts output on the output side, so a .transform() output still fails', () => {
+    const serial = lintToolDefinition(
+      validTool({
+        output: z.object({
+          result: z
+            .string()
+            .describe('Result')
+            .transform((s) => s.length),
+        }),
+      }),
+    ).find((d) => d.rule === 'schema-serializable');
+    expect(serial?.message).toContain("tool 'test_tool' output");
+    expect(serial?.message).toContain('z.transform()');
+  });
+});
+
+// ---------------------------------------------------------------------------
 // lintAppToolResourcePairing
 // ---------------------------------------------------------------------------
 

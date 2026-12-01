@@ -103,6 +103,32 @@ describe('lintPromptDefinition', () => {
       ).toContain('schema-serializable');
     });
 
+    it('converts args on the input side, so a .transform() arg draws no error (#708)', () => {
+      const diagnostics = lintPromptDefinition({
+        name: 'p',
+        description: 'x',
+        generate,
+        args: z.object({
+          tags: z
+            .string()
+            .describe('Comma-separated tags')
+            .transform((s) => s.split(',')),
+        }),
+      });
+      expect(diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
+    });
+
+    it('still errors on z.custom() in args, without naming z.transform()', () => {
+      const serial = lintPromptDefinition({
+        name: 'p',
+        description: 'x',
+        generate,
+        args: z.object({ data: z.custom<unknown>().describe('Opaque data') }),
+      }).find((d) => d.rule === 'schema-serializable');
+      expect(serial?.message).toContain("prompt 'p' args");
+      expect(serial?.message).not.toContain('z.transform()');
+    });
+
     it('errors when emitted args contain an unsatisfiable field', () => {
       const diagnostics = lintPromptDefinition({
         name: 'impossible_prompt',

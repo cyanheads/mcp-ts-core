@@ -17,12 +17,27 @@
  */
 
 import type { ZodObject, ZodRawShape } from 'zod';
-import { toJSONSchema } from 'zod/v4/core';
+import { type ToJSONSchemaParams, toJSONSchema } from 'zod/v4/core';
 import {
   isDiscriminatedUnionSchema,
   isZodObjectSchema,
 } from '@/mcp-server/tools/utils/schemaShape.js';
 import type { LintDefinitionType, LintDiagnostic } from '../types.js';
+
+/**
+ * Which side of a Zod schema a JSON Schema conversion reads. The SDK lists a
+ * tool's `input` and a prompt's `args` with `'input'`, where a `.transform()`
+ * is its input type, and a tool's `output` with `'output'`; the linter converts
+ * each root the same way. Resource `params` are never listed, but they parse
+ * caller-supplied values, so they are input-side too; a resource's `output` is
+ * output-side.
+ */
+export type SchemaIo = NonNullable<ToJSONSchemaParams['io']>;
+
+/** A root schema converted to the JSON Schema the SDK lists for it, read on the `io` side. Throws when it cannot convert. */
+export function toListedJsonSchema(schema: unknown, io: SchemaIo): unknown {
+  return toJSONSchema(schema as ZodObject<ZodRawShape>, { io, target: 'draft-2020-12' });
+}
 
 /**
  * Default allowlist of JSON Schema `format` values, taken from OpenAI's
@@ -126,11 +141,12 @@ function encodePointer(segment: string): string {
  * Runs every cross-vendor portability rule against one Zod schema.
  *
  * Caller contract: pass a root schema (validated by `checkIsZodObject`) that has
- * already passed `checkSchemaSerializable` — a ZodObject, or a discriminated
- * union of them on a tool input. `walkJsonSchema` descends `oneOf`, so union
- * variants are covered by the same pass. Other shapes are silently skipped;
- * serialization failures return no diagnostics so the existing
- * `schema-serializable` error stays the single source of truth for that class.
+ * already passed `checkSchemaSerializable` on the same `io` side — a ZodObject,
+ * or a discriminated union of them on a tool input. `walkJsonSchema` descends
+ * `oneOf`, so union variants are covered by the same pass. Other shapes are
+ * silently skipped; serialization failures return no diagnostics so the
+ * existing `schema-serializable` error stays the single source of truth for
+ * that class.
  */
 export function lintSchemaPortability(
   schema: unknown,
@@ -138,12 +154,13 @@ export function lintSchemaPortability(
   definitionType: LintDefinitionType,
   definitionName: string,
   opts: PortabilityOptions,
+  io: SchemaIo,
 ): LintDiagnostic[] {
   if (!isZodObjectSchema(schema) && !isDiscriminatedUnionSchema(schema)) return [];
 
   let json: unknown;
   try {
-    json = toJSONSchema(schema as ZodObject<ZodRawShape>);
+    json = toListedJsonSchema(schema, io);
   } catch {
     return [];
   }

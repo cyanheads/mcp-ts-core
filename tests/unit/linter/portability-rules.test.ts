@@ -146,13 +146,30 @@ describe('portability walker boundaries', () => {
   const options = { formatAllowlist: DEFAULT_FORMAT_ALLOWLIST };
 
   it('silently skips non-object and non-Zod schemas', () => {
-    expect(lintSchemaPortability(null, 'input', 'tool', 'fake', options)).toEqual([]);
-    expect(lintSchemaPortability(z.string(), 'input', 'tool', 'fake', options)).toEqual([]);
+    expect(lintSchemaPortability(null, 'input', 'tool', 'fake', options, 'input')).toEqual([]);
+    expect(lintSchemaPortability(z.string(), 'input', 'tool', 'fake', options, 'input')).toEqual(
+      [],
+    );
   });
 
   it('defers malformed Zod-object internals to schema-serializable', () => {
     const malformed = { _zod: { def: { type: 'object' } } };
-    expect(lintSchemaPortability(malformed, 'input', 'tool', 'fake', options)).toEqual([]);
+    expect(lintSchemaPortability(malformed, 'input', 'tool', 'fake', options, 'input')).toEqual([]);
+  });
+
+  it('converts on the side it is given, so an input .transform() no longer hides a format (#708)', () => {
+    const schema = z.object({
+      tags: z
+        .string()
+        .describe('tags')
+        .transform((s) => s.split(',')),
+      link: z.url().describe('a link'),
+    });
+    expect(
+      lintSchemaPortability(schema, 'input', 'tool', 'fake', options, 'input').map((d) => d.rule),
+    ).toEqual(['schema-format-portability']);
+    // The output side cannot convert the transform — schema-serializable's diagnostic.
+    expect(lintSchemaPortability(schema, 'output', 'tool', 'fake', options, 'output')).toEqual([]);
   });
 
   it('walks records, tuples, combinators, definitions, and invalid child nodes safely', () => {
@@ -168,10 +185,14 @@ describe('portability walker boundaries', () => {
         $defs: { 'a~/b': { type: 'string' } },
       });
 
-    const diagnostics = lintSchemaPortability(schema, 'input', 'tool', 'walker', {
-      ...options,
-      portability: 'strict',
-    });
+    const diagnostics = lintSchemaPortability(
+      schema,
+      'input',
+      'tool',
+      'walker',
+      { ...options, portability: 'strict' },
+      'input',
+    );
 
     expect(diagnostics.map((diagnostic) => diagnostic.rule)).toContain('schema-anyof-needs-type');
     expect(diagnostics.map((diagnostic) => diagnostic.rule)).toContain('schema-no-defs');
@@ -184,6 +205,7 @@ describe('portability walker boundaries', () => {
       'tool',
       'empty-dialect',
       { ...options, portability: 'strict' },
+      'input',
     );
 
     expect(diagnostics.map((diagnostic) => diagnostic.rule)).toContain('schema-dialect-tag');
@@ -244,9 +266,14 @@ describe('schema-no-discriminator-keyword', () => {
     // public path that produces this exact emitted shape: not currently
     // possible via Zod 4, so we exercise the rule logic directly.
     const fakeSchema = makeZodObjectEmittingDiscriminator();
-    const diagnostics = lintSchemaPortability(fakeSchema, 'input', 'tool', 'fake', {
-      formatAllowlist: DEFAULT_FORMAT_ALLOWLIST,
-    });
+    const diagnostics = lintSchemaPortability(
+      fakeSchema,
+      'input',
+      'tool',
+      'fake',
+      { formatAllowlist: DEFAULT_FORMAT_ALLOWLIST },
+      'input',
+    );
     expect(diagnostics.map((d) => d.rule)).toContain('schema-no-discriminator-keyword');
   });
 });
