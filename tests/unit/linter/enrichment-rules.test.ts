@@ -425,6 +425,46 @@ describe('lintCappedListTruncation', () => {
         'capped-list-no-truncation',
       );
     });
+
+    it('still warns on a bare cursor, which can echo the one the call sent', () => {
+      const d = lintCappedListTruncation(
+        cappedDef({ outputExtra: { cursor: z.string().optional().describe('cursor') } }),
+      );
+      expect(d.map((x) => x.rule)).toEqual(['capped-list-no-truncation']);
+    });
+
+    it('still warns on a total* key other than totalCount', () => {
+      const totalMatches = { totalMatches: z.number().describe('matches') };
+      expect(
+        lintCappedListTruncation(cappedDef({ outputExtra: totalMatches })).map((x) => x.rule),
+      ).toEqual(['capped-list-no-truncation']);
+      expect(
+        lintCappedListTruncation(cappedDef({ enrichment: totalMatches })).map((x) => x.rule),
+      ).toEqual(['capped-list-no-truncation']);
+    });
+
+    it('still warns on a continuation field nested below the output root', () => {
+      const d = lintCappedListTruncation(
+        cappedDef({
+          outputExtra: {
+            pagination: z
+              .object({
+                nextOffset: z.number().optional().describe('next offset'),
+                hasMore: z.boolean().describe('more remain'),
+              })
+              .describe('paging'),
+          },
+        }),
+      );
+      expect(d.map((x) => x.rule)).toEqual(['capped-list-no-truncation']);
+    });
+
+    it('names the continuation fields as a disclosure option in the message', () => {
+      const message = lintCappedListTruncation(cappedDef())[0]?.message ?? '';
+      for (const key of ['nextCursor', 'nextOffset', 'nextPageToken', 'hasMore']) {
+        expect(message).toContain(`\`${key}\``);
+      }
+    });
   });
 
   describe('does not fire for a max_ input that bounds something other than the list', () => {
@@ -508,6 +548,60 @@ describe('lintCappedListTruncation', () => {
         cappedDef({ outputExtra: { totalCount: z.number().describe('total') } }),
       );
       expect(d).toHaveLength(0);
+    });
+
+    it('passes on a continuation field at the output root or in enrichment, either case style', () => {
+      for (const key of [
+        'nextCursor',
+        'next_cursor',
+        'nextOffset',
+        'next_offset',
+        'nextPageToken',
+        'next_page_token',
+        'hasMore',
+        'has_more',
+      ]) {
+        const field = { [key]: z.string().optional().describe('continuation') };
+        expect(
+          lintCappedListTruncation(cappedDef({ outputExtra: field })),
+          `output.${key}`,
+        ).toEqual([]);
+        expect(
+          lintCappedListTruncation(cappedDef({ enrichment: field })),
+          `enrichment.${key}`,
+        ).toEqual([]);
+      }
+    });
+
+    it('passes on a cursor echo paired with has_more', () => {
+      const d = lintCappedListTruncation(
+        cappedDef({
+          outputExtra: {
+            cursor: z.string().optional().describe('cursor'),
+            has_more: z.boolean().describe('more remain'),
+          },
+        }),
+      );
+      expect(d).toEqual([]);
+    });
+
+    it('passes through validateDefinitions for a paged tool with a domain total and nextOffset', () => {
+      // A domain-named total is not disclosure on its own; the continuation is.
+      const searchThemes = tool('search_themes', {
+        description: 'Search the theme list.',
+        input: z.object({
+          query: z.string().describe('Theme text to match'),
+          limit: z.number().describe('Themes to return'),
+        }),
+        output: z.object({
+          themes: z.array(z.string().describe('Theme code')).describe('Matching themes'),
+          totalMatches: z.number().describe('Themes matching the query'),
+          nextOffset: z.number().optional().describe('Offset of the next page, while more remain'),
+        }),
+        handler: async () => ({ themes: [], totalMatches: 0 }),
+      });
+      const report = validateDefinitions({ tools: [searchThemes] });
+      expect(report.warnings.map((w) => w.rule)).not.toContain('capped-list-no-truncation');
     });
   });
 

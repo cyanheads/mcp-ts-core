@@ -342,13 +342,12 @@ export interface TruncationOptions {
 /**
  * Warns when a tool takes a cap-like input field (`limit`, `per_page`,
  * `maxRecords`, … — see `isCapFieldName`) that plausibly caps the returned list
- * (see `capsTheList`) and returns an array output, but declares no truncation
- * disclosure — neither a `truncated` key in its declared `enrichment` shape, nor
- * `totalCount` in enrichment, nor `truncated` or `totalCount` as top-level
- * `output` keys.
+ * (see `capsTheList`) and returns an array output, but declares no disclosure
+ * at depth 0 of `output` or as an `enrichment` key — see `isDisclosureKey`.
  *
- * The established `enrich.total()` convention (`totalCount`) and bespoke output fields
- * count as honest disclosure — the rule fires only on a genuinely silent cap.
+ * The established `enrich.total()` convention (`totalCount`), a `truncated`
+ * flag, and a continuation field all count as honest disclosure — the rule
+ * fires only on a genuinely silent cap.
  */
 export function lintCappedListTruncation(
   def:
@@ -383,23 +382,13 @@ export function lintCappedListTruncation(
   const capKeys = capShapedKeys.filter((key) => capsTheList(key, arrayNouns));
   if (capKeys.length === 0) return [];
 
-  // Check for truncation disclosure:
-  // 1. Declared enrichment has `truncated` or `totalCount`
-  // 2. Output schema has a top-level `truncated` or `totalCount` key
   if (hasTruncationDisclosure(def.enrichment, def.output)) return [];
 
   return [
     {
       rule: 'capped-list-no-truncation',
       severity: 'warning',
-      message:
-        `Tool '${name}' accepts a cap-like input (${capKeys.join(', ')}) ` +
-        `and returns an array, but discloses no truncation. A silently capped list leaves the agent ` +
-        `unaware that results were cut off. Disclose via \`ctx.enrich.truncated({ shown, cap })\` and ` +
-        `declare \`truncated\`, \`shown\`, \`cap\` in the \`enrichment\` block; or call \`ctx.enrich.total(n)\` ` +
-        `when the upstream total is known; or add \`truncated\` / \`totalCount\` to the \`output\` schema. ` +
-        `To suppress for this tool, add its name to \`truncationAllowlist\` in \`LintInput\` or ` +
-        `\`MCP_LINT_TRUNCATION_ALLOWLIST\` in the environment.`,
+      message: `Tool '${name}' accepts a cap-like input (${capKeys.join(', ')}) and returns an array, but discloses no truncation. A silently capped list leaves the agent unaware that results were cut off. Disclose via \`ctx.enrich.truncated({ shown, cap })\` and declare \`truncated\`, \`shown\`, \`cap\` in the \`enrichment\` block; or call \`ctx.enrich.total(n)\` when the upstream total is known; or add \`truncated\` / \`totalCount\` to the \`output\` schema; or declare a continuation field set while more results remain (\`nextCursor\`, \`nextOffset\`, \`nextPageToken\`, or \`hasMore\`, camelCase or snake_case) at the \`output\` root or in the \`enrichment\` block. To suppress for this tool, add its name to \`truncationAllowlist\` in \`LintInput\` or \`MCP_LINT_TRUNCATION_ALLOWLIST\` in the environment.`,
       definitionType: 'tool',
       definitionName: name,
     },
@@ -421,18 +410,35 @@ function topLevelArrayNouns(schema: unknown): ReadonlySet<string> {
   );
 }
 
+/** A truncation flag, or the count `ctx.enrich.total()` writes. Matched exactly. */
+const TRUNCATION_KEYS: ReadonlySet<string> = new Set(['truncated', 'totalCount']);
+
 /**
- * True when truncation is already disclosed — enrichment block has `truncated` or
- * `totalCount`, or output schema has a depth-0 `truncated` or `totalCount` key.
+ * Continuation fields, compared after `snakeCase()` so `nextCursor` and
+ * `next_cursor` are one case. Set while more results remain, each says the list
+ * is partial and how to reach the rest. A bare `cursor` is not one: an output can
+ * echo the cursor it was called with.
+ */
+const CONTINUATION_KEYS: ReadonlySet<string> = new Set([
+  'next_cursor',
+  'next_offset',
+  'next_page_token',
+  'has_more',
+]);
+
+/** True for a key that discloses a capped list. Reads the name only, never the type. */
+function isDisclosureKey(key: string): boolean {
+  return TRUNCATION_KEYS.has(key) || CONTINUATION_KEYS.has(snakeCase(key));
+}
+
+/**
+ * True when the cap is already disclosed — by an `enrichment` key or a depth-0
+ * `output` key. A key nested below the output root does not count.
  */
 function hasTruncationDisclosure(enrichment: unknown, output: unknown): boolean {
-  const DISCLOSURE_KEYS = ['truncated', 'totalCount'];
-  // Check enrichment shape
-  if (enrichment && typeof enrichment === 'object' && !Array.isArray(enrichment)) {
-    const enrichKeys = Object.keys(enrichment as Record<string, unknown>);
-    if (DISCLOSURE_KEYS.some((k) => enrichKeys.includes(k))) return true;
-  }
-  // Check output shape
-  const outputKeys = objectShapeKeys(output);
-  return DISCLOSURE_KEYS.some((k) => outputKeys.includes(k));
+  const enrichKeys =
+    enrichment && typeof enrichment === 'object' && !Array.isArray(enrichment)
+      ? Object.keys(enrichment)
+      : [];
+  return [...enrichKeys, ...objectShapeKeys(output)].some(isDisclosureKey);
 }
