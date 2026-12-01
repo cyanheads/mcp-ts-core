@@ -1,10 +1,10 @@
 ---
 name: api-telemetry
 description: >
-  Catalog of OpenTelemetry instrumentation built into framework `@cyanheads/mcp-ts-core` — spans, metrics, completion logs, env config, runtime caveats, custom instrumentation patterns, and cardinality rules. Use when enabling OTel export, adding custom spans or metrics in services, debugging missing telemetry, looking up attribute names, or deciding what's safe to put on a metric attribute vs. a span.
+  Catalog of OpenTelemetry instrumentation built into framework `@cyanheads/mcp-ts-core` — spans, metrics, completion logs, env config, runtime caveats, custom instrumentation patterns, and cardinality rules — plus the opt-in usage reports. Use when enabling OTel export, adding custom spans or metrics in services, debugging missing telemetry, looking up attribute names, deciding what's safe to put on a metric attribute vs. a span, or configuring or receiving usage reports.
 metadata:
   author: cyanheads
-  version: "1.26"
+  version: "1.27"
   audience: external
   type: reference
 ---
@@ -23,7 +23,7 @@ For the helper API surface (`withSpan`, `createCounter`, `createHistogram`, `bui
 
 ## Enabling export
 
-OTel is **off by default**. `OTEL_ENABLED=true` alone does nothing — you also need an OTLP endpoint. Without an endpoint the SDK is configured but nothing leaves the process.
+OTel is **off by default**. `OTEL_ENABLED=true` alone does nothing — you also need an OTLP endpoint. Without an endpoint the SDK is configured but no OTel data leaves the process. [Usage reports](#usage-reports) are a separate channel, off unless both the server and the user opt in.
 
 | Env var | Default | Purpose |
 |:--------|:--------|:--------|
@@ -65,7 +65,7 @@ Cloud platform detection auto-populates resource attributes:
 
 ## Flush at exit
 
-Spans batch and metrics push on a 15-second cycle, so a process that exits between cycles takes its telemetry with it. `ServerHandle.shutdown()` is the drain: it stops the transport, runs the `teardown` hook, then force-flushes traces and metrics through the OTLP exporters and closes the logger.
+Spans batch and metrics push on a 15-second cycle, so a process that exits between cycles takes its telemetry with it. `ServerHandle.shutdown()` is the drain: it stops the transport, sends the open [usage report](#usage-reports) window when reporting is on, runs the `teardown` hook, then force-flushes traces and metrics through the OTLP exporters and closes the logger.
 
 A failed flush is logged as a warning and the logger still closes, so the final log lines survive. The usual cause is an exporter that can't reach its collector and hits the 5 s OTel shutdown ceiling.
 
@@ -278,6 +278,37 @@ Off by default. With `LOG_TOOL_FAILURE_PAYLOADS=true`, a failed tool call writes
 Each payload is redacted with `sanitization.sanitizeForLogging`, serialized, then cut on a UTF-8 character boundary, each on its own. They are strings, not objects, so the byte cap bounds each one and a payload of any depth is written whole up to it — within the 16 MiB of characters one record's walk writes — never cut at the logger's 16-level depth bound. Covered: `auth` refusals, argument rejections (`-32602`), handler throws, and output/enrichment contract failures. Nothing is written for a success, a `RequestCancelled`, or an `input_required` return, nor for resource and prompt failures.
 
 The record goes wherever the error record goes: stderr, `combined.log`, and OTLP when `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` is set. On Workers, where no file sink exists, set the flag as a Worker binding. It passes the `MCP_LOG_LEVEL` filter like any record but is exempt from the rate limit, as the completion log is: its message is constant per tool, yet each record belongs to a different call, so a tool failing more than `MCP_LOG_RATE_LIMIT_THRESHOLD` times in a window still writes one payload per failed call. The call's `Error in tool:` record keeps its limit, so when that message is the same on every call, only the first records in the window are written, followed by one `Suppressed N occurrences` warning. **Redaction matches key names only.** A secret inside a free-form value, such as a token pasted into a `query` or a connection string in an error message, is written as-is. Enable it only where the log store is trusted with caller data.
+
+---
+
+## Usage reports
+
+A usage report is a JSON summary of a server's tool calls, sent to a receiver the server's author runs, so the author can see which tools run and how they fail on other people's machines. It is not OTel and works with `OTEL_ENABLED` off. Node/Bun only: `createWorkerHandler` accepts no `usageReporting` option, and a Worker's tool calls are never counted.
+
+**Two opt-ins.** The author passes `createApp({ usageReporting: { endpoint } })`. The framework has no default receiver, so a server without one sends nothing and never reads the user's variables. The user then sets `MCP_USAGE_REPORTING=true`. `DO_NOT_TRACK` set to anything but `0`/`false`/`no`/`off` turns reporting off regardless, and `MCP_USAGE_REPORTING_ENDPOINT` redirects the reports (`api-config` § Usage reports). An invalid author endpoint fails startup with a `ConfigurationError`; an invalid user value turns reporting off with one stderr warning. While reporting is on, one stderr line at startup names the endpoint's origin and path, never its query. The report's `server` is the `createApp` `name` / `version`, else the application root's `package.json`, never `MCP_SERVER_NAME` / `MCP_SERVER_VERSION`; with no application root, or no name and version, reporting stays off with a stderr line.
+
+**When it sends.** Counting starts before the transport serves its first call. Each send takes the open window and resets the counters, and a window with no tool calls sends nothing. A 24 h timer, `unref()`'d and armed once the transport is up, sends the window bounded at 5 s. At shutdown, a `usage-report` step right after `transport` and before `teardown` sends what is left, bounded at 1.5 s, on every shutdown path. One deadline covers the install-ID read, the HMAC, and the request.
+
+**The request.** One `POST` of `application/json` with `User-Agent: mcp-ts-core/<version>`, `redirect: 'error'`, `credentials: 'omit'`, and no retry. The response body is cancelled unread, and nothing in a response configures the server. The report is parsed against its strict schema first, and one that fails is dropped without a request. A failed or non-2xx send is logged at `debug`, with no endpoint and no payload.
+
+**The payload.** `schemaVersion: 1`, `.strict()` at every level. The schema is [`src/core/usageReporting/usageReport.ts`](https://github.com/cyanheads/mcp-ts-core/blob/main/src/core/usageReporting/usageReport.ts) in the framework source.
+
+| Field | Content |
+|:------|:--------|
+| `reportId`, `windowStart`, `windowEnd` | A random UUID per report; the window's ISO timestamps |
+| `installId`, `installIdPersistent` | The install ID's HMAC (below); `false` for a per-process ID, which receivers leave out of install counts |
+| `server`, `frameworkVersion`, `runtime`, `os`, `arch`, `transport` | `{ name, version }`; the framework's version; `{ name: 'node' \| 'bun', version }`; `process.platform`; `process.arch`; `stdio` or `http` |
+| `tools[]` | Each tool called in the window: `ok` (successes, `input_required` rounds, URL elicitations `-32042`), `cancelled` (`-32011`), `failed` (everything else, rejections before the handler included), `reasons` (failed calls by reason), and 13 `latencyBuckets` (bounds 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000 ms, inclusive, then overflow), filled only by measured calls, so a rejection before the handler adds none |
+| `failures[]` | One counted row per distinct kind of failure, at most 50; every field but `count` is the kind. `tool`, `count`, `code` (the JSON-RPC code the caller received), `category` (as in [Error category](#error-category)), `reason`, `errorConstructor`, `frame`, `upstreamStatus`, `issueCode`, `fieldPath` |
+| `failuresOverflow` | Failed calls whose kind arrived after the 50th row |
+
+- **`reason`** — a reason the tool declares in `errors[]`, or the framework's `invalid_arguments` / `client_capability_missing`, counts as itself; any other string counts as `undeclared`, since a thrown reason can carry caller input. `null` when the failure carries none. `reason`, `upstreamStatus` (an integer `data.status` in `100..599`), and the issue fields are read only from an `McpError`'s `data`.
+- **`issueCode` / `fieldPath`** — set only on an `invalid_arguments` row, from its first issue. The path is walked against the tool's declared input schema, never the arguments: a declared key is kept, a numeric step becomes `[]`, a `z.record()` or typed `.catchall()` key becomes `{}`, and the path stops at any other key and after 10 steps.
+- **`frame`** — `{ file, line, function }` for the first stack frame, top down, inside the application root once `file://` URLs and symlinks are resolved, whose relative path has no `..` and no `node_modules` segment; `file` is that relative path, `/`-separated. A frame whose path runs past 512 characters is skipped, and a function name over 256 characters is sent as `null`. `frame` is `null` when no frame qualifies within the runtime's default `Error.stackTraceLimit`, which the reporter leaves unchanged, or when the stack's header no longer matches the error's current `name` and `message`. The frame is parsed from `error.stack` as the error holds it, so stack text a server copies from elsewhere, such as an upstream error's `stack` assigned onto a local error, is read as if the runtime wrote it, and its function name is sent whenever its location resolves to a file inside the package.
+
+**Never sent:** argument values, outputs, error messages (they can echo input), upstream hosts and URLs, env values, hostnames, and file paths outside the server's own package, dependency paths under it included. The report is built from in-memory counters, never request data. The receiver still sees what any HTTP request shows it, such as the source IP address.
+
+**Install ID.** A random UUID in `$XDG_CONFIG_HOME/mcp-ts-core/install-id`, else `~/.config/mcp-ts-core/install-id` on POSIX and `%LOCALAPPDATA%\mcp-ts-core\install-id` on Windows, never derived from the machine. It is read, or created, on the first report a process sends: the file with an exclusive create and mode `0600`, a directory it creates with mode `0700`, so concurrent server processes share one. Deleting the file gives the next process a new one. A relative `XDG_CONFIG_HOME`, an unwritable location, or file content that is not a UUID gives a per-process ID and `installIdPersistent: false`. Only base64url HMAC-SHA-256, keyed with the ID, over the receiver's origin is sent (43 characters), so two receivers cannot match one install.
 
 ---
 

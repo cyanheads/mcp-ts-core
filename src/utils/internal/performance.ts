@@ -9,6 +9,7 @@
 import { type Span, SpanStatusCode, trace } from '@opentelemetry/api';
 
 import { config } from '@/config/index.js';
+import type { ToolCallSettlement, ToolUsage } from '@/core/usageReporting/usageRecorder.js';
 import { isInputRequiredSignal } from '@/mcp-server/inputRequired.js';
 import { JsonRpcErrorCode, McpError } from '@/types-global/errors.js';
 import {
@@ -248,6 +249,8 @@ interface MeasuredOutcome {
   /** The JSON-RPC code the caller receives for a failed run. */
   classifiedCode: JsonRpcErrorCode | undefined;
   durationMs: number;
+  /** The value a failed run threw; `undefined` for a run that did not fail. */
+  error: unknown;
   errorCategory: ErrorCategory | undefined;
   /** The span / completion-log code: a numeric `McpError` code, else `UNHANDLED_ERROR` / `UNKNOWN_ERROR`. */
   errorCode: string | undefined;
@@ -313,6 +316,7 @@ async function measure<TContext extends RequestContext, T>(
     const outcome: MeasuredOutcome = {
       classifiedCode: undefined,
       durationMs: 0,
+      error: undefined,
       errorCategory: undefined,
       errorCode: undefined,
       inputRequired: false,
@@ -349,6 +353,7 @@ async function measure<TContext extends RequestContext, T>(
       // answer `-32003` — lands in the right `error_category` bucket (#275).
       // Every read is guarded: an error whose fields throw on read must leave
       // here as itself (#697), an `McpError` code it cannot read as `-32603`.
+      outcome.error = err;
       outcome.classifiedCode = ErrorHandler.determineErrorCode(err);
       outcome.errorCategory = getErrorCategory(outcome.classifiedCode, readErrorData(err));
       if (isInstance(err, McpError)) outcome.errorCode = String(outcome.classifiedCode);
@@ -386,6 +391,24 @@ const TOOL_KIND: MeasuredKind = {
   namespace: 'mcp-tools',
   spanPrefix: 'tool_execution',
 };
+
+/**
+ * Hands one settled call to the tool's usage recorder (#906), with what the
+ * recorder reads off the definition: its declared `errors[]` reasons, which
+ * decide the reasons it may count by name, and its input schema, which an
+ * argument rejection's field path is walked against. Never throws: the hooks
+ * call it from a `finally`, where a throw would replace the call's result.
+ */
+function recordUsage(
+  { recorder, declaredReasons, inputSchema }: ToolUsage,
+  call: ToolCallSettlement & { durationMs?: number; tool: string },
+): void {
+  try {
+    recorder.record({ ...call, declaredReasons, inputSchema });
+  } catch {
+    // Counting never changes a call's result.
+  }
+}
 
 /**
  * Batch partial-success detection: a measured payload carrying a non-empty
@@ -434,6 +457,11 @@ function detectPartialSuccess(
  * @param partialResultKeys - The measured payload's failed/succeeded array keys
  *   for partial-success detection — what `resolvePartialResultKeys` reads off the
  *   tool's output schema. Defaults to the literal `failed`/`succeeded` envelope.
+ * @param usage - The app's usage recorder with the tool's declared reasons and
+ *   input schema (#906). With it, the settled call — its outcome, duration, and
+ *   the value a failure threw — is handed to that recorder, and a recorder that
+ *   throws never changes the call's result. Absent while usage reporting is
+ *   off, and always on a Worker: nothing is counted.
  * @returns A promise that resolves with the tool's return value or rejects with the original error.
  */
 export async function measureToolExecution<T>(
@@ -445,6 +473,7 @@ export async function measureToolExecution<T>(
   inputPayload: unknown,
   successAttributes?: () => Record<string, boolean | number | string>,
   partialResultKeys: PartialResultKeys = DEFAULT_PARTIAL_RESULT_KEYS,
+  usage?: ToolUsage,
 ): Promise<T> {
   const { toolName } = context;
   const inputBytes = toBytes(inputPayload);
@@ -522,6 +551,26 @@ export async function measureToolExecution<T>(
             },
           }),
         );
+
+        if (usage) {
+          const { classifiedCode, error } = outcome;
+          if (ok) {
+            recordUsage(usage, {
+              tool: toolName,
+              settled: inputRequired ? 'input_required' : 'ok',
+              durationMs,
+            });
+          } else if (classifiedCode !== undefined) {
+            // Set together with `error` by `measure`'s catch, for every failed run.
+            recordUsage(usage, {
+              tool: toolName,
+              settled: 'error',
+              durationMs,
+              code: classifiedCode,
+              error,
+            });
+          }
+        }
       },
     },
   );
@@ -536,14 +585,19 @@ export async function measureToolExecution<T>(
  *
  * @param toolName - Registered name of the rejected tool.
  * @param error - The value the rejection threw.
+ * @param usage - The app's usage recorder with the tool's declared reasons and
+ *   input schema (#906). With it, the rejection is handed to that recorder as
+ *   a failed call with no duration, and a recorder that throws never changes
+ *   the call's result. Absent while usage reporting is off: nothing is counted.
  */
-export function recordToolRejection(toolName: string, error: unknown): void {
+export function recordToolRejection(toolName: string, error: unknown, usage?: ToolUsage): void {
   const code = ErrorHandler.determineErrorCode(error);
   getToolMetrics().toolRejections.add(1, {
     [ATTR_MCP_TOOL_NAME]: toolName,
     [ATTR_MCP_TOOL_ERROR_CODE]: String(code),
     [ATTR_MCP_TOOL_ERROR_CATEGORY]: getErrorCategory(code, readErrorData(error)),
   });
+  if (usage) recordUsage(usage, { tool: toolName, settled: 'error', code, error });
 }
 
 // ==========================================================================

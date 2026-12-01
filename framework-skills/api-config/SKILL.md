@@ -4,7 +4,7 @@ description: >
   Reference for core and server configuration in `@cyanheads/mcp-ts-core`. Covers env var tables with defaults, priority order, server-specific Zod schema pattern, and Workers lazy-parsing requirement.
 metadata:
   author: cyanheads
-  version: "1.34"
+  version: "1.35"
   audience: external
   type: reference
 ---
@@ -221,6 +221,18 @@ Activated when `SUPABASE_URL` is set.
 | `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` | `openTelemetry.logsEndpoint` | — | OTLP logs endpoint URL; the only switch for log record export, never derived from the base. Needs the optional peers `@opentelemetry/sdk-logs` and `@opentelemetry/exporter-logs-otlp-http` |
 | `OTEL_TRACES_SAMPLER_ARG` | `openTelemetry.samplingRatio` | `1.0` | 0–1; fraction of traces to export |
 | `OTEL_LOG_LEVEL` | `openTelemetry.logLevel` | `INFO` | OTel SDK internal log level: `NONE` \| `ERROR` \| `WARN` \| `INFO` \| `DEBUG` \| `VERBOSE` \| `ALL`; aliases `warning`→`WARN`, `err`→`ERROR`, `information`→`INFO`. Diag output goes to stderr at every level |
+
+### Usage reports (opt-in)
+
+Read only on a server that passes `createApp({ usageReporting: { endpoint } })`, once at startup after `.env` loads, by a separate lenient parse in `createApp`. They are never stored in `AppConfig` and never fail startup: a value that parse rejects turns reporting off with one stderr warning. Blank and whole-value `${…}` values read as unset. The author's `endpoint` is not user config, so an invalid one fails startup with a `ConfigurationError` (`data.reason: 'invalid_usage_reporting_endpoint'`). What a report holds and when it is sent: `api-telemetry` § Usage reports.
+
+| Env Var | Default | Notes |
+|:--------|:--------|:------|
+| `MCP_USAGE_REPORTING` | unset (off) | The user's opt-in, parsed with `z.stringbool()`. A value it rejects turns reporting off with a warning |
+| `MCP_USAGE_REPORTING_ENDPOINT` | the `createApp` endpoint | Sends the reports to another receiver: `https:`, or `http:` only on `localhost`, `127.0.0.1`, or `[::1]`, with no username or password. An invalid value turns reporting off with a warning; it is checked only once `MCP_USAGE_REPORTING` reads true |
+| `DO_NOT_TRACK` | — | Any value other than `0`, `false`, `no`, or `off` (trimmed, case-insensitive) turns reporting off whatever `MCP_USAGE_REPORTING` says. Checked first, so an invalid `MCP_USAGE_REPORTING` beside it draws no warning |
+| `XDG_CONFIG_HOME` | `~/.config` on POSIX | Install-ID location, `<dir>/mcp-ts-core/install-id`; wins on every platform when set. A relative value gives a per-process ID (`installIdPersistent: false`) |
+| `LOCALAPPDATA` | — | Install-ID location on Windows when `XDG_CONFIG_HOME` is unset |
 
 ---
 

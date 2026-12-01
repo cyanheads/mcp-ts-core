@@ -73,9 +73,12 @@ export interface CloudflareBindings extends CoreStringBindings {
  *
  * `skills` takes the tree's files as a record instead of a folder path: a
  * Worker has no filesystem to read.
+ *
+ * `CreateAppOptions.usageReporting` is omitted: usage reports are Node/Bun
+ * only, and a Worker's tool calls are never counted for one.
  */
 export interface WorkerHandlerOptions
-  extends Omit<CreateAppOptions, 'instructions' | 'skills' | 'teardown'> {
+  extends Omit<CreateAppOptions, 'instructions' | 'skills' | 'teardown' | 'usageReporting'> {
   /** Extra string CF bindings to inject into process.env (beyond the core set). */
   extraEnvBindings?: Array<[string, string]>;
   /** Extra object CF bindings (KV, R2, D1, etc.) to store on globalThis. */

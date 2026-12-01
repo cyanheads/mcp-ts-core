@@ -13,6 +13,7 @@ import type {
 import { config } from '@/config/index.js';
 import type { Context } from '@/core/context.js';
 import { readEnrichmentStore, resolveDeclaredFailure } from '@/core/context.js';
+import type { ToolUsage } from '@/core/usageReporting/usageRecorder.js';
 import { failureSeverity } from '@/mcp-server/failureSeverity.js';
 import {
   buildHandlerContext,
@@ -94,6 +95,13 @@ export function createToolHandler(
   // The handler's return value carries no marker, so the arrays partial-success
   // telemetry reads are named by the output schema — resolved once here (#524).
   const partialResultKeys = resolvePartialResultKeys(def.output.shape);
+  // The app's recorder and what it reads off the definition for each settled
+  // call (#906); absent while the app reports no usage, so nothing is counted.
+  const usage: ToolUsage | undefined = services.usageRecorder && {
+    recorder: services.usageRecorder,
+    declaredReasons: def.errors?.map((entry) => entry.reason) ?? [],
+    inputSchema: def.input,
+  };
 
   return async (input, serverContext): Promise<CallToolResult | InputRequiredResult> => {
     const request = resolveHandlerRequest(serverContext, services, notifiers);
@@ -192,6 +200,7 @@ export function createToolHandler(
             : {};
         },
         partialResultKeys,
+        usage,
       );
     } catch (error: unknown) {
       // `ctx.requestInput(...)` is protocol control flow, not a failure: return
@@ -231,7 +240,7 @@ export function createToolHandler(
           includeStack: false,
         }),
       });
-      if (!measured) recordToolRejection(def.name, failure);
+      if (!measured) recordToolRejection(def.name, failure, usage);
       /**
        * A URL elicitation goes back to the SDK as a protocol error, whose era
        * rule decides what the client receives; an `isError` result would strand

@@ -2,7 +2,7 @@
  * @fileoverview Typecheck coverage for the Cloudflare Worker entry's public
  * types: `CloudflareBindings` stays closed, so a server names its own bindings
  * by extending it, and `createWorkerHandler` refuses the `teardown` hook a
- * Worker has no lifecycle to run.
+ * Worker has no lifecycle to run and the Node/Bun-only `usageReporting`.
  * @module tests/types/worker-handler.test-d
  */
 
@@ -61,6 +61,13 @@ describe('createWorkerHandler', () => {
     createWorkerHandler({
       // @ts-expect-error Workers have no shutdown lifecycle; `teardown` is omitted from the options.
       teardown() {},
+    });
+  });
+
+  it('rejects usageReporting, which only createApp runs (#906)', () => {
+    createWorkerHandler({
+      // @ts-expect-error Usage reports are Node/Bun only; `usageReporting` is omitted from the options.
+      usageReporting: { endpoint: 'https://usage.example.com/v1/reports' },
     });
   });
 

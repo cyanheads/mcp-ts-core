@@ -18,13 +18,19 @@ import {
 } from '../../../../src/utils/internal/performance.js';
 
 // Shared OTel metric mocks (hoisted for vi.mock factory)
-const { mockCounterAdd, mockErrorCounterAdd, mockHistogramRecord, mockUpDownCounterAdd } =
-  vi.hoisted(() => ({
-    mockCounterAdd: vi.fn(),
-    mockErrorCounterAdd: vi.fn(),
-    mockHistogramRecord: vi.fn(),
-    mockUpDownCounterAdd: vi.fn(),
-  }));
+const {
+  mockCounterAdd,
+  mockErrorCounterAdd,
+  mockHistogramRecord,
+  mockRecordToolCall,
+  mockUpDownCounterAdd,
+} = vi.hoisted(() => ({
+  mockCounterAdd: vi.fn(),
+  mockErrorCounterAdd: vi.fn(),
+  mockHistogramRecord: vi.fn(),
+  mockRecordToolCall: vi.fn(),
+  mockUpDownCounterAdd: vi.fn(),
+}));
 
 vi.mock('../../../../src/utils/telemetry/metrics.js', () => ({
   createCounter: vi.fn((name: string) => ({
@@ -888,6 +894,206 @@ describe('measureToolExecution', () => {
       'mcp.tool.name': 'string-failure',
       'mcp.tool.error_category': 'server',
       'mcp.tool.outcome': 'error',
+    });
+  });
+
+  // Issue #906 — each settled call goes to the usage recorder it is measured
+  // with once, from the hook it settled in, and the existing signals do not
+  // change for it.
+  describe('the usage recorder hand-off (#906)', () => {
+    const declarations = {
+      declaredReasons: ['no_match'],
+      inputSchema: z.object({ q: z.string().describe('Query.') }),
+    };
+    /** The usage argument; its recorder's `record` is the double the assertions read. */
+    const usage = {
+      recorder: { record: mockRecordToolCall, takeWindow: () => undefined },
+      ...declarations,
+    };
+    const context = () => ({
+      toolName: 'usage-tool',
+      requestId: 'req-u',
+      timestamp: '2026-11-30T00:00:00.000Z',
+    });
+    const measured = (logic: () => Promise<unknown>, withRecorder = true, usageArg = usage) =>
+      measureToolExecution(
+        logic,
+        context(),
+        { q: 'x' },
+        undefined,
+        undefined,
+        withRecorder ? usageArg : undefined,
+      );
+    const fail = (thrown: unknown) => async () => {
+      throw thrown;
+    };
+
+    it('hands a success over as ok, with its duration and no code or error', async () => {
+      await measured(async () => ({ ok: true }));
+
+      expect(mockRecordToolCall).toHaveBeenCalledTimes(1);
+      expect(mockRecordToolCall.mock.calls[0]?.[0]).toStrictEqual({
+        tool: 'usage-tool',
+        settled: 'ok',
+        durationMs: expect.any(Number),
+        ...declarations,
+      });
+    });
+
+    it('hands an input-required round over as input_required', async () => {
+      const signal = new InputRequiredSignal({ resultType: 'input_required' } as never);
+
+      await expect(measured(fail(signal))).rejects.toBe(signal);
+
+      expect(mockRecordToolCall.mock.calls[0]?.[0]).toStrictEqual({
+        tool: 'usage-tool',
+        settled: 'input_required',
+        durationMs: expect.any(Number),
+        ...declarations,
+      });
+    });
+
+    it.each([
+      [
+        'an McpError',
+        new McpError(JsonRpcErrorCode.NotFound, 'none', { reason: 'no_match' }),
+        JsonRpcErrorCode.NotFound,
+      ],
+      [
+        'a cancellation',
+        new McpError(JsonRpcErrorCode.RequestCancelled, 'gone'),
+        JsonRpcErrorCode.RequestCancelled,
+      ],
+      ['a plain Error', new Error('boom'), JsonRpcErrorCode.InternalError],
+      ['a thrown string', 'string failure', JsonRpcErrorCode.InternalError],
+    ])('hands %s over as itself, with the code the caller receives', async (_l, thrown, code) => {
+      await expect(measured(fail(thrown))).rejects.toBe(thrown);
+
+      expect(mockRecordToolCall).toHaveBeenCalledTimes(1);
+      const record = mockRecordToolCall.mock.calls[0]?.[0];
+      expect(record).toStrictEqual({
+        tool: 'usage-tool',
+        settled: 'error',
+        durationMs: expect.any(Number),
+        code,
+        error: thrown,
+        ...declarations,
+      });
+      expect(record.error).toBe(thrown);
+    });
+
+    it('hands a value it cannot read over as itself', async () => {
+      const { proxy, revoke } = Proxy.revocable({}, {});
+      revoke();
+
+      await expect(measured(fail(proxy))).rejects.toBe(proxy);
+
+      expect(mockRecordToolCall.mock.calls[0]?.[0].error).toBe(proxy);
+      expect(mockRecordToolCall.mock.calls[0]?.[0].code).toBe(JsonRpcErrorCode.InternalError);
+    });
+
+    it('hands a rejection over as a failed call with no duration', () => {
+      const rejection = new McpError(JsonRpcErrorCode.InvalidParams, 'bad', {
+        reason: 'invalid_arguments',
+      });
+
+      recordToolRejection('usage-tool', rejection, usage);
+
+      expect(mockRecordToolCall).toHaveBeenCalledTimes(1);
+      expect(mockRecordToolCall.mock.calls[0]?.[0]).toStrictEqual({
+        tool: 'usage-tool',
+        settled: 'error',
+        code: JsonRpcErrorCode.InvalidParams,
+        error: rejection,
+        ...declarations,
+      });
+    });
+
+    it('hands nothing over when called without a recorder', async () => {
+      await measured(async () => ({ ok: true }), false);
+      await expect(measured(fail(new Error('boom')), false)).rejects.toThrow('boom');
+      recordToolRejection('usage-tool', new Error('nope'));
+
+      expect(mockRecordToolCall).not.toHaveBeenCalled();
+    });
+
+    describe('with a recorder that throws', () => {
+      const record = vi.fn(() => {
+        throw new Error('recorder fault');
+      });
+      const throwing = { ...usage, recorder: { record, takeWindow: () => undefined } };
+
+      it('resolves a success with its own value', async () => {
+        const value = { ok: true };
+
+        await expect(measured(async () => value, true, throwing)).resolves.toBe(value);
+        expect(record).toHaveBeenCalledTimes(1);
+      });
+
+      it.each([
+        ['a failure', new McpError(JsonRpcErrorCode.NotFound, 'none')],
+        ['an input-required round', new InputRequiredSignal({} as never)],
+      ])('rejects %s with what the logic threw', async (_label, thrown) => {
+        await expect(measured(fail(thrown), true, throwing)).rejects.toBe(thrown);
+        expect(record).toHaveBeenCalledTimes(1);
+      });
+
+      it('returns from a rejection without throwing', () => {
+        const rejection = new McpError(JsonRpcErrorCode.Forbidden, 'no scope');
+
+        expect(() => recordToolRejection('usage-tool', rejection, throwing)).not.toThrow();
+        expect(record).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    /**
+     * Every metric, span, and log call the measurement made, with the
+     * duration values zeroed — the one thing two runs of the same call differ in.
+     */
+    function emittedSignals(): unknown {
+      const zeroDurations = (value: unknown): unknown =>
+        JSON.parse(JSON.stringify(value ?? null), (key, v) =>
+          key === 'durationMs' || key === 'mcp.tool.duration_ms' ? 0 : v,
+        );
+      return zeroDurations({
+        counters: mockCounterAdd.mock.calls,
+        errors: mockErrorCounterAdd.mock.calls,
+        gauges: mockUpDownCounterAdd.mock.calls,
+        histograms: mockHistogramRecord.mock.calls.map(([value, attrs]) => [
+          'mcp.tool.success' in (attrs as object) ? 0 : value,
+          attrs,
+        ]),
+        logs: infoSpy.mock.calls,
+        spanAttributes: span.setAttribute.mock.calls,
+        spanAttributeSets: span.setAttributes.mock.calls,
+        spanStatuses: span.setStatus.mock.calls,
+      });
+    }
+
+    it.each([
+      ['a success', async () => ({ ok: true })],
+      ['a failure', fail(new McpError(JsonRpcErrorCode.ServiceUnavailable, 'down'))],
+      ['an input-required round', fail(new InputRequiredSignal({} as never))],
+    ])('leaves every metric, span, and log of %s as it was', async (_label, logic) => {
+      await measured(logic, false).catch(() => {});
+      const without = emittedSignals();
+      vi.clearAllMocks();
+
+      await measured(logic, true).catch(() => {});
+
+      expect(mockRecordToolCall).toHaveBeenCalledTimes(1);
+      expect(emittedSignals()).toEqual(without);
+    });
+
+    it('leaves the rejection counter as it was', () => {
+      const rejection = new McpError(JsonRpcErrorCode.Forbidden, 'no scope');
+      recordToolRejection('usage-tool', rejection);
+      const without = emittedSignals();
+      vi.clearAllMocks();
+
+      recordToolRejection('usage-tool', rejection, usage);
+
+      expect(emittedSignals()).toEqual(without);
     });
   });
 });

@@ -5,8 +5,9 @@
  * tags every schema with `_zod.def.type`, and a discriminated union tags as
  * `'union'` like any other — the discriminator on its `def` is what separates
  * the two. Kept in one place so the definition builder, the server manifest,
- * the linter, the argument-rejection hint, and the argument repair agree on
- * what a union root is and which schema and value a path names.
+ * the linter, the argument-rejection hint, the argument repair, and the usage
+ * report's field path agree on what a union root is and which schema and value
+ * a path names.
  *
  * An argument path names the value a schema received, which is not always one
  * the caller sent: below a `z.preprocess()` or a `.transform().pipe()`, Zod's
@@ -109,7 +110,7 @@ export function stepAlong(value: unknown, path: readonly PropertyKey[]): unknown
 }
 
 /** The Zod 4 definition fields {@link walkTo} reads beyond `ZodDef`'s. */
-type WalkedDef = ZodDef & {
+export type WalkedDef = ZodDef & {
   catchall?: unknown;
   in?: unknown;
   left?: unknown;
@@ -494,7 +495,7 @@ function routesThroughPipeUncached(schema: object): boolean {
  * of building a new one per step, which on a recursive schema would cost a
  * schema per level per path.
  */
-function lazyInner(schema: unknown): unknown {
+export function lazyInner(schema: unknown): unknown {
   return (schema as { _zod: { innerType: unknown } })._zod.innerType;
 }
 
@@ -573,7 +574,7 @@ function walkTo<T>(
  * declares none there. A key an object leaves undeclared enters its author's
  * `.catchall()`, the schema Zod parses that key's value with.
  */
-function childAt(def: WalkedDef | undefined, step: PropertyKey): unknown {
+export function childAt(def: WalkedDef | undefined, step: PropertyKey): unknown {
   switch (def?.type) {
     case 'object':
       if (typeof step !== 'string') return undefined;

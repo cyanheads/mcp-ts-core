@@ -4,7 +4,7 @@ description: >
   Cloudflare Workers deployment using `createWorkerHandler` from `@cyanheads/mcp-ts-core/worker`. Covers the full handler signature, binding types, CloudflareBindings extensibility, runtime compatibility guards, and wrangler.toml requirements.
 metadata:
   author: cyanheads
-  version: "1.15"
+  version: "1.16"
   audience: external
   type: reference
 ---
@@ -268,7 +268,7 @@ export default createWorkerHandler({
 });
 ```
 
-Plain strings work the same as on `createApp`. Type extends `Omit<CreateAppOptions, 'instructions' | 'skills' | 'teardown'>`: `instructions` and `skills` are the two options whose shape differs between Node and Worker entry points, and `teardown` does not exist on Workers (an isolate is evicted without notice).
+Plain strings work the same as on `createApp`. Type extends `Omit<CreateAppOptions, 'instructions' | 'skills' | 'teardown' | 'usageReporting'>`: `instructions` and `skills` are the two options whose shape differs between Node and Worker entry points, `teardown` does not exist on Workers (an isolate is evicted without notice), and usage reports are Node/Bun only, so a Worker's tool calls are never counted for one.
 
 **Lazy env parsing is mandatory.** The framework writes bindings into `process.env` at request time via `injectEnvVars()`, after all static module imports complete. Under `nodejs_compat` with a `compatibility_date` of 2025-04-01 or later, a same-named binding is already in `process.env` at module load, but a renamed one (`extraEnvBindings` targets, `ENVIRONMENT` → `NODE_ENV`, `LOG_LEVEL` → `MCP_LOG_LEVEL`) is not, and with `nodejs_compat_do_not_populate_process_env` none are. Never parse `process.env` at module top-level in Workers:
 

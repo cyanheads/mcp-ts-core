@@ -9,6 +9,7 @@ import type { ServerContext } from '@modelcontextprotocol/server';
 
 import { config } from '@/config/index.js';
 import { attachTypedFail, type Context, createContext } from '@/core/context.js';
+import type { UsageRecorder } from '@/core/usageReporting/usageRecorder.js';
 import {
   type ClientCapabilityView,
   createContextInputs,
@@ -58,6 +59,13 @@ export interface HandlerServices {
    */
   requestState?: RequestStateSealer;
   storage: StorageService;
+  /**
+   * The app's usage recorder (#906), which every settled tool call is counted
+   * into. Wired from the reporter `createApp` creates while usage reporting is
+   * on; absent otherwise, and always on a Worker, and then nothing is counted.
+   * Tools only.
+   */
+  usageRecorder?: UsageRecorder;
 }
 
 /** What a factory derives once per request from the SDK's `ServerContext`. */

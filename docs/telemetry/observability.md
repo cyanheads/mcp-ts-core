@@ -8,7 +8,7 @@ This doc is the catalog of what's emitted and how to listen to it. For the API s
 
 ## Enabling export
 
-OTel is **off by default**. Setting `OTEL_ENABLED=true` alone does nothing — you also need an OTLP endpoint. Without an endpoint, the SDK is configured but nothing leaves the process.
+OTel is **off by default**. Setting `OTEL_ENABLED=true` alone does nothing — you also need an OTLP endpoint. Without an endpoint, the SDK is configured but no OTel data leaves the process. Usage reports, an opt-in summary of tool calls sent once a day and at shutdown to a receiver the server's author runs, are a separate channel; see [`api-telemetry` § Usage reports](../../framework-skills/api-telemetry/SKILL.md#usage-reports).
 
 | Env var | Default | Purpose |
 |:--------|:--------|:--------|

@@ -14,6 +14,7 @@ import {
 } from '@modelcontextprotocol/server';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { z } from 'zod';
+import { resolveAppRoot } from '@/config/appRoot.js';
 import { loadEnvFile, preloadEnvFile } from '@/config/envFile.js';
 import { config, normalizeEnv, resetConfig } from '@/config/index.js';
 import { startGcPressureLoop } from '@/core/gcPressure.js';
@@ -22,6 +23,16 @@ import {
   type LandingConfig,
   type ServerManifest,
 } from '@/core/serverManifest.js';
+import type { UsageRecorder } from '@/core/usageReporting/usageRecorder.js';
+import {
+  createUsageReporter,
+  type UsageReporter,
+  type UsageReporterOptions,
+} from '@/core/usageReporting/usageReporter.js';
+import {
+  resolveUsageReporting,
+  type UsageReportingSettings,
+} from '@/core/usageReporting/usageReportingSettings.js';
 import { assertValidCacheHints, type CacheHints } from '@/mcp-server/cacheHints.js';
 import { createRequestStateSealer } from '@/mcp-server/inputRequired.js';
 import { notifierFor } from '@/mcp-server/notifications.js';
@@ -126,6 +137,16 @@ export type SupabaseClientHandle = object;
  * timer, not to the timer: 1 on a signal or a fatal error, 0 on stdin EOF.
  */
 const SHUTDOWN_BACKSTOP_MS = 10_000;
+
+/** How often a running server sends its open usage-report window (#906). */
+const USAGE_REPORT_INTERVAL_MS = 24 * 60 * 60 * 1000;
+/** Request timeout of the daily usage report. */
+const USAGE_REPORT_DAILY_TIMEOUT_MS = 5_000;
+/**
+ * Request timeout of the usage report sent at shutdown. Short, so a collector
+ * that never answers cannot hold up the exit.
+ */
+const USAGE_REPORT_SHUTDOWN_TIMEOUT_MS = 1_500;
 
 /** Options for {@link createApp}. All arrays default to empty. */
 export interface CreateAppOptions<TSupabaseClient extends object = SupabaseClientHandle> {
@@ -362,6 +383,30 @@ export interface CreateAppOptions<TSupabaseClient extends object = SupabaseClien
   title?: string;
   /** Tool definitions. */
   tools?: AnyToolDef[];
+  /**
+   * Opts the server in to usage reports: a JSON summary of tool-call counts,
+   * failure kinds, and latency buckets, POSTed to `endpoint` once a day and at
+   * shutdown. The user decides whether anything is sent: nothing is unless
+   * `MCP_USAGE_REPORTING` reads true, `DO_NOT_TRACK` turns reporting off
+   * regardless, and `MCP_USAGE_REPORTING_ENDPOINT` redirects the reports. A
+   * window with no tool calls sends nothing. Argument values, outputs, error
+   * messages, and upstream hosts are never sent. While reporting is on, one
+   * stderr line at startup names where reports go.
+   *
+   * `endpoint` must be an `https:` URL — plain `http:` only on `localhost`,
+   * `127.0.0.1`, or `[::1]` — with no username or password. Anything else fails
+   * startup with a `ConfigurationError`, whether or not the user opted in. A
+   * bad user value never fails startup: reporting turns off with a stderr
+   * warning.
+   *
+   * Node/Bun only; `createWorkerHandler` does not accept this option.
+   *
+   * @example `usageReporting: { endpoint: 'https://usage.example.com/v1/reports' }`
+   */
+  usageReporting?: {
+    /** Where reports are POSTed: a collector the server's author runs. */
+    endpoint: string;
+  };
   /** Server version — overrides package.json and MCP_SERVER_VERSION env var. */
   version?: string;
   /**
@@ -413,7 +458,8 @@ export interface ServerHandle<TSupabaseClient extends object = SupabaseClientHan
   /** Read-only access to core services for integration testing or embedding. */
   readonly services: CoreServices<TSupabaseClient>;
   /**
-   * Initiates graceful shutdown: stops the transport, runs
+   * Initiates graceful shutdown: stops the transport, sends the open usage
+   * report when {@link CreateAppOptions.usageReporting} is on, runs
    * {@link CreateAppOptions.teardown}, disposes core services, flushes OTEL,
    * and closes the logger. Idempotent — a second call is a no-op.
    *
@@ -448,12 +494,15 @@ export interface ComposedApp<TSupabaseClient extends object = SupabaseClientHand
 
 /**
  * @internal What {@link composeServices} accepts: the `createApp` options, with
- * `skills` widened to the record form `createWorkerHandler` passes.
+ * `skills` widened to the record form `createWorkerHandler` passes, plus the
+ * app's usage recorder, which only `createApp` passes, and only while it
+ * reports usage (#906). Every tool handler the app builds — one set per
+ * server instance, so per HTTP session — counts into that one recorder.
  */
 export type ComposeOptions<TSupabaseClient extends object = SupabaseClientHandle> = Omit<
   CreateAppOptions<TSupabaseClient>,
   'skills'
-> & { skills?: string | SkillFilesRecord };
+> & { skills?: string | SkillFilesRecord; usageRecorder?: UsageRecorder };
 
 /**
  * Widens the shorthand `sessionMode: 'stateless'` to its object form so both
@@ -697,6 +746,7 @@ export async function composeServices<TSupabaseClient extends object = SupabaseC
     exposeStatelessSessionId,
     ...(options.input && { input: options.input }),
     ...(requestState && { requestState }),
+    ...(options.usageRecorder && { usageRecorder: options.usageRecorder }),
   });
   const resourceRegistry = new ResourceRegistry(resources, {
     logger,
@@ -849,6 +899,60 @@ function assertSupportedNodeVersion(): void {
   );
 }
 
+/** What {@link prepareUsageReporting} decided for one app. */
+interface UsageReportingStartup {
+  /**
+   * The one stderr line startup writes about usage reporting: where reports
+   * go while it is on, or why a user value or a missing application root
+   * turned it off. `undefined` when there is nothing to say.
+   */
+  notice: string | undefined;
+  /** The app's reporter while reporting is on; its recorder goes to the app's tool handlers. */
+  reporter: UsageReporter | undefined;
+}
+
+/**
+ * Puts the usage-reporting settings into effect for one app (#906). When
+ * reporting is on, creates the app's reporter, whose recorder `createApp`
+ * hands to that app's tool handlers through `composeServices`, so the
+ * reporter exists before any handler does. The stderr line is returned rather
+ * than written, so startup writes it where it always has: after composition
+ * and `setup()`. The line names the endpoint's origin and path, never the
+ * query, which can carry a token.
+ *
+ * The reported identity is the `createApp` `name` / `version`, else the
+ * application root's `package.json` — never `MCP_SERVER_NAME` /
+ * `MCP_SERVER_VERSION`, which are user config. With no application root, a
+ * failure's stack frame has no root to be cut at, so reporting stays off.
+ */
+function prepareUsageReporting(
+  settings: UsageReportingSettings,
+  identity: Pick<CreateAppOptions, 'name' | 'version'>,
+  transport: UsageReporterOptions['transport'],
+): UsageReportingStartup {
+  if (!settings.enabled) return { notice: settings.warning, reporter: undefined };
+  const appRoot = resolveAppRoot();
+  const name = identity.name || appRoot?.manifest.name;
+  const version = identity.version || appRoot?.manifest.version;
+  if (!appRoot || !name || !version) {
+    return {
+      notice:
+        "Usage reporting is off: no package.json naming this server and its version was found above the server's entry module.",
+      reporter: undefined,
+    };
+  }
+  const { endpoint } = settings;
+  return {
+    notice: `Usage reporting is on: a summary of tool calls goes to ${endpoint.origin}${endpoint.pathname} once a day and at shutdown. Set MCP_USAGE_REPORTING=false to stop.`,
+    reporter: createUsageReporter({
+      endpoint,
+      server: { name, version },
+      transport,
+      appRootDir: appRoot.dir,
+    }),
+  };
+}
+
 /**
  * Composes the application, initializes all services, starts transport,
  * and registers signal/error handlers. This is the complete entry point
@@ -875,6 +979,7 @@ export async function createApp<TSupabaseClient extends object = SupabaseClientH
    * The engines check lives here, not in composeServices, which Workers share.
    */
   let composed: ComposedApp<TSupabaseClient>;
+  let usageReporting: UsageReportingStartup;
   try {
     assertSupportedNodeVersion();
     // Retries a load the preload above deferred, so a .env that cannot load
@@ -886,7 +991,20 @@ export async function createApp<TSupabaseClient extends object = SupabaseClientH
     // parses the config, so an invalid environment fails here, through the
     // same banner.
     if (config.mcpTransportType === 'stdio') routeConsoleToStderr();
-    composed = await composeServices<TSupabaseClient>(options);
+    // An invalid author endpoint fails here, through the banner, before any
+    // service exists. The user's variables, read now that .env has loaded,
+    // never fail startup. The reporter is created before composition so its
+    // recorder reaches this app's tool handlers, and only this app's.
+    usageReporting = prepareUsageReporting(
+      resolveUsageReporting(options.usageReporting, process.env),
+      options,
+      config.mcpTransportType,
+    );
+    const usageRecorder = usageReporting.reporter?.recorder;
+    composed = await composeServices<TSupabaseClient>({
+      ...options,
+      ...(usageRecorder && { usageRecorder }),
+    });
   } catch (err) {
     // Composition runs before the logger has sinks, so anything it logged —
     // including a consumer `setup()` line describing what failed — is still
@@ -1027,6 +1145,14 @@ export async function createApp<TSupabaseClient extends object = SupabaseClientH
 
   logger.info(`Starting ${config.mcpServerName} (v${config.mcpServerVersion})...`, startupContext);
 
+  // --- Usage reports: counting started at composition, before the transport serves a call ---
+  // Written with `process.stderr.write`: the logger is filtered by
+  // `MCP_LOG_LEVEL`, and the startup banner prints only on a TTY, which a
+  // client-launched stdio server never has.
+  if (usageReporting.notice) process.stderr.write(`${usageReporting.notice}\n`);
+  const usageReporter = usageReporting.reporter;
+  let usageReportTimer: ReturnType<typeof setInterval> | undefined;
+
   // --- Shutdown ---
   const { teardown } = options;
   let isShuttingDown = false;
@@ -1119,6 +1245,18 @@ export async function createApp<TSupabaseClient extends object = SupabaseClientH
             await transportManager.stop(signal);
           });
         });
+
+        // Right after the transport: every call it served is counted, and the
+        // send — bounded by its request timeout — runs before a slow teardown.
+        // The recorder stays attached: only this app's stopped handlers can
+        // reach it, and a call settling after the send lands in a window that
+        // is never sent.
+        if (usageReporter) {
+          await attemptCleanup('usage-report', async () => {
+            clearInterval(usageReportTimer);
+            await usageReporter.flush(USAGE_REPORT_SHUTDOWN_TIMEOUT_MS);
+          });
+        }
 
         // Consumer teardown sits between the transport stopping and the
         // framework disposing its own services: no request can still be in
@@ -1299,6 +1437,16 @@ export async function createApp<TSupabaseClient extends object = SupabaseClientH
   // shutdown by this point.
   if (config.mcpTransportType === 'stdio') {
     stopWatchingStdin = observeStdinEof({ onEof: onStdinEof });
+  }
+
+  // Armed only once the transport is serving, so a startup failure never arms
+  // it. Unref'd: a pending daily report never holds the process open. `flush`
+  // never rejects and its request carries its own timeout.
+  if (usageReporter) {
+    usageReportTimer = setInterval(() => {
+      void usageReporter.flush(USAGE_REPORT_DAILY_TIMEOUT_MS);
+    }, USAGE_REPORT_INTERVAL_MS);
+    usageReportTimer.unref();
   }
 
   logger.info(`${config.mcpServerName} is now running and ready.`, startupContext);
