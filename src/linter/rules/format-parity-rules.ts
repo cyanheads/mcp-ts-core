@@ -11,11 +11,13 @@
  * invisible to `content[]`-only clients, silently diverging the two surfaces.
  *
  * Approach: sentinel injection.
- *   1. Walk the output schema, build a synthetic value where every leaf is a
+ *   1. Walk the output schema and build synthetic values where every leaf is a
  *      uniquely identifiable sentinel (distinctive alphanumeric string, large
  *      number, or — where the schema dictates the value — a boolean/enum member/
- *      literal, which falls back to key-name matching).
- *   2. Invoke `def.format(synthetic)` once and concatenate `content[].text`.
+ *      literal, which falls back to key-name matching). Sibling fields share
+ *      samples and a union adds one per branch (see `sampleCount`); together
+ *      the samples reach every branch of every union at any depth.
+ *   2. Invoke `def.format()` on each sample and concatenate `content[].text`.
  *   3. For each leaf path, verify either the sentinel value or the field's key
  *      name appears in the rendered text. Schema-dictated sentinels must appear
  *      as a delimited token, since a short member like `full` collides with
@@ -24,8 +26,8 @@
  *      guard could not reach.
  *
  * Deterministic, dependency-free. Runs inside `validateDefinitions()` alongside
- * every other lint rule — picked up automatically by `bun run lint:mcp`,
- * `bun run devcheck`, and `createApp()` startup validation.
+ * every other lint rule — picked up automatically by `bun run lint:mcp` and
+ * `bun run devcheck`. `createApp()` never runs it.
  *
  * @module src/linter/rules/format-parity-rules
  */
@@ -38,8 +40,8 @@ interface SentinelLeaf {
   /** Trailing key segment (no array notation) for fallback key-name matching. */
   keyName: string;
   /**
-   * 'strict'     — sentinel is distinctive (string/number); pass iff it appears
-   *                anywhere in the rendered text.
+   * 'strict'     — sentinel is distinctive (string / number / untyped `any` or
+   *                `unknown`); pass iff it appears anywhere in the rendered text.
    * 'permissive' — sentinel is a value the schema itself constrains (boolean /
    *                enum member / literal), so it can collide with incidental
    *                output. Matched as a delimited token rather than a bare
@@ -53,28 +55,37 @@ interface SentinelLeaf {
   sentinel: unknown;
 }
 
-interface WalkState {
+/**
+ * One synthetic sample under construction: the leaves it places, in walk order,
+ * and the counters that mint its string and number sentinels. Sentinels only
+ * need to be unique within the sample `format()` renders, so each sample counts
+ * from zero.
+ */
+interface SampleState {
   leaves: SentinelLeaf[];
   numberIndex: number;
+  stringIndex: number;
 }
 
-interface SyntheticVariant extends WalkState {
+/** A built synthetic sample: the value handed to `format()` and the leaves it carries. */
+interface SyntheticSample {
+  leaves: SentinelLeaf[];
   value: unknown;
 }
 
 /**
- * Walk-wide sink for facts that outlive a single variant. `truncatedPaths`
- * collects every schema path the depth guard declined to descend into, so the
- * bail surfaces as "not evaluated" instead of degrading into an indistinguishable
- * resolved-to-nothing state.
+ * Walk-wide state shared by every sample. `counts` memoizes `sampleCount` per
+ * schema node and depth. `truncatedPaths` collects every schema path the depth
+ * guard declined to descend into, so the bail surfaces as "not evaluated"
+ * instead of degrading into an indistinguishable resolved-to-nothing state.
  */
 interface WalkContext {
+  counts: Map<unknown, Map<number, number>>;
   truncatedPaths: Set<string>;
 }
 
 /**
- * Maximum schema nesting the sentinel walk descends. The bound exists because
- * every array / union / record hop multiplies the variant set, and a
+ * Maximum schema nesting the sentinel walk descends. The bound exists because a
  * self-referential shape (Zod 4 recursive objects use getters) would otherwise
  * recurse forever. Anything past it is reported via `format-parity-depth-limit`
  * rather than passed.
@@ -112,68 +123,126 @@ function unwrapSchema(schema: unknown): unknown {
  * alphanumeric run is inert under markdown escaping, HTML escaping, and URL
  * encoding alike, so the matcher needs no branch per escaping convention.
  *
- * Path separators fold to `Q` rather than being dropped, so `a.bc` and `ab.c`
- * keep distinct sentinels.
+ * `index` is the leaf's position among its sample's string leaves, and `Z`
+ * closes it. The prefix holds no digit and no `Z`, so one sentinel can only
+ * occur inside another when the two indexes match: `MCPPARITY1Z` is not in
+ * `MCPPARITY12Z`. A field therefore passes only when its own sentinel renders.
+ * A path-derived sentinel could not promise that — `name`'s was a prefix of
+ * `nameFull`'s.
  */
-function stringSentinel(path: string): string {
-  return `MCPPARITY${path.replace(/[^A-Za-z0-9]+/g, 'Q')}`;
+function stringSentinel(index: number): string {
+  return `MCPPARITY${index}Z`;
 }
 
-/** Terminal variant: append one leaf and use its sentinel as the synthetic value. */
-function leafVariant(
-  state: WalkState,
-  leaf: SentinelLeaf,
-  numberIndex = state.numberIndex,
-): SyntheticVariant {
-  return {
-    value: leaf.sentinel,
-    numberIndex,
-    leaves: [...state.leaves, leaf],
-  };
+/** Appends `leaf` to the sample and returns its sentinel as the synthetic value. */
+function placeLeaf(state: SampleState, leaf: SentinelLeaf): unknown {
+  state.leaves.push(leaf);
+  return leaf.sentinel;
 }
 
-/** Builds synthetic values and collects every leaf path for each union branch. */
-function walkVariants(
+/**
+ * How many samples it takes to reach every union branch under `schema`: 1 for a
+ * leaf, the element's count for an array or record, the sum of branch counts for
+ * a union, the largest child count for an object or tuple, and 1 past
+ * `MAX_WALK_DEPTH`. Memoized per node and depth, since `buildSample` asks again
+ * at every object and tuple, and the depth guard can cut one occurrence of a
+ * shared node short and not another.
+ */
+function sampleCount(schema: unknown, ctx: WalkContext, depth: number): number {
+  if (depth > MAX_WALK_DEPTH) return 1;
+  const node = unwrapSchema(schema);
+  const byDepth = ctx.counts.get(node) ?? new Map<number, number>();
+  const memo = byDepth.get(depth);
+  if (memo !== undefined) return memo;
+
+  const n = node as Record<string, unknown>;
+  const childDepth = depth + 1;
+  const largest = (children: unknown[]) =>
+    children.reduce<number>((max, child) => Math.max(max, sampleCount(child, ctx, childDepth)), 1);
+  let count = 1;
+  switch (zodTypeOf(node)) {
+    case 'array':
+      count = sampleCount(getDefElement(n), ctx, childDepth);
+      break;
+    case 'object':
+      count = largest(Object.values(getShape(n)));
+      break;
+    case 'union':
+    case 'discriminated_union': {
+      const options = getDefOptions(n) ?? [];
+      if (options.length > 0) {
+        count = options.reduce<number>(
+          (sum, option) => sum + sampleCount(option, ctx, childDepth),
+          0,
+        );
+      }
+      break;
+    }
+    case 'record': {
+      const valueSchema = getDefValueType(n);
+      if (valueSchema) count = sampleCount(valueSchema, ctx, childDepth);
+      break;
+    }
+    case 'tuple': {
+      const items = getDefItems(n);
+      if (Array.isArray(items)) count = largest(items);
+      break;
+    }
+  }
+
+  byDepth.set(depth, count);
+  ctx.counts.set(node, byDepth);
+  return count;
+}
+
+/**
+ * Builds sample `i` (`0 <= i < sampleCount`) of `schema`, placing every leaf it
+ * reaches into `state`. An object or tuple gives each child its sample
+ * `i mod count(child)`; a union hands `i` to the branch whose range of indexes
+ * holds it. So every node receives every index below its own count, and the
+ * samples together reach every branch of every union at any depth.
+ */
+function buildSample(
   schema: unknown,
+  i: number,
   path: string,
   keyName: string,
-  state: WalkState,
+  state: SampleState,
   ctx: WalkContext,
   depth = 0,
-): SyntheticVariant[] {
+): unknown {
   if (depth > MAX_WALK_DEPTH) {
     ctx.truncatedPaths.add(path || keyName || '<root>');
-    return [{ ...state, value: null }];
+    return null;
   }
 
   const node = unwrapSchema(schema);
-  const type = zodTypeOf(node);
   const n = node as Record<string, unknown>;
+  const childDepth = depth + 1;
 
-  switch (type) {
+  switch (zodTypeOf(node)) {
+    // An untyped value reaches content[] however format() renders it
+    // (`JSON.stringify`, `String()`), so it takes a string sentinel like a
+    // string leaf — a null sample could only ever pass on its key name.
+    case 'any':
+    case 'unknown':
     case 'string': {
-      const sentinel = stringSentinel(path || keyName || 'root');
-      return [leafVariant(state, { path, keyName, sentinel, matchStrategy: 'strict' })];
+      const sentinel = stringSentinel(state.stringIndex++);
+      return placeLeaf(state, { path, keyName, sentinel, matchStrategy: 'strict' });
     }
     case 'number':
     case 'int':
     case 'bigint': {
-      const sentinel = 900_000_001 + state.numberIndex;
-      return [
-        leafVariant(
-          state,
-          { path, keyName, sentinel, matchStrategy: 'strict' },
-          state.numberIndex + 1,
-        ),
-      ];
+      const sentinel = 900_000_001 + state.numberIndex++;
+      return placeLeaf(state, { path, keyName, sentinel, matchStrategy: 'strict' });
     }
     case 'boolean':
-      return [leafVariant(state, { path, keyName, sentinel: true, matchStrategy: 'permissive' })];
+      return placeLeaf(state, { path, keyName, sentinel: true, matchStrategy: 'permissive' });
     case 'enum': {
       // Zod 4 exposes options as array on the schema itself.
       const options = (n.options as unknown[] | undefined) ?? getDefOptions(n);
       const value = Array.isArray(options) && options.length > 0 ? options[0] : '';
-      return [leafVariant(state, { path, keyName, sentinel: value, matchStrategy: 'permissive' })];
+      return placeLeaf(state, { path, keyName, sentinel: value, matchStrategy: 'permissive' });
     }
     case 'literal': {
       // Read the def, never the instance getter: Zod 4's `.value` throws on a
@@ -182,99 +251,77 @@ function walkVariants(
       // `.values` is a Set, so an index read on it yields undefined. `_zod.def.values`
       // is a plain array for single- and multi-value literals alike.
       const value = getDefValue(n);
-      return [leafVariant(state, { path, keyName, sentinel: value, matchStrategy: 'permissive' })];
+      return placeLeaf(state, { path, keyName, sentinel: value, matchStrategy: 'permissive' });
     }
-    case 'array': {
-      const element = (n.element as unknown) ?? getDefElement(n);
-      return walkVariants(element, `${path}[]`, keyName, state, ctx, depth + 1).map((variant) => ({
-        ...variant,
-        value: [variant.value],
-      }));
-    }
-    case 'object': {
-      const shape = (n.shape as Record<string, unknown> | undefined) ?? {};
-      let variants: SyntheticVariant[] = [{ ...state, value: {} }];
-
-      for (const [key, childSchema] of Object.entries(shape)) {
-        const childPath = path ? `${path}.${key}` : key;
-        const nextVariants: SyntheticVariant[] = [];
-
-        for (const variant of variants) {
-          for (const child of walkVariants(
-            childSchema,
-            childPath,
+    case 'array':
+      return [buildSample(getDefElement(n), i, `${path}[]`, keyName, state, ctx, childDepth)];
+    case 'object':
+      return Object.fromEntries(
+        Object.entries(getShape(n)).map(([key, child]) => [
+          key,
+          buildSample(
+            child,
+            i % sampleCount(child, ctx, childDepth),
+            path ? `${path}.${key}` : key,
             key,
-            { leaves: variant.leaves, numberIndex: variant.numberIndex },
+            state,
             ctx,
-            depth + 1,
-          )) {
-            nextVariants.push({
-              value: { ...(variant.value as Record<string, unknown>), [key]: child.value },
-              leaves: child.leaves,
-              numberIndex: child.numberIndex,
-            });
-          }
-        }
-
-        variants = nextVariants;
-      }
-
-      return variants;
-    }
+            childDepth,
+          ),
+        ]),
+      );
     case 'union':
     case 'discriminated_union': {
-      const options = getDefOptions(n);
-      if (Array.isArray(options) && options.length > 0) {
-        return options.flatMap((option) =>
-          walkVariants(option, path, keyName, state, ctx, depth + 1),
-        );
+      const options = getDefOptions(n) ?? [];
+      if (options.length === 0) return null;
+      // Each branch owns the next `count(branch)` indexes; the last takes the rest.
+      let rest = i;
+      for (const option of options.slice(0, -1)) {
+        const count = sampleCount(option, ctx, childDepth);
+        if (rest < count) return buildSample(option, rest, path, keyName, state, ctx, childDepth);
+        rest -= count;
       }
-      return [{ ...state, value: null }];
+      return buildSample(options.at(-1), rest, path, keyName, state, ctx, childDepth);
     }
     case 'record': {
       const valueSchema = getDefValueType(n);
-      if (valueSchema) {
-        return walkVariants(valueSchema, `${path}.<key>`, keyName, state, ctx, depth + 1).map(
-          (variant) => ({
-            ...variant,
-            value: { parity_key: variant.value },
-          }),
-        );
-      }
-      return [{ ...state, value: {} }];
+      if (!valueSchema) return {};
+      return {
+        parity_key: buildSample(valueSchema, i, `${path}.<key>`, keyName, state, ctx, childDepth),
+      };
     }
     case 'tuple': {
       const items = getDefItems(n);
-      if (!Array.isArray(items)) return [{ ...state, value: [] }];
-
-      let variants: SyntheticVariant[] = [{ ...state, value: [] }];
-      for (const [i, item] of items.entries()) {
-        const nextVariants: SyntheticVariant[] = [];
-        for (const variant of variants) {
-          for (const child of walkVariants(
-            item,
-            `${path}[${i}]`,
-            keyName,
-            { leaves: variant.leaves, numberIndex: variant.numberIndex },
-            ctx,
-            depth + 1,
-          )) {
-            nextVariants.push({
-              value: [...(variant.value as unknown[]), child.value],
-              leaves: child.leaves,
-              numberIndex: child.numberIndex,
-            });
-          }
-        }
-        variants = nextVariants;
-      }
-      return variants;
+      if (!Array.isArray(items)) return [];
+      return items.map((item, k) =>
+        buildSample(
+          item,
+          i % sampleCount(item, ctx, childDepth),
+          `${path}[${k}]`,
+          keyName,
+          state,
+          ctx,
+          childDepth,
+        ),
+      );
     }
     default:
       // Unknown/unsupported type — emit leaf with permissive fallback so the
       // rule still asks "did format render this field's key somehow?"
-      return [leafVariant(state, { path, keyName, sentinel: null, matchStrategy: 'permissive' })];
+      return placeLeaf(state, { path, keyName, sentinel: null, matchStrategy: 'permissive' });
   }
+}
+
+/**
+ * Builds the `sampleCount(output)` synthetic samples `format()` is checked
+ * against. Together they reach every branch of every union in the schema.
+ */
+function buildSamples(output: unknown, ctx: WalkContext): SyntheticSample[] {
+  return Array.from({ length: sampleCount(output, ctx, 0) }, (_, i) => {
+    const state: SampleState = { leaves: [], numberIndex: 0, stringIndex: 0 };
+    const value = buildSample(output, i, '', '', state, ctx);
+    return { value, leaves: state.leaves };
+  });
 }
 
 function getDefOptions(node: Record<string, unknown>): unknown[] | undefined {
@@ -293,7 +340,12 @@ function getDefValue(node: Record<string, unknown>): unknown {
 }
 
 function getDefElement(node: Record<string, unknown>): unknown {
-  return zodDef(node)?.element;
+  return (node.element as unknown) ?? zodDef(node)?.element;
+}
+
+/** An object's field schemas; an object node without a shape has no fields. */
+function getShape(node: Record<string, unknown>): Record<string, unknown> {
+  return (node.shape as Record<string, unknown> | undefined) ?? {};
 }
 
 function getDefValueType(node: Record<string, unknown>): unknown {
@@ -471,12 +523,12 @@ export function lintFormatParity(def: unknown, displayName: string): LintDiagnos
   if (zodTypeOf(output) !== 'object') return [];
   if (typeof format !== 'function') return [];
 
-  // Build synthetic samples. Union schemas produce one sample per branch so
+  // Build synthetic samples. Together they reach every union branch, so
   // list/detail variants are checked against their own formatter path.
-  const walkContext: WalkContext = { truncatedPaths: new Set() };
-  let syntheticVariants: SyntheticVariant[];
+  const walkContext: WalkContext = { counts: new Map(), truncatedPaths: new Set() };
+  let samples: SyntheticSample[];
   try {
-    syntheticVariants = walkVariants(output, '', '', { leaves: [], numberIndex: 0 }, walkContext);
+    samples = buildSamples(output, walkContext);
   } catch (err) {
     return [
       {
@@ -507,14 +559,14 @@ export function lintFormatParity(def: unknown, displayName: string): LintDiagnos
     definitionName: displayName,
   }));
 
-  if (syntheticVariants.every((variant) => variant.leaves.length === 0)) return depthDiagnostics;
+  if (samples.every((sample) => sample.leaves.length === 0)) return depthDiagnostics;
 
-  // Run format() and verify each leaf for every variant.
+  // Run format() and verify each leaf for every sample.
   const diagnosticsByPath = new Map<string, LintDiagnostic>();
-  for (const variant of syntheticVariants) {
+  for (const sample of samples) {
     let rendered: string;
     try {
-      const result = (format as (r: unknown) => unknown)(variant.value);
+      const result = (format as (r: unknown) => unknown)(sample.value);
       rendered = extractText(result);
     } catch (err) {
       return [
@@ -531,7 +583,7 @@ export function lintFormatParity(def: unknown, displayName: string): LintDiagnos
       ];
     }
 
-    for (const leaf of variant.leaves) {
+    for (const leaf of sample.leaves) {
       if (leafIsRendered(leaf, rendered)) continue;
       const displayPath = leaf.path || leaf.keyName || '<root>';
       if (diagnosticsByPath.has(displayPath)) continue;

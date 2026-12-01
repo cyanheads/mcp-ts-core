@@ -4,7 +4,7 @@
  */
 
 import type { ContentBlock } from '@modelcontextprotocol/server';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 
 import { lintFormatParity } from '@/linter/rules/format-parity-rules.js';
@@ -33,6 +33,23 @@ function parityErrors(def: unknown) {
   return lintFormatParity(def, (def as { name: string }).name).filter(
     (d) => d.severity === 'error',
   );
+}
+
+/** The output paths named by `format-parity` errors, in report order. */
+function missingPaths(def: unknown): (string | undefined)[] {
+  return parityErrors(def).map((d) => d.message.match(/output field '([^']+)'/)?.[1]);
+}
+
+/** A format() spy that renders the whole sample as JSON, minus any key `drop` names. */
+function jsonFormat(drop: string[] = []) {
+  return vi.fn((result: unknown): ContentBlock[] => [
+    {
+      type: 'text',
+      text: JSON.stringify(result, (key, value: unknown) =>
+        drop.includes(key) ? undefined : value,
+      ),
+    },
+  ]);
 }
 
 // ---------------------------------------------------------------------------
@@ -444,6 +461,146 @@ describe('lintFormatParity — union variants', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Sample count — format() runs count(output) times
+// ---------------------------------------------------------------------------
+
+/** A union of `n` branches: a string, then a one-field object per extra branch. */
+function unionOf(n: number, tag: string) {
+  const [first, ...rest] = Array.from({ length: n }, (_, k) =>
+    k === 0 ? z.string() : z.object({ [`${tag}${k}`]: z.string() }),
+  );
+  return z.union([first as z.ZodTypeAny, ...rest]);
+}
+
+/** `inner` under `depth` nested objects keyed `child`. */
+function nestedAround(depth: number, inner: z.ZodTypeAny): z.ZodTypeAny {
+  return depth === 0 ? inner : z.object({ child: nestedAround(depth - 1, inner) });
+}
+
+describe('lintFormatParity — sample count', () => {
+  it.each([
+    ['1 for a leaf', z.object({ a: z.string() }), 1],
+    ["the element's count for an array", z.object({ a: z.array(unionOf(3, 'a')) }), 3],
+    ["the value's count for a record", z.object({ a: z.record(z.string(), unionOf(2, 'a')) }), 2],
+    [
+      'the sum of branch counts for a union',
+      z.object({ a: z.union([z.object({ b: unionOf(2, 'b') }), z.string()]) }),
+      3,
+    ],
+    [
+      'the largest child count for an object',
+      z.object({ a: unionOf(2, 'a'), b: unionOf(3, 'b') }),
+      3,
+    ],
+    [
+      'the largest item count for a tuple',
+      z.object({ a: z.tuple([unionOf(2, 'a'), unionOf(4, 'b')]) }),
+      4,
+    ],
+    [
+      '1 past the depth limit',
+      z.object({ shown: z.string(), deep: nestedAround(8, unionOf(3, 'd')) }),
+      1,
+    ],
+  ])('runs format() count(output) times: %s', (_label, output, calls) => {
+    const format = jsonFormat();
+    const diagnostics = lintFormatParity({ output, format }, 'count_tool');
+    expect(diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
+    expect(format).toHaveBeenCalledTimes(calls);
+  });
+
+  it('covers 30 sibling two-branch union fields in 2 format() calls', () => {
+    const UNION_FIELDS = 30;
+    const output = z.object(
+      Object.fromEntries(
+        Array.from({ length: UNION_FIELDS }, (_, i) => [
+          `f${i}`,
+          z
+            .union([z.string().describe('one'), z.array(z.string()).describe('many')])
+            .optional()
+            .describe(`Field ${i}`),
+        ]),
+      ),
+    );
+    const skipsArrays = vi.fn((result: unknown): ContentBlock[] => [
+      {
+        type: 'text',
+        text: Object.entries(result as Record<string, unknown>)
+          .filter(([, value]) => !Array.isArray(value))
+          .map(([key, value]) => `${key}: ${String(value)}`)
+          .join('\n'),
+      },
+    ]);
+
+    const paths = missingPaths({ name: 'union_fields', output, format: skipsArrays });
+    expect(skipsArrays).toHaveBeenCalledTimes(2);
+    expect(paths).toEqual(Array.from({ length: UNION_FIELDS }, (_, i) => `f${i}[]`));
+  });
+
+  it('reaches every branch of sibling 2-, 3- and 4-branch unions in 4 format() calls', () => {
+    const output = z.object({
+      a: z.union([z.string(), z.object({ a1: z.string() })]),
+      b: z.union([z.string(), z.number(), z.object({ b2: z.string() })]),
+      c: z.union([z.string(), z.number(), z.boolean(), z.object({ c3: z.string() })]),
+    });
+    const format = jsonFormat();
+    expect(lintFormatParity({ output, format }, 'sibling_unions')).toEqual([]);
+    expect(format).toHaveBeenCalledTimes(4);
+
+    const branchesSeen = (key: 'a' | 'b' | 'c') =>
+      new Set(
+        format.mock.calls.map(([result]) => {
+          const value = (result as Record<string, unknown>)[key];
+          return typeof value === 'object' ? Object.keys(value as object).join() : typeof value;
+        }),
+      );
+    expect(branchesSeen('a')).toEqual(new Set(['string', 'a1']));
+    expect(branchesSeen('b')).toEqual(new Set(['string', 'number', 'b2']));
+    expect(branchesSeen('c')).toEqual(new Set(['string', 'number', 'boolean', 'c3']));
+
+    // The last branch of the widest union is verified, not just sampled.
+    expect(missingPaths({ name: 'sibling_unions', output, format: jsonFormat(['c3']) })).toEqual([
+      'c.c3',
+    ]);
+  });
+});
+
+describe('lintFormatParity — nested union coverage', () => {
+  it('flags a field in the last branch of a union nested in an array inside a union branch', () => {
+    const output = z.object({
+      result: z.union([
+        z.object({
+          kind: z.literal('list'),
+          rows: z.array(
+            z.union([
+              z.object({ label: z.string() }),
+              z.object({ code: z.number() }),
+              z.object({ note: z.string(), missing: z.string() }),
+            ]),
+          ),
+        }),
+        z.object({ kind: z.literal('detail'), id: z.string() }),
+      ]),
+    });
+    expect(missingPaths({ name: 'nested_union', output, format: jsonFormat(['missing']) })).toEqual(
+      ['result.rows[].missing'],
+    );
+  });
+
+  it('flags a field in the last branch of a union inside a tuple item', () => {
+    const output = z.object({
+      pair: z.tuple([
+        z.string(),
+        z.union([z.number(), z.object({ deep: z.string(), skipped: z.string() })]),
+      ]),
+    });
+    expect(missingPaths({ name: 'tuple_union', output, format: jsonFormat(['skipped']) })).toEqual([
+      'pair[1].skipped',
+    ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Optional / nullable / default — always populated
 // ---------------------------------------------------------------------------
 
@@ -506,16 +663,6 @@ describe('lintFormatParity — permissive matching', () => {
         kind: z.literal('summary').describe('Result kind'),
       }),
       format: () => [{ type: 'text', text: 'Kind: rendered without the literal value' }],
-    });
-    expect(parityErrors(def)).toHaveLength(0);
-  });
-
-  it('accepts an unsupported permissive leaf when its key name is rendered', () => {
-    const def = tool({
-      output: z.object({
-        payload: z.any().describe('Dynamic payload'),
-      }),
-      format: () => [{ type: 'text', text: 'payload is present' }],
     });
     expect(parityErrors(def)).toHaveLength(0);
   });
@@ -909,6 +1056,38 @@ describe('lintFormatParity — escaping formatters', () => {
 });
 
 // ---------------------------------------------------------------------------
+// String sentinel uniqueness — no sentinel occurs inside another
+// ---------------------------------------------------------------------------
+
+describe('lintFormatParity — string sentinel uniqueness', () => {
+  it('flags a field whose key is a prefix of a rendered sibling key', () => {
+    const def = tool({
+      output: z.object({
+        name: z.string().describe('Short name'),
+        nameFull: z.string().describe('Full name'),
+      }),
+      format: (r) => [{ type: 'text', text: `Name: ${(r as { nameFull: string }).nameFull}` }],
+    });
+    expect(missingPaths(def)).toEqual(['name']);
+  });
+
+  it('flags an array item field whose key is a prefix of a rendered sibling key', () => {
+    const def = tool({
+      output: z.object({
+        items: z
+          .array(z.object({ id: z.string().describe('ID'), idx: z.string().describe('Index') }))
+          .describe('Items'),
+      }),
+      format: (r) => {
+        const result = r as { items: Array<{ id: string; idx: string }> };
+        return [{ type: 'text', text: result.items.map((item) => `- ${item.idx}`).join('\n') }];
+      },
+    });
+    expect(missingPaths(def)).toEqual(['items[].id']);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Permissive-leaf collision resistance
 // ---------------------------------------------------------------------------
 
@@ -1020,6 +1199,61 @@ describe('lintFormatParity — additional leaf types', () => {
       format: () => [{ type: 'text', text: 'nothing relevant here' }],
     });
     expect(parityErrors(def)).toHaveLength(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Untyped values (z.unknown() / z.any()) — sampled like a string leaf
+// ---------------------------------------------------------------------------
+
+describe('lintFormatParity — untyped values', () => {
+  const argsOutput = z.object({
+    args: z.record(z.string(), z.unknown()).describe('Arguments the call received'),
+  });
+
+  it('accepts a z.record(z.string(), z.unknown()) field rendered through JSON.stringify', () => {
+    const def = tool({
+      output: argsOutput,
+      format: (r) => [
+        { type: 'text', text: `Arguments: ${JSON.stringify((r as { args: unknown }).args)}` },
+      ],
+    });
+    expect(parityErrors(def)).toHaveLength(0);
+  });
+
+  it('flags a z.record(z.string(), z.unknown()) field format() drops', () => {
+    const def = tool({
+      output: argsOutput,
+      format: () => [{ type: 'text', text: 'Called with (args)' }],
+    });
+    expect(missingPaths(def)).toEqual(['args.<key>']);
+  });
+
+  it('flags a z.any() field rendered only by its key name', () => {
+    const def = tool({
+      output: z.object({ payload: z.any().describe('Dynamic payload') }),
+      format: () => [{ type: 'text', text: 'payload is present' }],
+    });
+    expect(missingPaths(def)).toEqual(['payload']);
+  });
+
+  it('accepts z.any() and z.unknown() fields rendered through String()', () => {
+    const def = tool({
+      output: z.object({
+        payload: z.any().describe('Dynamic payload'),
+        extra: z.unknown().describe('Extra data'),
+      }),
+      format: (r) => {
+        const result = r as { payload: unknown; extra: unknown };
+        return [
+          {
+            type: 'text',
+            text: `Payload: ${String(result.payload)}\nExtra: ${String(result.extra)}`,
+          },
+        ];
+      },
+    });
+    expect(parityErrors(def)).toHaveLength(0);
   });
 });
 
