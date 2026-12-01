@@ -45,6 +45,7 @@
     "start:http": "MCP_TRANSPORT_TYPE=http node dist/index.js"
   },
   "keywords": ["mcp", "mcp-server", "model-context-protocol"],
+  "author": "{{AUTHOR}}",
   "repository": {
     "type": "git",
     "url": ""

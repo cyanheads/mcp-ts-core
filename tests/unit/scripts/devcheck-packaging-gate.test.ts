@@ -53,7 +53,10 @@ function makeScaffold(): string {
     resolve(dir, 'node_modules', 'ignore'),
     'dir',
   );
-  writeFileSync(resolve(dir, 'package.json'), '{"name":"scaffold","version":"0.0.0"}\n');
+  writeFileSync(
+    resolve(dir, 'package.json'),
+    '{"name":"scaffold","version":"0.0.0","author":"Scaffold"}\n',
+  );
   writeFileSync(resolve(dir, 'src', 'index.ts'), 'export const x = 1;\n');
   return dir;
 }

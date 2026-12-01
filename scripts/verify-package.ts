@@ -856,6 +856,25 @@ const HOOK_ENV_KEYS = new Set([
 ]);
 
 /**
+ * `init`'s environment: `env` with git config isolated. The global and system
+ * files point at `emptyConfig`, the one-off `git -c` / `GIT_CONFIG_COUNT`
+ * overrides are dropped, and discovery stops at the temp directory, so the
+ * scaffold's `author` is the `""` a user without a git identity gets — never
+ * the identity of whoever runs this lane.
+ */
+function isolatedGitEnv(env: NodeJS.ProcessEnv, emptyConfig: string): NodeJS.ProcessEnv {
+  const kept = Object.entries(env).filter(
+    ([key]) => key !== 'GIT_CONFIG_COUNT' && key !== 'GIT_CONFIG_PARAMETERS',
+  );
+  return {
+    ...Object.fromEntries(kept),
+    GIT_CEILING_DIRECTORIES: tmpdir(),
+    GIT_CONFIG_GLOBAL: emptyConfig,
+    GIT_CONFIG_SYSTEM: emptyConfig,
+  };
+}
+
+/**
  * The only diagnostics, errors or warnings, a fresh scaffold's `lint:mcp` may
  * report: the `server.json` identity `init` ships empty on purpose (setup skill
  * step 5). Anything else is a defect in the shipped template definitions.
@@ -868,13 +887,15 @@ const SCAFFOLD_TODO_LINT_RULES = [
 
 /**
  * The only diagnostics a fresh scaffold's `lint:packaging` may report: the
- * plugin-manifest fields `init` ships empty (setup skill step 5).
+ * plugin-manifest fields `init` ships empty (setup skill step 5), and the
+ * `package.json` `author` it writes empty for a user without a git identity.
  */
 const SCAFFOLD_TODO_PACKAGING = [
   '.claude-plugin/plugin.json "description" is empty',
   '.codex-plugin/plugin.json "description" is empty',
   '.codex-plugin/plugin.json interface.longDescription is empty',
   '.codex-plugin/plugin.json interface.shortDescription is empty',
+  'package.json "author" is empty',
   'plugin.json "description" is empty',
 ];
 
@@ -972,6 +993,11 @@ async function verifyScaffoldTodoList(
 
 /** Fills only the identity fields the setup skill's step 5 gates, as single-line edits. */
 async function populateScaffoldIdentity(projectDir: string, projectName: string): Promise<void> {
+  await replaceOnce(
+    join(projectDir, 'package.json'),
+    '"author": ""',
+    '"author": "Package Lane <package-lane@example.com>"',
+  );
   const description = '"Scaffold verified by the package lane."';
   const serverJson = join(projectDir, 'server.json');
   await replaceOnce(
@@ -1102,18 +1128,37 @@ async function verifyCli(
     throw new Error('Installed CLI bin did not print the expected usage.');
   }
 
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !HOOK_ENV_KEYS.has(key)),
+  );
+  const emptyGitConfig = join(consumerDir, 'empty.gitconfig');
+  await writeFile(emptyGitConfig, '');
   const projectName = 'packed-cli-server';
-  const init = await run(nodeBin, [installedTarget, 'init', projectName], consumerDir);
+  const init = await run(
+    nodeBin,
+    [installedTarget, 'init', projectName],
+    consumerDir,
+    isolatedGitEnv(env, emptyGitConfig),
+  );
   assertSuccess(init, 'installed CLI init');
+  if (!init.stdout.includes('package.json author is empty')) {
+    throw new Error(`Installed CLI init did not report the empty author.\n${init.stdout}`);
+  }
 
   const projectDir = join(consumerDir, projectName);
   const scaffoldPackage = JSON.parse(await readFile(join(projectDir, 'package.json'), 'utf8')) as {
+    author?: unknown;
     dependencies?: Record<string, string>;
     devDependencies?: Record<string, string>;
     name?: string;
   };
   if (scaffoldPackage.name !== projectName) {
     throw new Error(`CLI scaffold has unexpected package name: ${String(scaffoldPackage.name)}`);
+  }
+  if (scaffoldPackage.author !== '') {
+    throw new Error(
+      `CLI scaffold run with git config isolated wrote author ${JSON.stringify(scaffoldPackage.author)}, not "".`,
+    );
   }
   if (scaffoldPackage.dependencies?.[pkg.name] !== `^${pkg.version}`) {
     throw new Error(`CLI scaffold did not substitute framework version ${pkg.version}.`);
@@ -1177,9 +1222,6 @@ async function verifyCli(
   const tests = await run(bunBin, ['run', 'test'], projectDir);
   assertSuccess(tests, 'installed CLI scaffold `bun run test`');
 
-  const env = Object.fromEntries(
-    Object.entries(process.env).filter(([key]) => !HOOK_ENV_KEYS.has(key)),
-  );
   await verifyScaffoldTodoList(projectDir, bunBin, env);
   await verifyScaffoldDevcheck(projectDir, projectName, bunBin, env);
   return projectDir;

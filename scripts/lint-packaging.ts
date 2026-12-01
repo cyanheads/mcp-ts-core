@@ -139,6 +139,11 @@
  *      `.mcpbignore` pattern may strip a file of the tree — a pre-0.13
  *      `.mcpbignore` still carries `/skills/`. Skipped, `.mcpbignore` included,
  *      when there is no root `skills/` (cyanheads/mcp-ts-core#429).
+ *  18. `package.json` `author`: a non-empty string (`Name <email> (url)`) or an
+ *      object with a non-empty `name`. npm publishes whatever the field holds,
+ *      and `init` fills it from git config only when the scaffolding user has
+ *      a `user.name` there, so a scaffold can reach a release with `""`.
+ *      Skipped when there is no `package.json` (cyanheads/mcp-ts-core#272).
  *
  * Every check skips cleanly when its input is absent — consumers who deleted
  * `manifest.json` for an HTTP-only deploy, or who haven't built a bundle,
@@ -1771,6 +1776,36 @@ export async function checkSkillsKeptInBundle(
   });
 }
 
+/** How every author error ends: the shape `polish-docs-meta` pins and who it names. */
+const AUTHOR_FIX =
+  'set it to "Name <email>", naming the LICENSE copyright holder, before publishing';
+
+/**
+ * Check 18: `package.json` `author`. A non-empty string, or an object with a
+ * non-empty `name`, passes; absent, empty or whitespace, an object without a
+ * name, and any other type fail. The caller runs it only when `package.json`
+ * exists.
+ */
+export function checkPackageAuthor(author: unknown): string[] {
+  if (typeof author === 'string') {
+    return isNonEmptyString(author)
+      ? []
+      : [`package.json "author" is empty — npm publishes the package without one; ${AUTHOR_FIX}`];
+  }
+  if (isRecord(author) && !Array.isArray(author)) {
+    return isNonEmptyString(author.name)
+      ? []
+      : [
+          `package.json "author" object has no non-empty "name" — npm shows an author by its name; ${AUTHOR_FIX}`,
+        ];
+  }
+  return [
+    author === undefined
+      ? `package.json has no "author" — npm publishes the package without one; ${AUTHOR_FIX}`
+      : `package.json "author" is ${shown(author)} — must be a string or an object with "name"; ${AUTHOR_FIX}`,
+  ];
+}
+
 /**
  * `validateSkillTree` from the installed framework. In the framework's own
  * repository the package self-reference resolves to `dist/`, so a build that
@@ -1805,11 +1840,16 @@ async function main(): Promise<void> {
   const warnings: string[] = [];
   const notes: string[] = [];
 
-  const pkg = tryReadJson<{ files?: unknown; name?: string; version?: string }>(
+  const pkg = tryReadJson<{ author?: unknown; files?: unknown; name?: string; version?: string }>(
     resolve('package.json'),
   );
   const unscopedName = pkg?.name?.split('/').pop();
   const serverJson = tryReadJson<ServerJson>(resolve('server.json'));
+
+  // ── package.json author (check 18) ──
+  if (pkg) {
+    errors.push(...checkPackageAuthor(pkg.author));
+  }
 
   // ── Manifest-dependent checks (1–4 + manifest identity) ──
   const manifestPath = resolve('manifest.json');

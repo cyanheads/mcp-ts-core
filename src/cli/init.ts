@@ -6,6 +6,7 @@
  * @module src/cli/init
  */
 
+import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,6 +30,8 @@ const SCAFFOLD_SCRIPTS = (PACKAGE_JSON.files ?? [])
   .filter((entry) => entry.startsWith('scripts/') && entry.endsWith('.ts'))
   .map((entry) => entry.slice('scripts/'.length))
   .sort();
+/** Ceiling on each `git config` read; a local config read answers in milliseconds. */
+const GIT_CONFIG_TIMEOUT_MS = 5_000;
 const TEXT_EXTENSIONS = new Set([
   '.md',
   '.ts',
@@ -106,11 +109,15 @@ function init(): void {
 
   console.log(`\n  Scaffolding${name ? ` ${name}` : ''} in ${dest}\n`);
 
+  const author = readGitAuthor(dest);
   const substitutions: Record<string, string> = {
     PACKAGE_NAME: packageName,
     FRAMEWORK_VERSION: PACKAGE_JSON.version,
     MCP_SDK_VERSION: PACKAGE_JSON.dependencies?.['@modelcontextprotocol/server'] ?? '',
     ZOD_VERSION: PACKAGE_JSON.peerDependencies?.zod ?? '',
+    // The placeholder sits inside a JSON string in package.json, so the value is
+    // that string's escaped body: a `"` or `\` in a git name stays valid JSON.
+    AUTHOR: JSON.stringify(author).slice(1, -1),
   };
 
   const created: string[] = [];
@@ -126,7 +133,40 @@ function init(): void {
   copyExternalSkills(dest, created, skipped);
 
   // Print summary
-  printSummary(created, skipped, name);
+  printSummary(created, skipped, name, author);
+}
+
+// ── Git identity ──────────────────────────────────────────────────────
+
+/**
+ * The scaffolding user's git identity as an npm `author` string: `Name <email>`,
+ * `Name` alone without an email, `''` without a name or without git. Read in
+ * the destination directory, so an identity set in a repository that holds it
+ * wins over the global one, as it does for commits made there.
+ */
+function readGitAuthor(cwd: string): string {
+  const name = readGitConfig('user.name', cwd);
+  if (!name) return '';
+  const email = readGitConfig('user.email', cwd);
+  return email ? `${name} <${email}>` : name;
+}
+
+/**
+ * One `git config` value, trimmed. Exit 1 (key unset), a missing `git` binary,
+ * and an unreadable config all leave the identity unknown, which the summary
+ * reports as an empty author — scaffolding never fails on it.
+ */
+function readGitConfig(key: string, cwd: string): string {
+  try {
+    return execFileSync('git', ['config', '--get', key], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: GIT_CONFIG_TIMEOUT_MS,
+    }).trim();
+  } catch {
+    return '';
+  }
 }
 
 // ── Template copying ──────────────────────────────────────────────────
@@ -158,7 +198,9 @@ function copyTemplates(
       mkdirSync(dirname(destPath), { recursive: true });
       let content = readFileSync(srcPath, 'utf-8');
       for (const [key, value] of Object.entries(substitutions)) {
-        content = content.replaceAll(`{{${key}}}`, value);
+        // A replacer function inserts the value literally; a replacement string
+        // would expand `$&`, `$'`, and `$$` patterns a git name can carry.
+        content = content.replaceAll(`{{${key}}}`, () => value);
       }
       writeFileSync(destPath, content);
       created.push(relPath);
@@ -268,7 +310,12 @@ function isTextFile(filePath: string): boolean {
   return TEXT_EXTENSIONS.has(extname(filePath).toLowerCase());
 }
 
-function printSummary(created: string[], skipped: string[], name: string | undefined): void {
+function printSummary(
+  created: string[],
+  skipped: string[],
+  name: string | undefined,
+  author: string,
+): void {
   if (created.length > 0) {
     console.log('  Created:');
     for (const f of created) {
@@ -284,6 +331,14 @@ function printSummary(created: string[], skipped: string[], name: string | undef
   }
 
   console.log(`\n  ${created.length} created, ${skipped.length} skipped`);
+
+  if (created.includes('package.json')) {
+    console.log(
+      author
+        ? `\n  package.json author: ${author} (from git config)`
+        : '\n  package.json author is empty: no git user.name was found. Set it to "Name <email>" before publishing.',
+    );
+  }
 
   if (created.length > 0) {
     console.log('\n  Next steps:');

@@ -11,7 +11,8 @@
  * npm `files` exclusion of the built bundle (check 13, issue #469), manifest.json
  * version parity (check 14), the Dockerfile stages that run JavaScript off
  * the build platform (check 15, #575), the launch shape of server.json npm
- * entries (check 16, #622), and the published root skills/ tree (check 17, #429).
+ * entries (check 16, #622), the published root skills/ tree (check 17, #429),
+ * and the package.json author (check 18, #272).
  * Imports the real implementation; no inline mirror.
  * @module tests/unit/scripts/lint-packaging.test
  */
@@ -53,6 +54,7 @@ import {
   checkManifestIdentity,
   checkManifestUserConfigWiring,
   checkManifestVersion,
+  checkPackageAuthor,
   checkPluginManifests,
   checkPublishedSkills,
   checkReadmeVersionBadge,
@@ -119,7 +121,7 @@ describe('lint-packaging · manifest and server.json alignment (checks 1–4, st
   function lint(files: Record<string, unknown>): { code: number; lines: string[]; out: string } {
     dir = mkdtempSync(join(tmpdir(), 'lint-packaging-alignment-'));
     const project = {
-      'package.json': { name: '@acme/probe-mcp-server', version: '0.1.0' },
+      'package.json': { name: '@acme/probe-mcp-server', version: '0.1.0', author: 'Acme' },
       ...files,
     };
     for (const [relPath, content] of Object.entries(project)) {
@@ -1628,7 +1630,10 @@ describe('lint-packaging · Agent Plugins root pair (check 10, #426)', () => {
 
     function lint(files: Record<string, unknown>): { code: number; out: string } {
       dir = mkdtempSync(join(tmpdir(), 'lint-packaging-root-pair-'));
-      const project = { 'package.json': { name: FULL, version: VERSION }, ...files };
+      const project = {
+        'package.json': { name: FULL, version: VERSION, author: 'cyanheads' },
+        ...files,
+      };
       for (const [relPath, content] of Object.entries(project)) {
         mkdirSync(join(dir, relPath, '..'), { recursive: true });
         writeFileSync(
@@ -1795,7 +1800,7 @@ describe('lint-packaging · npm files exclude the built bundle (check 13, #469)'
       dir = mkdtempSync(join(tmpdir(), 'lint-packaging-files-'));
       writeFileSync(
         join(dir, 'package.json'),
-        JSON.stringify({ name: 'probe-mcp-server', version: '0.1.0', files }),
+        JSON.stringify({ name: 'probe-mcp-server', version: '0.1.0', author: 'Probe', files }),
       );
       if (withManifest) {
         writeFileSync(
@@ -2285,7 +2290,7 @@ describe('lint-packaging · server.json npm launch shape (check 16, #622)', () =
       dir = mkdtempSync(join(tmpdir(), 'lint-packaging-server-json-'));
       writeFileSync(
         join(dir, 'package.json'),
-        JSON.stringify({ name: 'probe-mcp-server', version: '0.1.0' }),
+        JSON.stringify({ name: 'probe-mcp-server', version: '0.1.0', author: 'Probe' }),
       );
       if (serverJson !== undefined) {
         writeFileSync(join(dir, 'server.json'), JSON.stringify(serverJson));
@@ -2640,7 +2645,7 @@ describe('lint-packaging · published skills (check 17, #429)', () => {
 
     function lint(files: Record<string, TreeEntry>): { code: number; out: string } {
       const cwd = project({
-        'package.json': '{"name":"probe-mcp-server","version":"0.1.0"}',
+        'package.json': '{"name":"probe-mcp-server","version":"0.1.0","author":"Probe"}',
         ...files,
       });
       const result = spawnSync('bun', ['run', SCRIPT], { cwd, encoding: 'utf8' });
@@ -2692,7 +2697,7 @@ describe('lint-packaging · published skills (check 17, #429)', () => {
       symlinkSync(join(REPO_ROOT, 'node_modules'), join(framework, 'node_modules'), 'dir');
       try {
         const cwd = project({
-          'package.json': '{"name":"probe-mcp-server","version":"0.1.0"}',
+          'package.json': '{"name":"probe-mcp-server","version":"0.1.0","author":"Probe"}',
           'skills/foo/SKILL.md': conformant('bar'),
         });
         const result = spawnSync('bun', ['run', join(framework, 'scripts/lint-packaging.ts')], {
@@ -2709,6 +2714,100 @@ describe('lint-packaging · published skills (check 17, #429)', () => {
         unlinkSync(join(framework, 'node_modules'));
         rmSync(framework, { recursive: true, force: true });
       }
+    });
+  });
+});
+
+describe('lint-packaging · package.json author (check 18, #272)', () => {
+  const REPO_ROOT = join(import.meta.dirname, '..', '..', '..');
+  const FIX = 'set it to "Name <email>", naming the LICENSE copyright holder, before publishing';
+  const EMPTY = `package.json "author" is empty — npm publishes the package without one; ${FIX}`;
+  const NAMELESS = `package.json "author" object has no non-empty "name" — npm shows an author by its name; ${FIX}`;
+
+  it.each([
+    ['a "Name <email> (url)" string', 'Jane Doe <jane@example.com> (https://example.com)'],
+    ['a name alone', 'Jane Doe'],
+    ['an object with a name', { name: 'Jane Doe', email: 'jane@example.com' }],
+  ])('passes %s', (_label, author) => {
+    expect(checkPackageAuthor(author)).toEqual([]);
+  });
+
+  it.each([
+    [
+      'an absent author',
+      undefined,
+      `package.json has no "author" — npm publishes the package without one; ${FIX}`,
+    ],
+    ['an empty string', '', EMPTY],
+    ['a whitespace string', ' \t ', EMPTY],
+    ['an object without a name', { email: 'jane@example.com' }, NAMELESS],
+    ['an object with a whitespace name', { name: '  ' }, NAMELESS],
+    ['an object with a non-string name', { name: 7 }, NAMELESS],
+    [
+      'null',
+      null,
+      `package.json "author" is null — must be a string or an object with "name"; ${FIX}`,
+    ],
+    [
+      'an array',
+      ['Jane Doe'],
+      `package.json "author" is ["Jane Doe"] — must be a string or an object with "name"; ${FIX}`,
+    ],
+  ])('fails %s', (_label, author, message) => {
+    expect(checkPackageAuthor(author)).toEqual([message]);
+  });
+
+  it('fails the template as init fills it without a git user.name', () => {
+    // scripts/verify-package.ts lists this diagnostic, up to its " — ", in SCAFFOLD_TODO_PACKAGING.
+    const template = readFileSync(join(REPO_ROOT, 'templates/package.json'), 'utf8');
+    const { author } = JSON.parse(template.replaceAll('{{AUTHOR}}', ''));
+    const [error] = checkPackageAuthor(author);
+    expect(error?.split(' — ')[0]).toBe('package.json "author" is empty');
+  });
+
+  describe('standalone run', () => {
+    const SCRIPT = join(REPO_ROOT, 'scripts/lint-packaging.ts');
+    let dir: string | undefined;
+
+    afterEach(() => {
+      if (dir) rmSync(dir, { recursive: true, force: true });
+      dir = undefined;
+    });
+
+    /** Lints a project holding only `packageJson` (none when undefined). */
+    function lint(packageJson: string | undefined): { code: number; out: string } {
+      dir = mkdtempSync(join(tmpdir(), 'lint-packaging-author-'));
+      if (packageJson !== undefined) writeFileSync(join(dir, 'package.json'), packageJson);
+      const result = spawnSync('bun', ['run', SCRIPT], { cwd: dir, encoding: 'utf8' });
+      return { code: result.status ?? -1, out: `${result.stdout}${result.stderr}` };
+    }
+
+    it('fails a package.json without an author', () => {
+      const { code, out } = lint('{"name":"probe-mcp-server","version":"0.1.0"}');
+      expect(out).toContain(
+        `  ✗ package.json has no "author" — npm publishes the package without one; ${FIX}`,
+      );
+      expect(code).toBe(1);
+    });
+
+    it('fails the empty author init writes without a git user.name', () => {
+      const { code, out } = lint('{"name":"probe-mcp-server","version":"0.1.0","author":""}');
+      expect(out).toContain(`  ✗ ${EMPTY}`);
+      expect(code).toBe(1);
+    });
+
+    it('passes a filled author', () => {
+      const { code, out } = lint(
+        '{"name":"probe-mcp-server","version":"0.1.0","author":"Jane Doe <jane@example.com>"}',
+      );
+      expect(out).toContain('Packaging alignment OK.');
+      expect(code).toBe(0);
+    });
+
+    it('skips the check without a package.json', () => {
+      const { code, out } = lint(undefined);
+      expect(out).not.toContain('author');
+      expect(code).toBe(0);
     });
   });
 });

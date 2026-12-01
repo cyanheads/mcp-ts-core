@@ -57,6 +57,52 @@ const dockerignoreEnvLines = (path: string): string[] =>
     .split(/\r?\n/)
     .filter((line) => line.startsWith('.env'));
 
+/** A git identity, as `user.name` / `user.email` config values. */
+type GitIdentity = { email?: string; name?: string };
+
+/** Writes `identity` into the git config file `file`, or into repository `repo`'s own config. */
+function writeGitIdentity(
+  target: { file: string } | { repo: string },
+  identity: GitIdentity,
+): void {
+  const scope = 'file' in target ? ['--file', target.file] : [];
+  const cwd = 'repo' in target ? target.repo : undefined;
+  for (const [key, value] of Object.entries(identity)) {
+    const set = spawnSync('git', ['config', ...scope, `user.${key}`, value], {
+      cwd,
+      encoding: 'utf8',
+    });
+    expect(set.status, set.stderr).toBe(0);
+  }
+}
+
+/** Makes `dir` a git repository whose own config carries `identity`. */
+function gitRepo(dir: string, identity: GitIdentity): void {
+  mkdirSync(dir, { recursive: true });
+  expect(spawnSync('git', ['init', '-q'], { cwd: dir }).status).toBe(0);
+  writeGitIdentity({ repo: dir }, identity);
+}
+
+/**
+ * Points git's global and system config at files under `root` holding only
+ * `identity`, and clears what else could feed `git config` in this process — the
+ * one-off config variables, a hook's `GIT_DIR`, and repositories enclosing the
+ * temp directory — so the developer's identity never reaches a scaffold.
+ */
+function isolateGitConfig(root: string, identity: GitIdentity = {}): void {
+  const global = join(root, 'global.gitconfig');
+  const system = join(root, 'system.gitconfig');
+  writeFileSync(global, '');
+  writeFileSync(system, '');
+  writeGitIdentity({ file: global }, identity);
+  vi.stubEnv('GIT_CONFIG_GLOBAL', global);
+  vi.stubEnv('GIT_CONFIG_SYSTEM', system);
+  vi.stubEnv('GIT_CEILING_DIRECTORIES', tmpdir());
+  for (const key of ['GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS', 'GIT_DIR', 'GIT_WORK_TREE']) {
+    vi.stubEnv(key, undefined);
+  }
+}
+
 interface CodeqlWorkflow {
   jobs: Record<
     string,
@@ -91,6 +137,7 @@ describe('CLI init command', () => {
     exitSpy = vi.spyOn(process, 'exit').mockImplementation(((code?: number) => {
       throw new Error(`EXIT:${code ?? 0}`);
     }) as never);
+    isolateGitConfig(createTempDir());
   });
 
   afterEach(() => {
@@ -99,6 +146,7 @@ describe('CLI init command', () => {
     logSpy.mockRestore();
     errorSpy.mockRestore();
     exitSpy.mockRestore();
+    vi.unstubAllEnvs();
     for (const dir of tempDirs) {
       rmSync(dir, { force: true, recursive: true });
     }
@@ -300,6 +348,102 @@ describe('CLI init command', () => {
       'inplace-server',
     );
     expect(readFileSync(join(dest, 'CLAUDE.md'), 'utf8')).toContain('**Server:** inplace-server');
+  });
+
+  describe('package.json author from git config', () => {
+    /** Scaffolds `demo-server` under a fresh cwd; returns the parsed package.json text and the summary. */
+    async function scaffoldAuthor(
+      identity: GitIdentity,
+    ): Promise<{ author: unknown; output: string; raw: string }> {
+      isolateGitConfig(createTempDir(), identity);
+      const tempRoot = createTempDir();
+      process.chdir(tempRoot);
+      await runCli(['init', 'demo-server']);
+      const raw = readFileSync(join(tempRoot, 'demo-server', 'package.json'), 'utf8');
+      return { author: JSON.parse(raw).author, output: getLoggedOutput(logSpy), raw };
+    }
+
+    it('keeps the template owner-neutral', () => {
+      const template = JSON.parse(readFileSync(join(ROOT, 'templates', 'package.json'), 'utf8'));
+      expect(template.author).toBe('{{AUTHOR}}');
+    });
+
+    it('writes "Name <email>" read in the destination directory, and prints it', async () => {
+      isolateGitConfig(createTempDir(), { name: 'Global Person', email: 'global@example.com' });
+      const tempRoot = createTempDir();
+      // The cwd's repository and the destination's own each set an identity;
+      // the destination's is the one commits made there would carry.
+      gitRepo(tempRoot, { name: 'Outer Person', email: 'outer@example.com' });
+      gitRepo(join(tempRoot, 'demo-server'), { name: 'Jane Doe', email: 'jane@example.com' });
+      process.chdir(tempRoot);
+
+      await runCli(['init', 'demo-server']);
+
+      const pkg = JSON.parse(readFileSync(join(tempRoot, 'demo-server', 'package.json'), 'utf8'));
+      expect(pkg.author).toBe('Jane Doe <jane@example.com>');
+      expect(getLoggedOutput(logSpy)).toContain(
+        'package.json author: Jane Doe <jane@example.com> (from git config)',
+      );
+    });
+
+    it('reads the global identity when no repository sets one', async () => {
+      const { author } = await scaffoldAuthor({ name: 'Global Person', email: 'g@example.com' });
+      expect(author).toBe('Global Person <g@example.com>');
+    });
+
+    it('writes the name alone when git has no email', async () => {
+      const { author, output } = await scaffoldAuthor({ name: 'Jane Doe' });
+      expect(author).toBe('Jane Doe');
+      expect(output).toContain('package.json author: Jane Doe (from git config)');
+    });
+
+    it('writes "" and says it must be set when git has no name', async () => {
+      const { author, output } = await scaffoldAuthor({ email: 'jane@example.com' });
+      expect(author).toBe('');
+      expect(output).toContain(
+        'package.json author is empty: no git user.name was found. Set it to "Name <email>" before publishing.',
+      );
+      expect(output).not.toContain('package.json author:');
+    });
+
+    it('writes "" when git is unavailable', async () => {
+      // An identity git would report, so only git's absence can explain the empty value.
+      isolateGitConfig(createTempDir(), { name: 'Jane Doe', email: 'jane@example.com' });
+      const tempRoot = createTempDir();
+      process.chdir(tempRoot);
+      vi.stubEnv('PATH', createTempDir());
+
+      await runCli(['init', 'demo-server']);
+
+      const pkg = JSON.parse(readFileSync(join(tempRoot, 'demo-server', 'package.json'), 'utf8'));
+      expect(pkg.author).toBe('');
+      expect(getLoggedOutput(logSpy)).toContain('package.json author is empty');
+    });
+
+    it.each([
+      ['a double quote', 'Jane "JD" Doe'],
+      ['a backslash', 'Jane \\ Doe'],
+      ['$&', 'Jane $& Doe'],
+      ["$'", "Jane $' Doe"],
+      ['$$', 'Jane $$ Doe'],
+    ])('writes a name holding %s literally, as valid JSON', async (_label, name) => {
+      const { author, raw } = await scaffoldAuthor({ name, email: 'jane@example.com' });
+      expect(author).toBe(`${name} <jane@example.com>`);
+      expect(raw).toContain(`"author": ${JSON.stringify(`${name} <jane@example.com>`)},`);
+    });
+
+    it('never touches an existing package.json, author included, and prints no author line', async () => {
+      isolateGitConfig(createTempDir(), { name: 'Jane Doe', email: 'jane@example.com' });
+      const tempRoot = createTempDir();
+      process.chdir(tempRoot);
+      const existing = '{"name":"preexisting","author":"Kept Author"}\n';
+      writeFileSync(join(tempRoot, 'package.json'), existing);
+
+      await runCli(['init']);
+
+      expect(readFileSync(join(tempRoot, 'package.json'), 'utf8')).toBe(existing);
+      expect(getLoggedOutput(logSpy)).not.toContain('package.json author');
+    });
   });
 
   it.each([

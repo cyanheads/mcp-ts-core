@@ -4,7 +4,7 @@ description: >
   Post-init orientation for an MCP server built on @cyanheads/mcp-ts-core. Use after running `@cyanheads/mcp-ts-core init` to understand the project structure, conventions, and skill sync model. Also use when onboarding to an existing project for the first time.
 metadata:
   author: cyanheads
-  version: "1.13"
+  version: "1.14"
   audience: external
   type: workflow
 ---
@@ -139,6 +139,7 @@ Complete these one-time setup tasks:
    | `.claude-plugin/plugin.json` | `description` | `lint:packaging` |
    | `.codex-plugin/plugin.json` | `description`, `interface.shortDescription`, `interface.longDescription` | `lint:packaging` |
    | `plugin.json` | `description` | `lint:packaging` |
+   | `package.json` | `author`, when `init` found no git `user.name` (its summary says whether it filled the field) | `lint:packaging` |
 
    Fill the rest of the same blocks while you are in them — `package.json` `description` and `repository.url`, all three plugin manifests' `author` / `homepage` / `repository` / `keywords`, the Codex manifest's `interface.developerName` / `category` / `websiteURL`, and `manifest.json` `description` / `author.name`. Nothing gates them, and every install surface reads them.
 
