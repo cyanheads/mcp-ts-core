@@ -4,7 +4,7 @@ description: >
   Scaffold a new service integration. Use when the user asks to add a service, integrate an external API, or create a reusable domain module with its own initialization and state.
 metadata:
   author: cyanheads
-  version: "1.14"
+  version: "1.15"
   audience: external
   type: reference
 ---
@@ -161,6 +161,8 @@ async fetchItem(id: string, ctx: Context): Promise<Item> {
 `httpErrorFromResponse` maps the full status table (401/403/408/422/429/5xx) to the appropriate `JsonRpcErrorCode`, captures the response body (truncated), and forwards `Retry-After` headers into `error.data.retryAfter`. The codes it produces line up with `withRetry`'s transient-code set, so retryable HTTP failures (429, 503, 504) are retried automatically and non-retryable ones (401, 404, 422) fail immediately.
 
 Both helpers keep the captured body on the server: `error.data.body` and `error.data.responseBody` read it and the failure log records it, but the client receives it only when the call opts in — `exposeBody: true` on `httpErrorFromResponse`, `exposeErrorBody: true` on `fetchWithTimeout`. Opt in for an upstream whose error text is safe and useful to the agent, such as a validation message naming the rejected parameter; otherwise tell the agent what to do next with a recovery hint.
+
+When an upstream uses the same HTTP status for different domain outcomes, classify them from a complete, validated error envelope. `error.data.body` is a diagnostic excerpt and can omit the provider code or part of its JSON. Read the error response under the request’s deadline with a byte limit suitable for that upstream. Handle an incomplete envelope explicitly. If the message can echo caller input, carry only the validated code into the result and use `captureBody: false` when mapping other statuses. Test with a valid envelope longer than the diagnostic capture.
 
 ### Response handler pattern
 

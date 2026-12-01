@@ -4,7 +4,7 @@ description: >
   Review pass on an open release PR (`release/<version>` → `main`) — the step between `git-wrapup` and `release-and-publish` when a project releases in gated release PR mode. Reads the PR's commit range through the `code-simplifier` lens plus a correctness review, verifies whatever an automated reviewer left on the PR, lands fixes as ordinary commits on top of the release branch and pushes it, keeps the PR body in sync with what ships, and leaves one summary comment. The only agent role that both edits and commits — and it never rewrites pushed history, tags, merges, touches `main`, or publishes.
 metadata:
   author: cyanheads
-  version: "1.10"
+  version: "1.11"
   audience: external
   type: workflow
 ---
@@ -52,6 +52,7 @@ Two lenses over the range. Skip a dimension that does not apply; do not run any 
 **Release lens** — what the standalone simplifier pass deliberately leaves alone is in scope here, because this is the last stop before the version ships:
 
 - **Correctness.** A real defect gets fixed, not reported. Trace the failure path; a fix needs a test that fails without it. When the release or a fix changes a contract — an error's code or `reason`, a return shape, what a function throws — find every consumer keyed on it (retry predicates, counters, classification maps, tests) and confirm each still holds. Read the combined diff's seams as well as each commit: two commits that are each right on their own can disagree where they meet.
+- **Claims about upstream data.** A comment, doc, or changelog line saying the upstream serves some shape is refuted only by a check that covers the population it names. A sample that finds no counterexample refutes nothing, and the code next to the claim often exists for exactly that case. Before removing or reversing such a claim, find the record, fixture, or test it rests on. If you can't find one and can't settle the question, leave the claim and name it in the summary comment.
 - **Over-engineering.** Abstractions with one caller, options nothing sets, guards for states the framework already prevents, flexibility for a hypothetical. Cut what does not earn its place.
 - **Tests that cannot fail.** A test authored after the fix that never went red, an assertion on a mocked value, a `toBeDefined()` where a shape was meant. Tighten or replace.
 - **Changelog vs diff.** Every claim in the changelog entry and its `summary:` line exists in the diff — a path, an identifier, a field list, a mechanism. A claim the diff does not support is fixed in the changelog, never argued for. Changes in the diff the changelog omits get a bullet.
