@@ -4,7 +4,8 @@
  * used by all tool definitions and the handler factory.
  *
  * Also re-exports `disabledTool()` and `DisabledMetadata` so consumers can
- * import the wrapper from the same `/tools` subpath as the builder.
+ * import the wrapper from the same `/tools` subpath as the builder, and the
+ * canonical `nextToolSuggestionSchema` / `nextToolSuggestionsSchema`.
  * @module src/mcp-server/tools/utils/toolDefinition
  */
 
@@ -19,6 +20,7 @@ import { recordStrictenDiscard, type StrictenDiscard } from './strictenRecord.js
 
 export { type DisabledMetadata, disabledTool } from './disabled-tool.js';
 export { headerParam } from './headerParam.js';
+export { nextToolSuggestionSchema, nextToolSuggestionsSchema } from './next-tool-suggestions.js';
 
 /**
  * Defines the annotations that provide hints about a tool's behavior.

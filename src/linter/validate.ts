@@ -9,6 +9,7 @@ import { invalidDefinitionEntry, isDefinitionObject } from './rules/definition-r
 import { lintCappedListTruncation, type TruncationOptions } from './rules/enrichment-rules.js';
 import { lintLandingConfig } from './rules/landing-rules.js';
 import { checkDuplicateNames } from './rules/name-rules.js';
+import { lintNextToolSuggestionsShape } from './rules/next-tool-suggestions-rules.js';
 import { DEFAULT_FORMAT_ALLOWLIST, type PortabilityOptions } from './rules/portability-rules.js';
 import { lintPromptDefinition } from './rules/prompt-rules.js';
 import { lintResourceDefinition } from './rules/resource-rules.js';
@@ -130,19 +131,22 @@ export function validateDefinitions(input: LintInput): LintReport {
 
   // Per-definition validation. A null/undefined (or non-object) entry is
   // surfaced once here and skipped, so no sub-linter — including the
-  // capped-list-truncation check below — dereferences it and throws.
+  // capped-list-truncation and suggestion-shape checks below — dereferences it
+  // and throws.
   for (const def of tools) {
     if (!isDefinitionObject(def)) {
       diagnostics.push(invalidDefinitionEntry(def, 'tool'));
       continue;
     }
+    const toolShape = def as {
+      name?: unknown;
+      input?: unknown;
+      output?: unknown;
+      enrichment?: unknown;
+    };
     diagnostics.push(...lintToolDefinition(def, portabilityOptions));
-    diagnostics.push(
-      ...lintCappedListTruncation(
-        def as { name?: unknown; input?: unknown; output?: unknown; enrichment?: unknown },
-        truncationOptions,
-      ),
-    );
+    diagnostics.push(...lintCappedListTruncation(toolShape, truncationOptions));
+    diagnostics.push(...lintNextToolSuggestionsShape(toolShape));
   }
   for (const def of resources) {
     if (!isDefinitionObject(def)) {

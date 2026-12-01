@@ -23,6 +23,8 @@ export const PUBLIC_RUNTIME_EXPORTS = {
     'inputRequired',
     'isCompletable',
     'isInputRequiredSignal',
+    'nextToolSuggestionSchema',
+    'nextToolSuggestionsSchema',
     'prompt',
     'resource',
     'tool',
@@ -30,7 +32,13 @@ export const PUBLIC_RUNTIME_EXPORTS = {
     'z',
   ],
   './worker': ['createWorkerHandler'],
-  './tools': ['disabledTool', 'headerParam', 'tool'],
+  './tools': [
+    'disabledTool',
+    'headerParam',
+    'nextToolSuggestionSchema',
+    'nextToolSuggestionsSchema',
+    'tool',
+  ],
   './resources': ['resource'],
   './prompts': ['prompt'],
   './errors': [

@@ -11,6 +11,7 @@ export {
 } from './error-contract-rules.js';
 export { lintHandlerBody } from './handler-body-rules.js';
 export { checkDuplicateNames, checkNameRequired, checkToolNameFormat } from './name-rules.js';
+export { lintNextToolSuggestionsShape } from './next-tool-suggestions-rules.js';
 export {
   DEFAULT_FORMAT_ALLOWLIST,
   lintSchemaPortability,

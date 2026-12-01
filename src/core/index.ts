@@ -88,7 +88,13 @@ export type {
   ToolAnnotations,
   ToolDefinition,
 } from '@/mcp-server/tools/utils/toolDefinition.js';
-export { disabledTool, headerParam, tool } from '@/mcp-server/tools/utils/toolDefinition.js';
+export {
+  disabledTool,
+  headerParam,
+  nextToolSuggestionSchema,
+  nextToolSuggestionsSchema,
+  tool,
+} from '@/mcp-server/tools/utils/toolDefinition.js';
 
 // ---------------------------------------------------------------------------
 // Multi-round-trip input (MCP 2026-07-28)
