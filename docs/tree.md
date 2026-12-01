@@ -1,6 +1,6 @@
 # mcp-ts-core - Directory Structure
 
-Generated on: 2026-11-27 00:46:42
+Generated on: 2026-12-01 03:58:21
 
 ```text
 mcp-ts-core/
@@ -298,6 +298,14 @@ mcp-ts-core/
 │   │   ├── logLevelAlias.ts
 │   │   └── parseEnvConfig.ts
 │   ├── core/
+│   │   ├── usageReporting/
+│   │   │   ├── appFrame.ts
+│   │   │   ├── fieldPath.ts
+│   │   │   ├── installId.ts
+│   │   │   ├── usageRecorder.ts
+│   │   │   ├── usageReport.ts
+│   │   │   ├── usageReporter.ts
+│   │   │   └── usageReportingSettings.ts
 │   │   ├── app.ts
 │   │   ├── context.ts
 │   │   ├── gcPressure.ts
@@ -315,6 +323,7 @@ mcp-ts-core/
 │   │   │   ├── index.ts
 │   │   │   ├── landing-rules.ts
 │   │   │   ├── name-rules.ts
+│   │   │   ├── next-tool-suggestions-rules.ts
 │   │   │   ├── portability-rules.ts
 │   │   │   ├── prompt-rules.ts
 │   │   │   ├── resource-rules.ts
@@ -352,6 +361,7 @@ mcp-ts-core/
 │   │   │   │   ├── deferredSchema.ts
 │   │   │   │   ├── disabled-tool.ts
 │   │   │   │   ├── headerParam.ts
+│   │   │   │   ├── next-tool-suggestions.ts
 │   │   │   │   ├── schemaShape.ts
 │   │   │   │   ├── strictenRecord.ts
 │   │   │   │   ├── toolDefinition.ts
@@ -769,6 +779,7 @@ mcp-ts-core/
 │   │   ├── stdio.test.ts
 │   │   ├── tool-failure-payload.int.test.ts
 │   │   ├── union-input.int.test.ts
+│   │   ├── usage-reporting.int.test.ts
 │   │   ├── wire-conformance.int.test.ts
 │   │   └── x-mcp-header.int.test.ts
 │   ├── leaks/
@@ -831,10 +842,22 @@ mcp-ts-core/
 │   │   │   ├── logLevelAlias.test.ts
 │   │   │   └── parseEnvConfig.test.ts
 │   │   ├── core/
+│   │   │   ├── usageReporting/
+│   │   │   │   ├── appFrame.test.ts
+│   │   │   │   ├── fieldPath.test.ts
+│   │   │   │   ├── installId.test.ts
+│   │   │   │   ├── sentinel.test.ts
+│   │   │   │   ├── usageFixtures.ts
+│   │   │   │   ├── usageRecorder.test.ts
+│   │   │   │   ├── usageReport.test.ts
+│   │   │   │   ├── usageReporter.inflight.test.ts
+│   │   │   │   ├── usageReporter.test.ts
+│   │   │   │   └── usageReportingSettings.test.ts
 │   │   │   ├── app.compose.test.ts
 │   │   │   ├── app.dotenv.test.ts
 │   │   │   ├── app.sessionMode.test.ts
 │   │   │   ├── app.test.ts
+│   │   │   ├── app.usageReporting.test.ts
 │   │   │   ├── context-state-bounds.test.ts
 │   │   │   ├── context-wire-level.test.ts
 │   │   │   ├── context.test.ts
@@ -852,6 +875,7 @@ mcp-ts-core/
 │   │   │   ├── handler-body-rules.test.ts
 │   │   │   ├── landing-rules.test.ts
 │   │   │   ├── name-rules.test.ts
+│   │   │   ├── next-tool-suggestions-rules.test.ts
 │   │   │   ├── portability-rules.test.ts
 │   │   │   ├── prompt-rules.test.ts
 │   │   │   ├── resource-rules.test.ts
@@ -885,7 +909,9 @@ mcp-ts-core/
 │   │   │   │   │   ├── toolHandlerFactory.rejectionRecords.test.ts
 │   │   │   │   │   ├── toolHandlerFactory.telemetry.test.ts
 │   │   │   │   │   ├── toolHandlerFactory.test.ts
-│   │   │   │   │   └── toolHandlerFactory.unreadableErrors.test.ts
+│   │   │   │   │   ├── toolHandlerFactory.unreadableErrors.test.ts
+│   │   │   │   │   ├── toolHandlerFactory.usageReporting.test.ts
+│   │   │   │   │   └── toolHandlerFactory.usageSentinel.test.ts
 │   │   │   │   ├── content.test.ts
 │   │   │   │   ├── disabled-tool.test.ts
 │   │   │   │   ├── enrichment.test.ts

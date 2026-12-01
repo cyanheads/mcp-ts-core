@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.13.25](changelog/0.13.x/0.13.25.md) — 2026-11-30
+
+Opt-in usage reports through createApp({ usageReporting }), an exported nextToolSuggestionsSchema with a next-tool-suggestions-shape lint, continuation fields as capped-list disclosure, input-side schemas linted in input mode, init filling package.json author, and format-parity bounded by union branches.
+
 ## [0.13.24](changelog/0.13.x/0.13.24.md) — 2026-11-26
 
 .env loads before server config reads under Node, a declared retryable reaches service throws, runToolContract and the fuzz helpers handle ctx.requestInput, decodeCursor tightens its validation and echo, and devcheck scans untracked files. MCP_LOG_LEVEL now defaults to info.
