@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.13.26](changelog/0.13.x/0.13.26.md) — 2026-12-02
+
+Mirror FTS indexes build on stores that already hold rows and integrityCheck() compares the index with its table; Cloudflare D1, KV, and R2 binding failures classify as retryable codes and a missing D1 table rejects ConfigurationError; createFetchMock records unmatched requests.
+
 ## [0.13.25](changelog/0.13.x/0.13.25.md) — 2026-11-30
 
 Opt-in usage reports through createApp({ usageReporting }), an exported nextToolSuggestionsSchema with a next-tool-suggestions-shape lint, continuation fields as capped-list disclosure, input-side schemas linted in input mode, init filling package.json author, and format-parity bounded by union branches.

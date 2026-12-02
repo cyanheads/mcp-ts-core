@@ -1,6 +1,6 @@
 # mcp-ts-core - Directory Structure
 
-Generated on: 2026-12-01 03:58:21
+Generated on: 2026-12-02 22:28:48
 
 ```text
 mcp-ts-core/
@@ -529,6 +529,7 @@ mcp-ts-core/
 │   │   │   │   └── types.ts
 │   │   │   ├── boundedProjection.ts
 │   │   │   ├── encoding.ts
+│   │   │   ├── jsonByteLength.ts
 │   │   │   ├── lazyImport.ts
 │   │   │   ├── logger.ts
 │   │   │   ├── logValue.ts
@@ -668,6 +669,7 @@ mcp-ts-core/
 │   │   │   ├── native.perf.test.ts
 │   │   │   └── worker.perf.test.ts
 │   │   ├── micro/
+│   │   │   ├── json-byte-length.bench.ts
 │   │   │   ├── rate-limiter.bench.ts
 │   │   │   ├── storage.bench.ts
 │   │   │   └── tool-pipeline.bench.ts
@@ -823,6 +825,7 @@ mcp-ts-core/
 │   │   ├── canvas-describe.test-d.ts
 │   │   ├── context-helpers.test-d.ts
 │   │   ├── error-contract.test-d.ts
+│   │   ├── fetch-mock.test-d.ts
 │   │   ├── handler-context.test-d.ts
 │   │   ├── mock-context.test-d.ts
 │   │   ├── request-context.test-d.ts
@@ -1017,6 +1020,7 @@ mcp-ts-core/
 │   │   │   │   ├── core/
 │   │   │   │   └── providers/
 │   │   │   │       ├── openrouter.provider.metrics.test.ts
+│   │   │   │       ├── openrouter.provider.missingPeer.test.ts
 │   │   │   │       └── openrouter.provider.test.ts
 │   │   │   ├── mirror/
 │   │   │   │   ├── defineMirror.test.ts
@@ -1106,6 +1110,7 @@ mcp-ts-core/
 │   │       │   ├── errorHandler.metrics.test.ts
 │   │       │   ├── errorHandler.unit.test.ts
 │   │       │   ├── execution-span-context.test.ts
+│   │       │   ├── jsonByteLength.test.ts
 │   │       │   ├── lazyImport.test.ts
 │   │       │   ├── logger.fileSinks.test.ts
 │   │       │   ├── logger.preInit.test.ts
