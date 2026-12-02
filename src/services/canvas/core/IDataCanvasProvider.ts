@@ -97,7 +97,11 @@ export interface IDataCanvasProvider {
     options?: QueryOptions,
   ): Promise<QueryResult>;
 
-  /** Register a table on the canvas from in-memory or async iterator rows. */
+  /**
+   * Register a table on the canvas from in-memory or async iterator rows.
+   * Re-registering an existing table replaces it; a view holding the name, in
+   * any letter case, throws `ValidationError` (`table_view_clash`).
+   */
   registerTable(
     canvasId: string,
     name: string,

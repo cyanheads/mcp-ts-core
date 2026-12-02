@@ -43,6 +43,7 @@ import {
 } from '@/services/canvas/core/sqlGate.js';
 import { DuckdbProvider } from '@/services/canvas/providers/duckdb/DuckdbProvider.js';
 import * as exportWriter from '@/services/canvas/providers/duckdb/exportWriter.js';
+import { spillover } from '@/services/canvas/spillover.js';
 import type { DescribeOptions, ExportFormat } from '@/services/canvas/types.js';
 import { JsonRpcErrorCode, McpError } from '@/types-global/errors.js';
 import type { RequestContext } from '@/utils/internal/requestContext.js';
@@ -2733,6 +2734,9 @@ describe('canvas · objects named after DuckDB system views (#862)', () => {
  * exactly, and the engine reads it in any letter case. A name staged between
  * the check and the DDL, or staged in another case, makes the engine refuse
  * the DDL, which the call reports as the clash its check reports (#891).
+ * `registerTable()` and `importFrom()` replace a table by dropping it first,
+ * which the engine refuses over a view in any letter case; each reports that
+ * refusal as its own view clash (#897).
  */
 describe('canvas · a name staged while registerAs or registerView runs (#891)', () => {
   let clashExportRoot: string;
@@ -2741,11 +2745,15 @@ describe('canvas · a name staged while registerAs or registerView runs (#891)',
   const REGISTER_AS_CLASH_HINT =
     "A table or view with this name is already staged on the canvas. Use another name for the result, or query the staged one if it holds what you need — list what is staged with this server's dataframe-describe tool.";
   const VIEW_TABLE_CLASH_HINT = 'Choose another name for the view, or drop the table first.';
+  const TABLE_VIEW_CLASH_HINT = 'Choose another name for the table, or drop the view first.';
   /** The engine's refusal of a CTAS whose name another call took first. */
   const NAME_TAKEN =
     /^(?:Catalog Error: (?:Table|View) with name .+ already exists!|TransactionContext Error: Catalog write-write conflict on )/;
   const VIEW_OVER_TABLE =
     /^Catalog Error: Existing object .+ is of type Table, trying to replace with type View/;
+  /** The engine's refusal of a replace step's table drop over a view (v2.0.1 quotes the name, v1.5.6 does not). */
+  const DROP_OVER_VIEW =
+    /^Catalog Error: Existing object .+ is of type View, trying to drop type Table/;
   const idSchema = [{ name: 'id', type: 'INTEGER' as const }];
 
   beforeAll(async () => {
@@ -2843,6 +2851,20 @@ describe('canvas · a name staged while registerAs or registerView runs (#891)',
     });
     expect(error.literals).toEqual([name]);
     if (engine) expect((error.cause as Error).message).toMatch(engine);
+  }
+
+  function expectTableViewClash(error: McpError, tableName: string): void {
+    expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(error.message).toBe(
+      `Canvas already contains a view named "${tableName}". Drop the view or choose a different name.`,
+    );
+    expect(error.data).toEqual({
+      reason: 'table_view_clash',
+      tableName,
+      recovery: { hint: TABLE_VIEW_CLASH_HINT },
+    });
+    expect(error.literals).toEqual([tableName]);
+    expect((error.cause as Error).message).toMatch(DROP_OVER_VIEW);
   }
 
   /** Each staged object's name and kind, in name order. */
@@ -3071,11 +3093,93 @@ describe('canvas · a name staged while registerAs or registerView runs (#891)',
           },
         });
         expect(failure.literals).toEqual(['casev']);
-        expect((failure.cause as Error).message).toMatch(
-          /^Catalog Error: Existing object .+ is of type View, trying to drop type Table/,
-        );
+        expect((failure.cause as Error).message).toMatch(DROP_OVER_VIEW);
         expect(await staged(target)).toEqual([['CaseV', 'view']]);
       });
+    });
+  });
+
+  it.each(['CaseT', 'caset', 'CASET'])(
+    'replaces a staged table CaseT with a registerTable of %s, whole or not at all',
+    async (name) => {
+      await onFreshCanvas(async (instance) => {
+        await instance.registerTable('CaseT', [{ id: 1 }], { schema: idSchema });
+        function* failing() {
+          yield { id: 10 };
+          throw new Error('upstream');
+        }
+        await expect(instance.registerTable(name, failing(), { schema: idSchema })).rejects.toThrow(
+          'upstream',
+        );
+        expect(await staged(instance)).toEqual([['CaseT', 'table']]);
+
+        await expect(
+          instance.registerTable(name, [{ id: 2 }, { id: 3 }], { schema: idSchema }),
+        ).resolves.toEqual({ tableName: name, rowCount: 2, columns: ['id'] });
+        expect(await staged(instance)).toEqual([[name, 'table']]);
+        expect((await instance.query(`SELECT id FROM ${name} ORDER BY id`)).rows).toEqual([
+          { id: 2 },
+          { id: 3 },
+        ]);
+      });
+    },
+  );
+
+  it.each(['CaseV', 'casev', 'CASEV'])(
+    'rejects a registerTable of %s onto a staged view CaseV with table_view_clash and its hint',
+    async (name) => {
+      await onFreshCanvas(async (instance) => {
+        await instance.registerView('CaseV', 'SELECT 1 AS id');
+        expectTableViewClash(
+          await rejectionOf(instance.registerTable(name, [{ id: 2 }], { schema: idSchema })),
+          name,
+        );
+        expect(
+          (await instance.describe()).map((info) => [info.name, info.kind, info.rowCount]),
+        ).toEqual([['CaseV', 'view', 1]]);
+        expect((await instance.query('SELECT * FROM CaseV')).rows).toEqual([{ id: 1 }]);
+      });
+    },
+  );
+
+  // Past the sniff window, the rows not yet read stay in the source, which the rejection closes.
+  it('closes a generator source a registerTable onto a staged view rejects', async () => {
+    await onFreshCanvas(async (instance) => {
+      await instance.registerView('CaseV', 'SELECT 1 AS id');
+      let closed = false;
+      function* rows() {
+        try {
+          for (let id = 0; id < 500; id++) yield { id };
+        } finally {
+          closed = true;
+        }
+      }
+      expectTableViewClash(await rejectionOf(instance.registerTable('casev', rows())), 'casev');
+      expect(closed).toBe(true);
+      expect(await staged(instance)).toEqual([['CaseV', 'view']]);
+    });
+  });
+
+  it('rejects a spillover onto a staged view with table_view_clash', async () => {
+    await onFreshCanvas(async (instance) => {
+      await instance.registerView('SpillV', 'SELECT 1 AS id');
+      let closed = false;
+      function* rows() {
+        try {
+          for (let id = 0; id < 50; id++) yield { id, pad: 'x'.repeat(200) };
+        } finally {
+          closed = true;
+        }
+      }
+      expectTableViewClash(
+        await rejectionOf(
+          spillover({ canvas: instance, source: rows(), previewChars: 500, tableName: 'SpillV' }),
+        ),
+        'SpillV',
+      );
+      expect(closed).toBe(true);
+      expect(await staged(instance)).toEqual([['SpillV', 'view']]);
+      expect((await instance.query('SELECT * FROM SpillV')).rows).toEqual([{ id: 1 }]);
     });
   });
 

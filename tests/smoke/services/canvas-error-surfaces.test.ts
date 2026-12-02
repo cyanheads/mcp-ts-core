@@ -65,6 +65,7 @@ const CASES = [
   'view_unreadable',
   'register_as_clash',
   'view_table_clash',
+  'table_view_clash',
   'export_out_of_memory',
 ] as const;
 
@@ -209,6 +210,9 @@ const canvasProbe = tool('canvas_probe', {
       case 'view_table_clash':
         await workspace.registerView('probe', 'SELECT 1 AS id');
         break;
+      case 'table_view_clash':
+        await workspace.registerTable('probe_view', [{ id: 1 }]);
+        break;
       // A JSON export holds about 13 copies of 2,048 rows as JSON text: 16 KB
       // rows need more than the 256 MB canvas holds.
       case 'export_out_of_memory':
@@ -238,6 +242,8 @@ const REGISTER_AS_CLASH_HINT =
   "A table or view with this name is already staged on the canvas. Use another name for the result, or query the staged one if it holds what you need — list what is staged with this server's dataframe-describe tool.";
 
 const VIEW_TABLE_CLASH_HINT = 'Choose another name for the view, or drop the table first.';
+
+const TABLE_VIEW_CLASH_HINT = 'Choose another name for the table, or drop the view first.';
 
 const MISSING_TABLE_HINT =
   "Re-run the tool that produced this table to stage it again, or list the currently staged tables with this server's dataframe-describe tool.";
@@ -338,6 +344,7 @@ const EXPECTED: Record<ProbeCase, { hint: string; reason: string }> = {
   },
   register_as_clash: { reason: 'register_as_clash', hint: REGISTER_AS_CLASH_HINT },
   view_table_clash: { reason: 'view_table_clash', hint: VIEW_TABLE_CLASH_HINT },
+  table_view_clash: { reason: 'table_view_clash', hint: TABLE_VIEW_CLASH_HINT },
   export_out_of_memory: {
     reason: 'export_out_of_memory',
     hint: 'A JSON export needs roughly 26 MB of canvas memory per KB of row width, since it holds about 13 copies of 2,048 rows as JSON text at once. Export as CSV or Parquet, which need far less, or export a selection that leaves out the widest columns.',
@@ -351,6 +358,7 @@ const NAME_CASES = [
   'missing_table_export_view',
   'register_as_clash',
   'view_table_clash',
+  'table_view_clash',
   'import_source_missing',
   'import_view_clash',
 ] as const;
@@ -390,6 +398,9 @@ const canvasNameProbe = tool('canvas_name_probe', {
         break;
       case 'view_table_clash':
         await names.registerView('obs__2024', 'SELECT 1 AS id');
+        break;
+      case 'table_view_clash':
+        await names.registerTable('v__x', [{ id: 1 }]);
         break;
       case 'import_source_missing':
         await names.importFrom(importSource.canvasId, 'no__such');
@@ -442,6 +453,17 @@ function expectedNameFailure(probe: NameCase): {
           reason: 'view_table_clash',
           name: 'obs__2024',
           recovery: { hint: VIEW_TABLE_CLASH_HINT },
+        },
+      };
+    case 'table_view_clash':
+      return {
+        message:
+          'Canvas already contains a view named "v__x". Drop the view or choose a different name.',
+        line: 'Error: Canvas already contains a view named "`v__x`". Drop the view or choose a different name.',
+        data: {
+          reason: 'table_view_clash',
+          tableName: 'v__x',
+          recovery: { hint: TABLE_VIEW_CLASH_HINT },
         },
       };
     case 'import_source_missing':
@@ -519,6 +541,7 @@ describe('canvas · error surfaces (#299, #451)', () => {
       registerAs: 'probe_wide',
       preview: 0,
     });
+    await workspace.registerView('probe_view', 'SELECT 1 AS id');
 
     names = await canvas.acquire(undefined, ctx);
     await names.registerTable('obs__2024', [{ id: 1 }]);

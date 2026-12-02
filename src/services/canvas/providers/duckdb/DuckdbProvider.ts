@@ -80,6 +80,7 @@ import {
   redactPaths,
   registerAsClash,
   SQL_READ_ONLY_RECOVERY,
+  tableViewClash,
   VIEW_READ_FAILURE,
   viewTableClash,
   viewUnreadableError,
@@ -470,7 +471,14 @@ export class DuckdbProvider implements IDataCanvasProvider {
     try {
       await engine(conn.run('BEGIN TRANSACTION'));
       try {
-        await engine(conn.run(`DROP TABLE IF EXISTS ${ownTableName(record, name)}`));
+        try {
+          await conn.run(`DROP TABLE IF EXISTS ${ownTableName(record, name)}`);
+        } catch (err) {
+          // A view holds the name, in this or another letter case: the engine
+          // refuses to drop it as a table, and the view stays staged.
+          if (isDropOverView(err)) throw tableViewClash(name, err);
+          throw this.classify(err, record);
+        }
         await engine(conn.run(ddl));
         options?.signal?.throwIfAborted();
         const appender = await engine(conn.createAppender(name));

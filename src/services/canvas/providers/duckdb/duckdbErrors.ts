@@ -349,8 +349,8 @@ export function isViewOverTable(err: unknown): boolean {
 
 /**
  * The engine's refusal of `DROP TABLE IF EXISTS` over a view of the same name
- * in any letter case, as an import's replace step meets one. DuckDB v2.0
- * quotes the name and v1.5 does not.
+ * in any letter case, as the replace step of a table registration or an
+ * import meets one. DuckDB v2.0 quotes the name and v1.5 does not.
  */
 const DROP_OVER_VIEW =
   /^Catalog Error: Existing object .+ is of type View, trying to drop type Table/;
@@ -373,6 +373,23 @@ export function viewTableClash(name: string, cause?: unknown): McpError {
       recovery: { hint: 'Choose another name for the view, or drop the table first.' },
     },
     cause === undefined ? { literals: [name] } : { cause, literals: [name] },
+  );
+}
+
+/**
+ * The `table_view_clash` rejection for a `registerTable()` whose name a staged
+ * view holds in any letter case, `cause` the engine's refusal of the replace
+ * step's drop — see {@link DROP_OVER_VIEW}.
+ */
+export function tableViewClash(tableName: string, cause: unknown): McpError {
+  return validationError(
+    `Canvas already contains a view named "${tableName}". Drop the view or choose a different name.`,
+    {
+      reason: 'table_view_clash',
+      tableName,
+      recovery: { hint: 'Choose another name for the table, or drop the view first.' },
+    },
+    { cause, literals: [tableName] },
   );
 }
 
