@@ -40,6 +40,33 @@ vi.mock('../../../../src/utils/telemetry/metrics.js', () => ({
   createUpDownCounter: vi.fn(() => ({ add: mockUpDownCounterAdd })),
 }));
 
+/**
+ * A JSON-shaped payload for the counts in #889: escapes, non-Latin-1 and astral
+ * text, a lone surrogate, omitted members and elements, a non-finite number, a
+ * `toJSON`, and a string long enough to be counted in slices.
+ */
+const jsonShapedPayload = () => ({
+  query: 'naïve "café"\n\t\\',
+  lone: 'x\ud800',
+  tags: ['a', undefined, 'b'],
+  skipped: undefined,
+  ratio: Number.NaN,
+  at: new Date(0),
+  body: 'é😀 line\n'.repeat(100),
+  nested: { n: -1.5e300, ok: true, none: null },
+});
+
+/** `JSON.stringify` calls that received one of `payloads` itself. */
+const callsReceiving = (stringify: MockInstance, ...payloads: unknown[]): unknown[][] =>
+  stringify.mock.calls.filter(([value]) => payloads.includes(value));
+
+/** `{ a: { a: … 'leaf' } }`, `depth` objects deep. */
+const nested = (depth: number): unknown => {
+  let value: unknown = 'leaf';
+  for (let level = 0; level < depth; level++) value = { a: value };
+  return value;
+};
+
 describe('measureToolExecution', () => {
   const span = {
     setAttributes: vi.fn(),
@@ -77,8 +104,6 @@ describe('measureToolExecution', () => {
     }) as [number, Record<string, unknown>][];
 
   it('records success metrics and returns the tool result', async () => {
-    const byteLengthSpy = vi.spyOn(Buffer, 'byteLength');
-
     const result = await measureToolExecution(
       async () => ({ message: 'ok' }),
       {
@@ -96,6 +121,9 @@ describe('measureToolExecution', () => {
     const [, logMeta] = call;
     expect((logMeta as any).extra.metrics.isSuccess).toBe(true);
     expect((logMeta as any).extra.metrics.errorCode).toBeUndefined();
+    // `{"input":"value"}` and `{"message":"ok"}`.
+    expect((logMeta as any).extra.metrics.inputBytes).toBe(17);
+    expect((logMeta as any).extra.metrics.outputBytes).toBe(16);
     expect(span.setStatus).toHaveBeenCalledWith({ code: SpanStatusCode.OK });
     expect(span.setAttributes).toHaveBeenLastCalledWith(
       expect.objectContaining({
@@ -104,8 +132,6 @@ describe('measureToolExecution', () => {
       }),
     );
     expect(span.end).toHaveBeenCalled();
-    expect(byteLengthSpy).toHaveBeenCalled();
-    byteLengthSpy.mockRestore();
   });
 
   it('records OTel metric counter and histogram on success', async () => {
@@ -783,7 +809,8 @@ describe('measureToolExecution', () => {
           requestId: 'req-4',
           timestamp: new Date().toISOString(),
         },
-        { input: 'value' },
+        // Nested deeper than the byte-counting walk descends, so it is serialized.
+        nested(100),
       );
 
       expect(result).toEqual({ ok: true });
@@ -793,6 +820,8 @@ describe('measureToolExecution', () => {
       const [, logMeta] = call;
       expect((logMeta as any).extra.metrics.isSuccess).toBe(true);
       expect((logMeta as any).extra.metrics.errorCode).toBeUndefined();
+      // 100 × `{"a":`, `"leaf"`, 100 × `}`, one byte per character from the fake.
+      expect((logMeta as any).extra.metrics.inputBytes).toBe(606);
     } finally {
       if (originalBuffer) mutableGlobal.Buffer = originalBuffer;
       else delete mutableGlobal.Buffer;
@@ -855,6 +884,140 @@ describe('measureToolExecution', () => {
     const [, logMeta] = call;
     expect((logMeta as any).extra.metrics.inputBytes).toBe(0);
     expect((logMeta as any).extra.metrics.outputBytes).toBe(0);
+  });
+
+  describe('payload bytes without the serialized payload (#889)', () => {
+    const context = (toolName: string) => ({
+      toolName,
+      requestId: `req-${toolName}`,
+      timestamp: new Date().toISOString(),
+    });
+    /** The completion record's metrics. */
+    const completion = (): { inputBytes: number; outputBytes: number } => {
+      const call = infoSpy.mock.calls[0];
+      if (!call) throw new Error('infoSpy was not called');
+      return (call[1] as any).extra.metrics;
+    };
+
+    it('counts input and output without passing either to JSON.stringify', async () => {
+      const input = jsonShapedPayload();
+      const output = jsonShapedPayload();
+      const expected = Buffer.byteLength(JSON.stringify(input), 'utf8');
+      const stringify = vi.spyOn(JSON, 'stringify');
+      try {
+        await measureToolExecution(async () => output, context('walked'), input);
+        expect(callsReceiving(stringify, input, output)).toEqual([]);
+      } finally {
+        stringify.mockRestore();
+      }
+      expect(completion()).toMatchObject({ inputBytes: expected, outputBytes: expected });
+    });
+
+    it('counts non-ASCII input the same with Buffer absent, as on a Worker without nodejs_compat', async () => {
+      const input = jsonShapedPayload();
+      const expected = Buffer.byteLength(JSON.stringify(input), 'utf8');
+      const mutableGlobal = globalThis as { Buffer?: typeof Buffer };
+      const originalBuffer = Buffer;
+      const stringify = vi.spyOn(JSON, 'stringify');
+      delete mutableGlobal.Buffer;
+      try {
+        await measureToolExecution(async () => ({}), context('bufferless'), input);
+        expect(callsReceiving(stringify, input)).toEqual([]);
+      } finally {
+        mutableGlobal.Buffer = originalBuffer;
+        stringify.mockRestore();
+      }
+      expect(completion().inputBytes).toBe(expected);
+    });
+
+    it('serializes a payload it cannot count by walking, such as one holding a BigInt', async () => {
+      const input = { n: 1n };
+      const stringify = vi.spyOn(JSON, 'stringify');
+      try {
+        await measureToolExecution(async () => ({}), context('bigint'), input);
+        expect(callsReceiving(stringify, input)).toHaveLength(1);
+      } finally {
+        stringify.mockRestore();
+      }
+      // The structural estimate of `{"n":1}`.
+      expect(completion().inputBytes).toBe(7);
+    });
+
+    it('counts a reference back to an enclosing value as null', async () => {
+      const cyclic: Record<string, unknown> = { a: 1 };
+      cyclic.self = cyclic;
+      const list: unknown[] = [1];
+      list.push(list);
+
+      await measureToolExecution(async () => list, context('cyclic'), cyclic);
+
+      // `{"a":1,"self":null}` and `[1,null]`.
+      expect(completion()).toMatchObject({ inputBytes: 19, outputBytes: 8 });
+    });
+
+    it('counts a cycle closing several levels down as null at the back-reference', async () => {
+      const root: Record<string, unknown> = { n: 2n };
+      root.x = { y: [root, 'z'] };
+
+      await measureToolExecution(async () => ({}), context('deep-cycle'), root);
+
+      // `{"n":2,"x":{"y":[null,"z"]}}`.
+      expect(completion().inputBytes).toBe(28);
+    });
+
+    it('counts a value reached twice without a cycle in full each time', async () => {
+      const shared = { v: 1 };
+
+      await measureToolExecution(
+        async () => ({}),
+        context('shared'),
+        // The BigInt sends it through the structural estimate.
+        { n: 1n, a: shared, b: shared },
+      );
+
+      // `{"n":1,"a":{"v":1},"b":{"v":1}}`.
+      expect(completion().inputBytes).toBe(31);
+    });
+
+    const throwing = (): never => {
+      throw new Error('unreadable');
+    };
+
+    it.each([
+      ['a root function', () => 1, 0],
+      ['a root symbol', Symbol('s'), 0],
+      // The structural estimate of the object itself.
+      ['a root whose toJSON returns undefined', { toJSON: () => undefined, a: 1 }, 17],
+      ['a member whose toJSON throws', { a: { toJSON: throwing } }, 17],
+      [
+        'a getter that throws',
+        Object.defineProperty({}, 'g', { enumerable: true, get: throwing }),
+        0,
+      ],
+    ])('counts %s as it always has', async (_name, input, expected) => {
+      await measureToolExecution(async () => ({}), context('unwalked'), input);
+      expect(completion().inputBytes).toBe(expected);
+    });
+
+    it('counts a value nested past the walk exactly, by serializing it', async () => {
+      const deep = nested(100);
+      await measureToolExecution(async () => ({}), context('deep'), deep);
+      expect(completion().inputBytes).toBe(Buffer.byteLength(JSON.stringify(deep), 'utf8'));
+    });
+
+    it("counts nesting this runtime's JSON.stringify gives up on as 0", async () => {
+      const deep = nested(45_000);
+      // Node serializes it; Bun throws past 40,000 levels, where the structural
+      // estimate overflows the stack as well.
+      let expected = 0;
+      try {
+        expected = Buffer.byteLength(JSON.stringify(deep), 'utf8');
+      } catch {}
+
+      await measureToolExecution(async () => ({}), context('deeper'), deep);
+
+      expect(completion().inputBytes).toBe(expected);
+    });
   });
 
   it('adds caller-provided success attributes and ignores array results for batch detection', async () => {
@@ -1205,6 +1368,32 @@ describe('measureResourceExecution', () => {
     expect(records[0]?.[0]).toBe(Buffer.byteLength(JSON.stringify(domain), 'utf8'));
   });
 
+  it.each([
+    ['an object', jsonShapedPayload()],
+    ['a string long enough to count in slices', 'é😀 line\n'.repeat(100)],
+  ])('counts %s output without passing it to JSON.stringify (#889)', async (_name, output) => {
+    const expected = Buffer.byteLength(JSON.stringify(output), 'utf8');
+    const stringify = vi.spyOn(JSON, 'stringify');
+    try {
+      await measureResourceExecution(
+        async (_spanContext, recordOutput) => {
+          recordOutput(output);
+          return { contents: [] };
+        },
+        {
+          resourceName: 'walked-resource',
+          requestId: 'req-rw',
+          timestamp: new Date().toISOString(),
+        },
+        { uri: 'test://items/w', mimeType: 'application/json' },
+      );
+      expect(callsReceiving(stringify, output)).toEqual([]);
+    } finally {
+      stringify.mockRestore();
+    }
+    expect(sizeRecords('walked-resource')).toEqual([[expected, expect.anything()]]);
+  });
+
   it('records a failure and no output bytes when the callback throws after designating output', async () => {
     await expect(
       measureResourceExecution(
@@ -1446,6 +1635,33 @@ describe('measurePromptGeneration', () => {
     ).toEqual([
       [Buffer.byteLength(JSON.stringify({ topic: 'x' }), 'utf8'), nameOnly],
       [Buffer.byteLength(JSON.stringify(messages), 'utf8'), nameOnly],
+      [2, nameOnly],
+    ]);
+  });
+
+  it('counts input and output without passing either to JSON.stringify (#889)', async () => {
+    const args = jsonShapedPayload();
+    const generated = [
+      { role: 'user', content: { type: 'text', text: 'é😀 line\n'.repeat(100) } },
+      { role: 'assistant', content: { type: 'text', text: 'naïve "café"' } },
+    ];
+    const stringify = vi.spyOn(JSON, 'stringify');
+    try {
+      await measurePromptGeneration(
+        async () => generated,
+        { promptName: 'walked-prompt', requestId: 'req-pw', timestamp: new Date().toISOString() },
+        args,
+      );
+      expect(callsReceiving(stringify, args, generated)).toEqual([]);
+    } finally {
+      stringify.mockRestore();
+    }
+    const nameOnly = { 'mcp.prompt.name': 'walked-prompt' };
+    expect(
+      mockHistogramRecord.mock.calls.filter(([, attrs]) => Object.keys(attrs).length === 1),
+    ).toEqual([
+      [Buffer.byteLength(JSON.stringify(args), 'utf8'), nameOnly],
+      [Buffer.byteLength(JSON.stringify(generated), 'utf8'), nameOnly],
       [2, nameOnly],
     ]);
   });

@@ -23,6 +23,7 @@ import {
   recordSpanFailure,
 } from '@/utils/internal/error-handler/helpers.js';
 import { type ErrorCategory, getErrorCategory } from '@/utils/internal/error-handler/mappings.js';
+import { jsonByteLength } from '@/utils/internal/jsonByteLength.js';
 import { logger } from '@/utils/internal/logger.js';
 import { type RequestContext, withActiveSpan, withExtra } from '@/utils/internal/requestContext.js';
 import { TELEMETRY_LOG_MESSAGES } from '@/utils/internal/telemetryMessages.js';
@@ -122,21 +123,17 @@ function getActiveRequestsGauge() {
 // and available in all supported environments (Node ≥24, Bun ≥1.4, workerd).
 export const nowMs = (): number => performance.now();
 
-// Module-level TextEncoder singleton (stateless, safe to reuse)
-let cachedEncoder: TextEncoder | undefined;
-function getEncoder(): TextEncoder {
-  cachedEncoder ??= new TextEncoder();
-  return cachedEncoder;
-}
-
 /**
  * Recursively estimates the JSON-serialized byte size of a value without
  * allocating the serialized string. Counts structural overhead (braces,
  * brackets, colons, commas, quotes) and delegates to `String.length` for
  * primitives — which is close to UTF-8 byte length for ASCII-dominant data
  * and a slight undercount for multi-byte characters (acceptable for metrics).
+ * A reference back to an object or array enclosing it counts as `null`, so a
+ * cycle ends there instead of recursing until the stack overflows; a value
+ * reached twice without a cycle is counted both times.
  */
-function estimateJsonSize(value: unknown): number {
+function estimateJsonSize(value: unknown, ancestors = new Set<object>()): number {
   if (value === null || value === undefined) return 4; // "null"
 
   switch (typeof value) {
@@ -152,15 +149,20 @@ function estimateJsonSize(value: unknown): number {
   }
 
   if (Array.isArray(value)) {
+    if (ancestors.has(value)) return 4;
+    ancestors.add(value);
     let bytes = 2; // []
     for (let i = 0; i < value.length; i++) {
       if (i > 0) bytes += 1; // comma
-      bytes += estimateJsonSize(value[i]);
+      bytes += estimateJsonSize(value[i], ancestors);
     }
+    ancestors.delete(value);
     return bytes;
   }
 
   if (typeof value === 'object') {
+    if (ancestors.has(value)) return 4;
+    ancestors.add(value);
     const obj = value as Record<string, unknown>;
     const keys = Object.keys(obj);
     let bytes = 2; // {}
@@ -168,8 +170,9 @@ function estimateJsonSize(value: unknown): number {
       const key = keys[i] as string;
       if (i > 0) bytes += 1; // comma
       bytes += key.length + 3; // "key":
-      bytes += estimateJsonSize(obj[key]);
+      bytes += estimateJsonSize(obj[key], ancestors);
     }
+    ancestors.delete(value);
     return bytes;
   }
 
@@ -177,35 +180,39 @@ function estimateJsonSize(value: unknown): number {
 }
 
 /**
- * Computes the byte size of a payload as it would appear in JSON. Uses
- * `JSON.stringify` for exact measurement. Falls back to a walk-based
- * estimator when stringify throws (circular references, BigInt).
+ * The UTF-8 byte length of a payload as JSON, for the `mcp.*_bytes` metrics:
+ * counted by {@link jsonByteLength} without building the JSON string, else by
+ * {@link serializedBytes}. `null` and `undefined` count 0.
  */
 const toBytes = (payload: unknown): number => {
   if (payload == null) return 0;
+  return jsonByteLength(payload) ?? serializedBytes(payload);
+};
+
+/**
+ * Counts a payload the byte-counting walk declines by serializing it: exact
+ * when `JSON.stringify` succeeds, the structural estimate when it throws (a
+ * `BigInt`, a cycle, a `toJSON`, getter, or proxy trap that throws) or returns
+ * nothing for the root, and 0 when the estimate throws too.
+ */
+function serializedBytes(payload: unknown): number {
   try {
     const json = JSON.stringify(payload);
-    // If stringify succeeded, measure the actual string — this is the common
-    // and most accurate path. The threshold guards against pathological cases
-    // where stringify produces a huge string; for those we still have the
-    // result so we measure it (the allocation already happened).
     if (typeof Buffer !== 'undefined' && typeof Buffer.byteLength === 'function') {
       return Buffer.byteLength(json, 'utf8');
     }
     if (typeof TextEncoder !== 'undefined') {
-      return getEncoder().encode(json).length;
+      return new TextEncoder().encode(json).length;
     }
     return json.length;
   } catch {
-    // JSON.stringify can throw on circular references or BigInt — fall back
-    // to the walk-based estimator which skips non-serializable values.
     try {
       return estimateJsonSize(payload);
     } catch {
       return 0;
     }
   }
-};
+}
 
 // ==========================================================================
 // Shared measurement skeleton
