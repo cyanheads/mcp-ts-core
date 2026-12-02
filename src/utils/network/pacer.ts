@@ -158,11 +158,14 @@ interface QueueEntry {
 
 /**
  * The caller-facing message for each shed kind. A `queue_full` shed names the
- * full queue, not a wait budget the caller may never have set.
+ * full queue, not a wait budget the caller may never have set. No template puts
+ * an indefinite article before the name, which would have to follow its
+ * pronunciation (`an interpro`, `an hn`).
  */
 const shedMessages: Record<PacerShedKind, (name: string) => string> = {
   queue_full: (name) => `No ${name} request slot is open and the wait queue is full.`,
-  wait_elapsed: (name) => `The caller's wait budget ran out before a ${name} request slot opened.`,
+  wait_elapsed: (name) =>
+    `The caller's wait budget ran out before the next ${name} request slot opened.`,
   wait_projected: (name) => `No ${name} request slot available within the caller's wait budget.`,
 };
 

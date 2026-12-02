@@ -252,7 +252,7 @@ describe('createPacer', () => {
   it('sheds a still-queued entry at maxWaitMs when maxConcurrent is what binds', async () => {
     // Concurrency makes the wait unknowable, so the enqueue check cannot shed —
     // the deadline timer is the only thing that can.
-    const pacer = createPacer({ name: 'conc-shed', maxConcurrent: 1 });
+    const pacer = createPacer({ name: 'interpro', maxConcurrent: 1 });
 
     const blocker = pacer.run(
       () => new Promise((resolve) => setTimeout(() => resolve('blocker'), 10_000)),
@@ -268,8 +268,9 @@ describe('createPacer', () => {
     await vi.advanceTimersByTimeAsync(1);
     const error = (await queued) as McpError;
 
+    // No article chosen by spelling: "a interpro" was the defect.
     expect(error.message).toBe(
-      "The caller's wait budget ran out before a conc-shed request slot opened.",
+      "The caller's wait budget ran out before the next interpro request slot opened.",
     );
     // Nothing projects when a concurrency slot frees, so retryAfter is floored at
     // the second this caller already waited rather than reporting 0.
