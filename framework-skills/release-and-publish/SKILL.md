@@ -4,7 +4,7 @@ description: >
   Ship a release end-to-end across every registry the project targets (npm, MCP Registry, GitHub Releases for `.mcpb` bundles, GHCR). Runs the final verification gate, fast-forwards `main` when the release rode a release PR, creates the annotated tag on the commit `main` now points at, pushes commits and tags, then publishes to each applicable destination. Assumes git wrapup (version bumps, changelog, commit stack — and in release PR mode, the pushed branch and open PR) is already complete — this skill is the post-wrapup merge + tag + publish workflow. Retries transient network failures on publish steps; halts with a partial-state report when retries are exhausted or the failure is terminal.
 metadata:
   author: cyanheads
-  version: "2.27"
+  version: "2.28"
   audience: external
   type: workflow
 ---
@@ -244,14 +244,13 @@ The script (`scripts/release-github.ts`) handles everything in one command:
 - Derives the tag subject via `git for-each-ref refs/tags/v<version>`
 - Validates the tag annotation (the step 4 `--check` rules)
 - Runs `gh release create v<version> --verify-tag --notes-from-tag --title "v<version>: <subject>"`
-- Attaches `dist/*.mcpb` when `manifest.json` exists (skip the `bun run bundle` step first if not already built — see below)
+- Attaches the verified `dist/*.mcpb` when `manifest.json` exists
 - On "release already exists" (re-invocation after a prior partial run): uploads/clobbers the `.mcpb` asset (if applicable) and patches the title via `gh release edit`
 
-**If `manifest.json` exists**, build the bundle first so the asset is ready:
+**If `manifest.json` exists**, run `bun run bundle` and inspect the actual archive with `unzip -Z1 dist/<name>.mcpb` before uploading. Check the bundled dependencies against the production graph, including optional peers. A successful cleanup can leave development tools and their platform binaries in `node_modules/`. If that happens, pack from a fresh production-only staging directory and repeat the archive check. Extract the finished bundle into an empty directory, start its manifest entry point with the supported runtime, and call a tool that loads its runtime dependencies.
 
 ```bash
-bun run bundle              # produces dist/<name>.mcpb (stable filename, no version)
-bun run release:github      # attach + release in one step
+bun run release:github      # attach the verified dist/<name>.mcpb
 ```
 
 The stable filename matters: it lets the README "Install in Claude Desktop" badge point at `releases/latest/download/<name>.mcpb` and always resolve to the most recent release. The `bundle` script in the templates outputs `dist/{{PACKAGE_NAME}}.mcpb` for this reason.

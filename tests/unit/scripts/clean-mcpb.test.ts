@@ -1,9 +1,10 @@
 /**
  * @fileoverview Tests for scripts/clean-mcpb.ts — the entry filters behind the
  * post-pack strip: agent docs at an installed package's root (issues #230,
- * #794, #820), node-gyp build output (issue #783), and build-only package files
- * (issue #791). Imports the real implementation. The pairing with
- * scripts/lint-packaging.ts is asserted in tests/unit/scripts/lint-packaging.test.ts.
+ * #794, #820), node-gyp build output (issue #783), build-only package files
+ * (issue #791), and dependency test suites (issue #849). Imports the real
+ * implementation. The pairing with scripts/lint-packaging.ts is asserted in
+ * tests/unit/scripts/lint-packaging.test.ts.
  * @module tests/unit/scripts/clean-mcpb.test
  */
 
@@ -14,6 +15,8 @@ import {
   filterAgentDocEntries,
   filterBuildOnlyEntries,
   filterNodeGypBuildEntries,
+  filterTestSuiteEntries,
+  TEST_SUITE_ENTRY,
 } from '../../../scripts/clean-mcpb.js';
 import { expectLinearCost } from '../../helpers/cpu-time.js';
 
@@ -368,4 +371,171 @@ describe('clean-mcpb · build-only package filter (#791)', () => {
     ];
     expect(filterBuildOnlyEntries(entries)).toEqual([]);
   });
+});
+
+/** The directories a package root's test suite sits in. */
+const TEST_DIRS = new Set(['test', 'tests', '__tests__']);
+
+/** Every `.test.<ext>` and `.spec.<ext>` ending for a JavaScript or TypeScript `<ext>`. */
+const TEST_SCRIPT_SUFFIXES = ['test', 'spec'].flatMap((kind) =>
+  ['js', 'cjs', 'mjs', 'jsx', 'ts', 'cts', 'mts', 'tsx'].map((ext) => `.${kind}.${ext}`),
+);
+
+/**
+ * The test-suite rule stated over path segments, independently of the regex: an
+ * entry under `node_modules/` is a test-suite entry when it ends in a test or
+ * spec script suffix, or when, below some `node_modules` segment, the installed
+ * package rooted there (two segments when the first starts with `@`) holds a
+ * test directory.
+ */
+function isTestSuite(entry: string): boolean {
+  const segments = entry.split('/');
+  if (segments[0] !== 'node_modules' || segments.length < 2) return false;
+  if (TEST_SCRIPT_SUFFIXES.some((suffix) => entry.endsWith(suffix))) return true;
+  for (let i = 0; i < segments.length; i++) {
+    if (segments[i] !== 'node_modules') continue;
+    const nameLength = segments[i + 1]?.startsWith('@') ? 2 : 1;
+    const rest = segments.slice(i + 1 + nameLength);
+    // A directory entry ends in `/`, so its split ends in '' — `test/` is two segments.
+    if (rest.length >= 2 && TEST_DIRS.has(rest[0] ?? '')) return true;
+  }
+  return false;
+}
+
+describe('clean-mcpb · dependency test-suite filter (#849)', () => {
+  it('strips package-root test directories and test or spec scripts anywhere', () => {
+    const entries = [
+      'node_modules/pino/test/basic.test.js',
+      'node_modules/pino/node_modules/sonic-boom/test/destroy.test.js',
+      'node_modules/@pinojs/redact/test/index.test.js',
+      'node_modules/zod/src/v4/classic/tests/string.test.ts',
+      'node_modules/pino-pretty/lib/colors.test.js',
+      'node_modules/thread-stream/test/dir with spaces/test-package.zip',
+      'node_modules/x/__tests__/',
+      'node_modules/x/__tests__/fixtures/data.json',
+      'node_modules/.bun/foo@1.0.0/node_modules/foo/tests/',
+      'node_modules/test/test/index.js',
+    ];
+    expect(filterTestSuiteEntries(entries)).toEqual(entries);
+  });
+
+  it.each(TEST_SCRIPT_SUFFIXES)('strips a %s script below a package root', (suffix) => {
+    expect(filterTestSuiteEntries([`node_modules/x/lib/a${suffix}`])).toEqual([
+      `node_modules/x/lib/a${suffix}`,
+    ]);
+  });
+
+  it('keeps runtime tests/ code below a package root, and packages named test or tests', () => {
+    const entries = [
+      'node_modules/cloudflare/resources/zero-trust/dex/tests/index.js',
+      'node_modules/cloudflare/resources/zero-trust/dex/tests/tests.mjs',
+      'node_modules/test/index.js',
+      'node_modules/tests/',
+      'node_modules/@scope/tests/index.js',
+      'node_modules/@scope/test/lib/x.js',
+      'node_modules/a/node_modules/test/index.js',
+      'node_modules/a/node_modules/@scope/tests/lib/x.js',
+      'node_modules/@test/x/index.js',
+    ];
+    expect(filterTestSuiteEntries(entries)).toEqual([]);
+  });
+
+  it('keeps spec/ data, near-miss names, test data files, and declarations', () => {
+    const entries = [
+      'node_modules/x/spec/schema.json',
+      'node_modules/x/testing/index.js',
+      'node_modules/x/lib/latest/index.js',
+      'node_modules/x/lib/foo.test-utils.js',
+      'node_modules/x/lib/foo.test.d.ts',
+      'node_modules/x/lib/foo.test.json',
+      'node_modules/x/lib/foo.spec.json',
+      'node_modules/x/lib/test.js',
+      'node_modules/x/lib/foo.Test.js',
+      'node_modules/x/Tests/index.js',
+      'node_modules/x/test.js',
+    ];
+    expect(filterTestSuiteEntries(entries)).toEqual([]);
+  });
+
+  it('keeps the bundle root’s own tests — .mcpbignore territory', () => {
+    const entries = ['tests/unit/echo.test.ts', 'test/index.js', 'dist/index.test.js'];
+    expect(filterTestSuiteEntries(entries)).toEqual([]);
+  });
+
+  it('selects exactly the entries the test-suite rule names, over generated paths', () => {
+    const segment = fc.constantFrom(
+      'node_modules',
+      '@s',
+      '@scope',
+      'test',
+      'tests',
+      '__tests__',
+      'Tests',
+      'spec',
+      'testing',
+      'a',
+      'dist',
+      'lib',
+      '.bun',
+      'foo@1.0.0',
+      'index.js',
+      'test.js',
+      'tests.tsx',
+      'x.test.js',
+      'x.spec.mts',
+      '.test.cjs',
+      'x.test.json',
+      'x.test.d.ts',
+      'x.test-utils.js',
+    );
+    // No installer writes `node_modules/node_modules/`, and npm reserves the name, so a
+    // `node_modules` segment never directly follows another.
+    const entry = fc
+      .tuple(
+        fc.constantFrom(['node_modules'], []),
+        fc.array(segment, { minLength: 1, maxLength: 7 }),
+        fc.boolean(),
+      )
+      .map(([prefix, segments, directory]) => [...prefix, ...segments, ...(directory ? [''] : [])])
+      .filter((segments) =>
+        segments.every((name, i) => name !== 'node_modules' || segments[i + 1] !== 'node_modules'),
+      )
+      .map((segments) => segments.join('/'));
+    fc.assert(
+      fc.property(entry, (path) => {
+        expect(TEST_SUITE_ENTRY.test(path), path).toBe(isTestSuite(path));
+      }),
+      { numRuns: 5_000 },
+    );
+  });
+
+  it.each([
+    [
+      'nested install directories',
+      (size: number) => `node_modules/${'a/node_modules/'.repeat(size / 15)}x`,
+    ],
+    [
+      'path segments named like test scripts, ending in a data file',
+      (size: number) => `node_modules/${'a.test/'.repeat(size / 7)}x.test.json`,
+    ],
+    [
+      'one name of repeated near-miss script suffixes',
+      (size: number) => `node_modules/x/${'.test.j'.repeat(size / 7)}x`,
+    ],
+    [
+      'one long line ending in a break',
+      (size: number) => `node_modules/${'§1 x'.repeat(size / 4)}\ny`,
+    ],
+    ['line breaks throughout', (size: number) => `node_modules/${'  \r\n'.repeat(size / 4)}`],
+  ])(
+    'matches in time linear in the entry length: %s',
+    (_shape, entryOfSize) => {
+      expectLinearCost((size) => {
+        const entry = entryOfSize(size);
+        expect(TEST_SUITE_ENTRY.test(entry)).toBe(false);
+        return () => TEST_SUITE_ENTRY.test(entry);
+      });
+    },
+    0,
+  );
 });

@@ -4,7 +4,7 @@
  * the manifest name, `title`/`type` on every `user_config` entry, and stdio env
  * vars agreeing in both directions), the `.mcpbignore` static
  * guards (checks 5–7, issues #172/#207/#508), the post-bundle content check
- * (check 8, issues #230/#274/#783/#791, including the selectors shared with
+ * (check 8, issues #230/#274/#783/#791/#849, including the selectors shared with
  * scripts/clean-mcpb.ts), the identity checks (check 9, issue #231), and
  * the plugin marketplace manifests (check 10, issues #240/#393, and the Agent
  * Plugins root pair, #426), and the
@@ -38,9 +38,11 @@ import {
   BUILD_ONLY_ENTRY as CLEAN_BUILD_ONLY_ENTRY,
   NATIVE_BINDING_ENTRY as CLEAN_NATIVE_BINDING_ENTRY,
   NODE_GYP_OUTPUT as CLEAN_NODE_GYP_OUTPUT,
+  TEST_SUITE_ENTRY as CLEAN_TEST_SUITE_ENTRY,
   filterAgentDocEntries as cleanFilterAgentDocEntries,
   filterBuildOnlyEntries as cleanFilterBuildOnlyEntries,
   filterNodeGypBuildEntries as cleanFilterNodeGypBuildEntries,
+  filterTestSuiteEntries as cleanFilterTestSuiteEntries,
 } from '../../../scripts/clean-mcpb.js';
 import {
   AGENT_DOC_ENTRY,
@@ -64,6 +66,7 @@ import {
   KNOWN_DEV_DIRS,
   NATIVE_BINDING_ENTRY,
   NODE_GYP_OUTPUT,
+  TEST_SUITE_ENTRY,
 } from '../../../scripts/lint-packaging.js';
 
 describe('lint-packaging · manifest and server.json alignment (checks 1–4, standalone run)', () => {
@@ -731,6 +734,100 @@ describe('lint-packaging · post-bundle content check (check 8)', () => {
       );
       expect(cleaned).toContain('node_modules/@cyanheads/mcp-ts-core/dist/core/index.js');
       expect(cleaned).toContain('node_modules/@cyanheads/mcp-ts-core/package.json');
+    });
+  });
+
+  describe('dependency test suites (#849)', () => {
+    /** mcp-ts-core's own scaffold tests: build-only and test-suite entries both. */
+    const TEMPLATE_TESTS = [
+      'node_modules/@cyanheads/mcp-ts-core/templates/tests/',
+      'node_modules/@cyanheads/mcp-ts-core/templates/tests/tools/echo.tool.test.ts',
+    ];
+
+    /** One bundle listing both scripts' selectors run over: the test suites and their runtime neighbours. */
+    const LISTING = [
+      'manifest.json',
+      'dist/index.js',
+      'node_modules/pino/package.json',
+      'node_modules/pino/pino.js',
+      'node_modules/pino/test/',
+      'node_modules/pino/test/basic.test.js',
+      'node_modules/pino/node_modules/sonic-boom/index.js',
+      'node_modules/pino/node_modules/sonic-boom/test/destroy.test.js',
+      'node_modules/@pinojs/redact/index.js',
+      'node_modules/@pinojs/redact/test/index.test.js',
+      'node_modules/zod/v4/classic/index.js',
+      'node_modules/zod/src/v4/classic/tests/string.test.ts',
+      'node_modules/pino-pretty/lib/colors.js',
+      'node_modules/pino-pretty/lib/colors.test.js',
+      'node_modules/thread-stream/test/dir with spaces/test-package.zip',
+      'node_modules/x/__tests__/fixture.json',
+      // Runtime code in a tests/ below a package root, packages named test or tests, and near misses.
+      'node_modules/cloudflare/resources/zero-trust/dex/tests/index.js',
+      'node_modules/test/index.js',
+      'node_modules/@scope/tests/index.js',
+      'node_modules/a/node_modules/test/index.js',
+      'node_modules/a/node_modules/@scope/tests/index.js',
+      'node_modules/x/spec/schema.json',
+      'node_modules/x/testing/index.js',
+      'node_modules/x/lib/latest/index.js',
+      'node_modules/x/lib/foo.test-utils.js',
+      ...TEMPLATE_TESTS,
+      'node_modules/@cyanheads/mcp-ts-core/dist/core/index.js',
+    ];
+
+    const TEST_SUITES = [
+      'node_modules/pino/test/',
+      'node_modules/pino/test/basic.test.js',
+      'node_modules/pino/node_modules/sonic-boom/test/destroy.test.js',
+      'node_modules/@pinojs/redact/test/index.test.js',
+      'node_modules/zod/src/v4/classic/tests/string.test.ts',
+      'node_modules/pino-pretty/lib/colors.test.js',
+      'node_modules/thread-stream/test/dir with spaces/test-package.zip',
+      'node_modules/x/__tests__/fixture.json',
+      'node_modules/@cyanheads/mcp-ts-core/templates/tests/tools/echo.tool.test.ts',
+    ];
+
+    it('keeps the test-suite selector in sync with clean-mcpb.ts over one listing', () => {
+      expect(TEST_SUITE_ENTRY.source).toBe(CLEAN_TEST_SUITE_ENTRY.source);
+      expect(TEST_SUITE_ENTRY.flags).toBe(CLEAN_TEST_SUITE_ENTRY.flags);
+      expect(LISTING.filter((entry) => TEST_SUITE_ENTRY.test(entry))).toEqual(TEST_SUITES);
+      expect(cleanFilterTestSuiteEntries(LISTING)).toEqual(TEST_SUITES);
+    });
+
+    it('shares no entry with the agent-doc class, and only the scaffold tests with the build-only class', () => {
+      expect(TEST_SUITES.filter((entry) => AGENT_DOC_ENTRY.test(entry))).toEqual([]);
+      expect(TEST_SUITES.filter((entry) => BUILD_ONLY_ENTRY.test(entry))).toEqual([
+        'node_modules/@cyanheads/mcp-ts-core/templates/tests/tools/echo.tool.test.ts',
+      ]);
+    });
+
+    it('fails a listing that holds a package-root test/ entry, naming the count and a sample', () => {
+      const errors = checkBundleEntries(
+        ['dist/index.js', 'node_modules/pino/test/'],
+        'dist/test.mcpb',
+      );
+      expect(errors).toEqual([
+        'dist/test.mcpb contains 1 dependency test-suite entries (test/, tests/, __tests__/ at a package root; *.test.* and *.spec.* scripts) — re-run the `bundle` script (scripts/clean-mcpb.ts strips them):\n      node_modules/pino/test/',
+      ]);
+    });
+
+    it('fails the uncleaned listing with a build-only error and a test-suite error', () => {
+      const errors = checkBundleEntries(LISTING, 'dist/test.mcpb');
+      expect(errors).toHaveLength(2);
+      expect(errors[0]).toContain('dist/test.mcpb contains 2 build-only package entries');
+      expect(errors[1]).toContain('dist/test.mcpb contains 9 dependency test-suite entries');
+      expect(errors[1]).toContain('\n      node_modules/pino/test/');
+      expect(errors[1]).toContain('clean-mcpb.ts');
+    });
+
+    it('passes the listing once both classes are stripped, runtime tests/ code included', () => {
+      const stripped = new Set([...TEST_SUITES, ...TEMPLATE_TESTS]);
+      const cleaned = LISTING.filter((entry) => !stripped.has(entry));
+      expect(checkBundleEntries(cleaned, 'dist/test.mcpb')).toEqual([]);
+      expect(cleaned).toContain('node_modules/cloudflare/resources/zero-trust/dex/tests/index.js');
+      expect(cleaned).toContain('node_modules/test/index.js');
+      expect(cleaned).toContain('node_modules/pino/pino.js');
     });
   });
 });
@@ -2636,6 +2733,39 @@ describe('lint-packaging · published skills (check 17, #429)', () => {
         [],
       );
     });
+
+    /**
+     * The OS metadata files Finder and Explorer write into a folder they open, in the
+     * code-unit order main() lists the tree: each sorts ahead of the skill files (#869).
+     */
+    const WITH_JUNK = [
+      'skills/.DS_Store',
+      'skills/Thumbs.db',
+      'skills/demo-guide/.DS_Store',
+      ...FILES,
+      'skills/demo-guide/references/thumbs.db',
+    ];
+
+    it.each(['**/.DS_Store', '.DS_Store', 'Thumbs.db', '**/Thumbs.db', 'thumbs.db'])(
+      'passes "%s": mcpb pack drops .DS_Store and Thumbs.db on its own, so the line strips nothing it ships (#869)',
+      async (pattern) => {
+        expect(await checkSkillsKeptInBundle(`${template}${pattern}\n`, WITH_JUNK)).toEqual([]);
+      },
+    );
+
+    it.each([
+      ['/skills/', 'skills/demo-guide/SKILL.md'],
+      ['**/SKILL.md', 'skills/demo-guide/SKILL.md'],
+      ['*.DS_Store*', 'skills/demo-guide/notes.DS_Store.md'],
+    ])(
+      'still fails "%s" beside the metadata files, naming the skill file it strips (#869)',
+      async (pattern, file) => {
+        const files = [...WITH_JUNK, 'skills/demo-guide/notes.DS_Store.md'];
+        expect(await checkSkillsKeptInBundle(`${template}${pattern}\n`, files)).toEqual([
+          `.mcpbignore pattern "${pattern}" strips ${file} from the bundle — root skills/ holds the skills this server publishes, which the Claude Directory reads from the bundle; remove the line`,
+        ]);
+      },
+    );
   });
 
   describe('standalone run', () => {
@@ -2677,6 +2807,55 @@ describe('lint-packaging · published skills (check 17, #429)', () => {
       );
       expect(code).toBe(1);
     });
+
+    it('passes .DS_Store and Thumbs.db lines beside Finder and Explorer files, with no git repository or gitignore (#869)', () => {
+      const { code, out } = lint({
+        ...TREE,
+        'skills/.DS_Store': '',
+        'skills/demo-guide/.DS_Store': '',
+        'skills/Thumbs.db': '',
+        '.mcpbignore': `${template}**/.DS_Store\n.DS_Store\nThumbs.db\n`,
+      });
+      expect(existsSync(join(dir ?? '', '.git'))).toBe(false);
+      expect(existsSync(join(dir ?? '', '.gitignore'))).toBe(false);
+      expect(out).toContain('Packaging alignment OK.');
+      expect(code).toBe(0);
+    });
+
+    /** Hermetic git: no global or system config, so no personal excludes file applies. */
+    const GIT_ENV = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+    const git = (cwd: string, ...args: string[]) => {
+      const result = spawnSync('git', args, { cwd, encoding: 'utf8', env: GIT_ENV });
+      if (result.status !== 0) throw new Error(`git ${args.join(' ')}: ${result.stderr}`);
+    };
+
+    it.each([
+      ['tracked', true],
+      ['git-ignored and untracked', false],
+    ])(
+      'fails "**/SKILL.md" and "*.sqlite" for skill files a .gitignore also matches, the asset %s (#869)',
+      (_label, trackAsset) => {
+        const cwd = project({
+          ...TREE,
+          'skills/demo-guide/.DS_Store': '',
+          'skills/demo-guide/assets/example.sqlite': 'x',
+          '.gitignore': '.DS_Store\n*.sqlite\nskills/demo-guide/SKILL.md\n',
+          '.mcpbignore': `${template}**/SKILL.md\n*.sqlite\n`,
+        });
+        git(cwd, 'init', '-q');
+        git(cwd, 'add', '-f', '--', 'skills/demo-guide/SKILL.md');
+        if (trackAsset) git(cwd, 'add', '-f', '--', 'skills/demo-guide/assets/example.sqlite');
+        const result = spawnSync('bun', ['run', SCRIPT], { cwd, encoding: 'utf8', env: GIT_ENV });
+        const out = `${result.stdout}${result.stderr}`;
+        expect(out).toContain(
+          '.mcpbignore pattern "**/SKILL.md" strips skills/demo-guide/SKILL.md from the bundle',
+        );
+        expect(out).toContain(
+          '.mcpbignore pattern "*.sqlite" strips skills/demo-guide/assets/example.sqlite from the bundle',
+        );
+        expect(result.status).toBe(1);
+      },
+    );
 
     it('fails a tree the SDK rejects through the linter it imports', () => {
       const { code, out } = lint({ 'skills/foo/SKILL.md': conformant('bar') });

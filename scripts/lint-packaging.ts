@@ -41,8 +41,10 @@
  *      `binding.gyp` (cyanheads/mcp-ts-core#783), and build-only package
  *      files — mcp-ts-core's `changelog/`, `config/`, `scripts/`, `templates/`,
  *      `biome.json`, `vitest.config.base.mjs`, better-sqlite3's `deps/` and
- *      `src/` (cyanheads/mcp-ts-core#791). Each class reports its count and a
- *      sample.
+ *      `src/` (cyanheads/mcp-ts-core#791) — and dependency test suites: a
+ *      `test/`, `tests/`, or `__tests__/` at a package root and `*.test.*` or
+ *      `*.spec.*` scripts anywhere (cyanheads/mcp-ts-core#849). Each class
+ *      reports its count and a sample.
  *   9. Identity: `name`/`title` literals in `createApp()` /
  *      `createWorkerHandler()` (src/index.ts, src/worker.ts) and manifest
  *      `display_name` must equal the unscoped package name; a partial
@@ -137,8 +139,10 @@
  *      `skills/<name>/` (plugin hosts discover immediate children only), and no
  *      `metadata.audience: external` (the framework-managed marker). No
  *      `.mcpbignore` pattern may strip a file of the tree — a pre-0.13
- *      `.mcpbignore` still carries `/skills/`. Skipped, `.mcpbignore` included,
- *      when there is no root `skills/` (cyanheads/mcp-ts-core#429).
+ *      `.mcpbignore` still carries `/skills/`. Files named `.DS_Store` or
+ *      `Thumbs.db` are not matched: `mcpb pack` drops them on its own
+ *      (cyanheads/mcp-ts-core#869). Skipped, `.mcpbignore` included, when there
+ *      is no root `skills/` (cyanheads/mcp-ts-core#429).
  *  18. `package.json` `author`: a non-empty string (`Name <email> (url)`) or an
  *      object with a non-empty `name`. npm publishes whatever the field holds,
  *      and `init` fills it from git config only when the scaffolding user has
@@ -153,7 +157,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 interface ServerJsonEnvVar {
@@ -306,6 +310,23 @@ export const BUILD_ONLY_ENTRY =
   /^node_modules\/(?:.+\/node_modules\/)?(?:@cyanheads\/mcp-ts-core\/(?:(?:changelog|config|scripts|templates)\/|(?:biome\.json|vitest\.config\.base\.mjs)$)|better-sqlite3\/(?:deps|src)\/)/;
 
 /**
+ * Dependency test suites that must not ship in a bundle: a `test/`, `tests/`,
+ * or `__tests__/` directory at the root of an installed package
+ * (`node_modules/<name>/` or `node_modules/@scope/<name>/`, at any nesting
+ * depth), and a file named `*.test.<ext>` or `*.spec.<ext>` for a JavaScript or
+ * TypeScript `<ext>` anywhere under `node_modules/`. A `tests/` directory below
+ * a package root can be runtime code, and a package named `test` or `tests` is
+ * a package, not a test directory.
+ * KEEP IN SYNC with `TEST_SUITE_ENTRY` in `scripts/clean-mcpb.ts` (the strip
+ * step this check verifies) — edit both literals together. The assertion that
+ * they match lives in the mcp-ts-core repository's own test suite; `tests/` is
+ * not part of the published package, so nothing enforces the pair in a server
+ * these scripts were copied into.
+ */
+export const TEST_SUITE_ENTRY =
+  /^node_modules\/(?:.+\/node_modules\/)?(?:@[^/]+\/[^/]+|[^@/][^/]*)\/(?:test|tests|__tests__)\/|^node_modules\/.*\.(?:test|spec)\.[cm]?[jt]sx?$/;
+
+/**
  * The node-gyp output in a bundle listing: entries under `<dir>/build/`
  * matching `NODE_GYP_OUTPUT`, for each `<dir>/binding.gyp` in the listing. A
  * `build/` with no sibling `binding.gyp` is never matched.
@@ -455,9 +476,10 @@ export async function checkBundleContent(raw: string): Promise<string[]> {
 
 /**
  * Check 8: a built bundle must contain zero `node_modules/**` agent-doc
- * entries, platform-specific native bindings, node-gyp build output, and
- * build-only package files. `scripts/clean-mcpb.ts` (wired into the `bundle`
- * script) strips all four after `mcpb pack`. One error per class.
+ * entries, platform-specific native bindings, node-gyp build output, build-only
+ * package files, and dependency test suites. `scripts/clean-mcpb.ts` (wired
+ * into the `bundle` script) strips all five after `mcpb pack`. One error per
+ * class.
  */
 export function checkBundleEntries(entries: string[], bundleLabel: string): string[] {
   const sampleOf = (offending: string[]) =>
@@ -501,6 +523,13 @@ export function checkBundleEntries(entries: string[], bundleLabel: string): stri
       `${bundleLabel} contains ${buildOnly.length} build-only package entries (mcp-ts-core's ` +
         `changelog/, config/, scripts/, templates/, and config bases; better-sqlite3's deps/ and src/) — ` +
         `re-run the \`bundle\` script (scripts/clean-mcpb.ts strips them):${sampleOf(buildOnly)}`,
+    );
+  }
+
+  const testSuites = entries.filter((entry) => TEST_SUITE_ENTRY.test(entry));
+  if (testSuites.length > 0) {
+    errors.push(
+      `${bundleLabel} contains ${testSuites.length} dependency test-suite entries (test/, tests/, __tests__/ at a package root; *.test.* and *.spec.* scripts) — re-run the \`bundle\` script (scripts/clean-mcpb.ts strips them):${sampleOf(testSuites)}`,
     );
   }
 
@@ -1744,12 +1773,22 @@ export async function checkPublishedSkills(
 }
 
 /**
+ * OS metadata files `mcpb pack` drops at any depth whatever `.mcpbignore` says
+ * (its built-in excludes, matched in any letter case), keyed by lowercased
+ * file name. A Finder `.DS_Store` or an Explorer `Thumbs.db` never reaches the
+ * bundle, so a line that matches one strips nothing the bundle would ship.
+ */
+const PACK_DROPPED_NAMES = new Set(['.ds_store', 'thumbs.db']);
+
+/**
  * Check 17 (bundle surface): no `.mcpbignore` pattern may strip a file of the
  * published tree. A pre-0.13 `.mcpbignore` excluded `/skills/` when that path
  * held development skills; with the tree now published, the line strips it
  * from the bundle the Claude Directory serves it from. `skillFiles` are the
- * tree's files from the project root (`skills/<name>/SKILL.md`). One error per
- * pattern, naming the first file it strips.
+ * tree's files from the project root (`skills/<name>/SKILL.md`). Files named
+ * `.DS_Store` or `Thumbs.db` are left out: `mcpb pack` never bundles them, so
+ * an `.mcpbignore` line cannot change their fate. One error per pattern,
+ * naming the first file it strips.
  */
 export async function checkSkillsKeptInBundle(
   raw: string,
@@ -1760,7 +1799,9 @@ export async function checkSkillsKeptInBundle(
 
   const lines = ignorePatterns(raw);
   const all = createIgnore().add(lines);
-  const stripped = skillFiles.filter((file) => all.ignores(file));
+  const stripped = skillFiles.filter(
+    (file) => !PACK_DROPPED_NAMES.has(basename(file).toLowerCase()) && all.ignores(file),
+  );
   if (stripped.length === 0) return [];
 
   return lines.flatMap((pattern) => {

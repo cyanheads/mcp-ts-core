@@ -6,7 +6,7 @@
  *
  *   1. `mcpb clean <bundle>` — official dev-dependency prune + manifest
  *      validation (a measured real-world bundle dropped 61 MB → 12.9 MB).
- *   2. Exact-name strip of four entry classes nested under `node_modules/`,
+ *   2. Exact-name strip of five entry classes nested under `node_modules/`,
  *      which root-anchored `.mcpbignore` patterns cannot reach by design
  *      (cyanheads/mcp-ts-core#146, cyanheads/mcp-ts-core#207):
  *        a. Dependency-shipped agent docs at an installed package's root —
@@ -26,6 +26,11 @@
  *           `scripts/`, `templates/`, `biome.json`, and `vitest.config.base.mjs`,
  *           and better-sqlite3's `deps/` and `src/` C sources
  *           (cyanheads/mcp-ts-core#791).
+ *        e. Dependency test suites — a `test/`, `tests/`, or `__tests__/`
+ *           directory at an installed package's root, and `*.test.*` and
+ *           `*.spec.*` JavaScript and TypeScript files anywhere
+ *           (cyanheads/mcp-ts-core#849). A `tests/` below a package root can
+ *           be runtime code.
  *   3. Re-list and assert zero matching entries remain.
  *
  * Entry names are passed to `zip -d` with `-nw` (no-wildcard) so they match
@@ -121,6 +126,29 @@ export const NODE_GYP_OUTPUT =
 export const BUILD_ONLY_ENTRY =
   /^node_modules\/(?:.+\/node_modules\/)?(?:@cyanheads\/mcp-ts-core\/(?:(?:changelog|config|scripts|templates)\/|(?:biome\.json|vitest\.config\.base\.mjs)$)|better-sqlite3\/(?:deps|src)\/)/;
 
+/**
+ * Dependency test suites that must not ship in a bundle: a `test/`, `tests/`,
+ * or `__tests__/` directory at the root of an installed package
+ * (`node_modules/<name>/` or `node_modules/@scope/<name>/`, at any nesting
+ * depth), and a file named `*.test.<ext>` or `*.spec.<ext>` for a JavaScript or
+ * TypeScript `<ext>` anywhere under `node_modules/`.
+ * KEEP IN SYNC with `TEST_SUITE_ENTRY` in `scripts/lint-packaging.ts`
+ * (post-bundle content check) — edit both literals together. The assertion that
+ * they match lives in the mcp-ts-core repository's own test suite; `tests/` is
+ * not part of the published package, so nothing enforces the pair in a server
+ * these scripts were copied into.
+ *
+ * Matching is positional, as for `AGENT_DOC_ENTRY`: a `tests/` directory below
+ * a package root can be runtime code (the `cloudflare` SDK requires
+ * `resources/zero-trust/dex/tests/` when it loads), and a package named `test`
+ * or `tests` is a package, not a test directory. `spec/` directories and data
+ * files such as `*.test.json` are left alone. mcp-ts-core's own
+ * `templates/tests/` falls in this class and the build-only one; the strip
+ * names each entry once.
+ */
+export const TEST_SUITE_ENTRY =
+  /^node_modules\/(?:.+\/node_modules\/)?(?:@[^/]+\/[^/]+|[^@/][^/]*)\/(?:test|tests|__tests__)\/|^node_modules\/.*\.(?:test|spec)\.[cm]?[jt]sx?$/;
+
 /** Filter a bundle entry listing down to the agent-doc entries to strip. */
 export function filterAgentDocEntries(entries: string[]): string[] {
   return entries.filter((entry) => AGENT_DOC_ENTRY.test(entry));
@@ -150,6 +178,11 @@ export function filterNodeGypBuildEntries(entries: string[]): string[] {
 /** Filter a bundle entry listing down to the build-only package files to strip. */
 export function filterBuildOnlyEntries(entries: string[]): string[] {
   return entries.filter((entry) => BUILD_ONLY_ENTRY.test(entry));
+}
+
+/** Filter a bundle entry listing down to the dependency test-suite entries to strip. */
+export function filterTestSuiteEntries(entries: string[]): string[] {
+  return entries.filter((entry) => TEST_SUITE_ENTRY.test(entry));
 }
 
 /** Listing a 12k-entry bundle exceeds execFileSync's 1 MB default buffer. */
@@ -194,19 +227,23 @@ function main(): void {
     process.exit(1);
   }
 
-  // 2. Exact-name strip of agent docs, platform natives, node-gyp output, and build-only files.
+  // 2. Exact-name strip of agent docs, platform natives, node-gyp output, build-only files, and test suites.
   let agentDocs: string[] = [];
   let natives: string[] = [];
   let nodeGyp: string[] = [];
   let buildOnly: string[] = [];
+  let testSuites: string[] = [];
   try {
     const entries = listEntries(bundle);
     agentDocs = filterAgentDocEntries(entries);
     natives = filterNativeBindingEntries(entries);
     nodeGyp = filterNodeGypBuildEntries(entries);
     buildOnly = filterBuildOnlyEntries(entries);
+    testSuites = filterTestSuiteEntries(entries);
     // An entry in two classes is named once: a `zip -d` batch naming only deleted entries exits 12.
-    const doomed = [...new Set([...agentDocs, ...natives, ...nodeGyp, ...buildOnly])];
+    const doomed = [
+      ...new Set([...agentDocs, ...natives, ...nodeGyp, ...buildOnly, ...testSuites]),
+    ];
     for (let i = 0; i < doomed.length; i += DELETE_BATCH) {
       run('zip', ['-q', '-d', '-nw', bundle, ...doomed.slice(i, i + DELETE_BATCH)]);
     }
@@ -226,6 +263,7 @@ function main(): void {
     ...filterNativeBindingEntries(remainingEntries),
     ...filterNodeGypBuildEntries(remainingEntries),
     ...filterBuildOnlyEntries(remainingEntries),
+    ...filterTestSuiteEntries(remainingEntries),
   ];
   if (remaining.length > 0) {
     console.error(`✗ ${remaining.length} entries still present after strip, e.g.:`);
@@ -235,9 +273,7 @@ function main(): void {
 
   const sizeAfter = statSync(bundle).size;
   console.log(
-    `Bundle cleaned: ${mb(sizeBefore)} → ${mb(sizeAfter)} ` +
-      `(${agentDocs.length} agent-doc, ${natives.length} native-binding, ${nodeGyp.length} node-gyp build, ` +
-      `${buildOnly.length} build-only entries stripped).`,
+    `Bundle cleaned: ${mb(sizeBefore)} → ${mb(sizeAfter)} (${agentDocs.length} agent-doc, ${natives.length} native-binding, ${nodeGyp.length} node-gyp build, ${buildOnly.length} build-only, ${testSuites.length} test-suite entries stripped).`,
   );
 }
 
