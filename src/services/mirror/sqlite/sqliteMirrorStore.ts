@@ -1,14 +1,21 @@
 /**
  * @fileoverview Embedded-SQLite implementation of {@link MirrorStore}. Owns the
- * primary table, optional FTS5 index, the `mirror_sync_state` row, the
- * cross-process sync lease (`mirror_sync_lease`), schema versioning + migration
- * runner, generic flat queries, and the raw-handle escape hatch. Lazy-opens on
- * first use (memoized) and is then backed by synchronous driver calls.
+ * primary table, optional FTS5 index and its sync triggers (an index declared
+ * on a table that already holds rows is built in the next sync's first commit),
+ * the `mirror_sync_state` row, the cross-process sync lease
+ * (`mirror_sync_lease`), schema versioning + migration runner, generic flat
+ * queries, and the raw-handle escape hatch. Lazy-opens on first use (memoized)
+ * and is then backed by synchronous driver calls.
  * @module services/mirror/sqlite/sqliteMirrorStore
  */
 
 import { basename } from 'node:path';
-import { databaseError, type McpError, validationError } from '@/types-global/errors.js';
+import {
+  databaseError,
+  type McpError,
+  serviceUnavailable,
+  validationError,
+} from '@/types-global/errors.js';
 import type {
   FilterOp,
   Migration,
@@ -31,10 +38,13 @@ import {
   type SqliteHandle,
 } from './handle.js';
 import {
+  buildFtsTriggerSql,
   buildSchemaDdl,
+  ftsTriggerNames,
   type SchemaSpec,
   SYNC_LEASE_SEED,
   SYNC_STATE_SEED,
+  unguardedFtsUpdateTriggerSql,
   validateSchemaSpec,
 } from './schema.js';
 
@@ -140,6 +150,7 @@ export function sqliteMirrorStore(spec: SqliteMirrorStoreSpec): MirrorStore {
         handle.exec(buildSchemaDdl(spec));
         seedSyncRows(handle);
         addSyncStateMode(handle);
+        if (ftsColumns.length > 0) settleFtsTriggers(handle, spec.table, ftsColumns);
         runMigrations(handle, spec.version ?? 1, spec.migrations ?? []);
       } catch (err) {
         handle.close();
@@ -240,12 +251,14 @@ export function sqliteMirrorStore(spec: SqliteMirrorStoreSpec): MirrorStore {
       records: MirrorRow[] = [],
       tombstones: string[] = [],
     ): Promise<boolean> {
-      const { handle } = await open();
+      const { handle, hasFts } = await open();
       return handle.transaction(() => {
         const held = handle
           .prepare(`SELECT 1 FROM mirror_sync_lease WHERE id = 1 AND owner = ? AND generation = ?`)
           .get(lease.owner, lease.generation);
         if (!held) return false;
+        // A run's first commit is its state write, so the build lands before any page.
+        if (hasFts) buildPendingFtsIndex(handle, spec.table, ftsColumns);
         writeBatch(handle, records, tombstones);
         writeSyncState(handle, state);
         // Last, so the expiry counts from the commit, however long the page took.
@@ -289,6 +302,13 @@ export function sqliteMirrorStore(spec: SqliteMirrorStoreSpec): MirrorStore {
       if (options.sort && options.sort !== 'relevance') assertColumn(options.sort.column, 'sort');
 
       const { handle } = store;
+      // An index awaiting its first build would answer every match with nothing.
+      if (options.match && ftsPending(handle, spec.table)) {
+        throw serviceUnavailable(
+          `Mirror search index "${ftsTable}" has not been built from its table's rows yet; the next sync builds it.`,
+          { reason: 'fts_rebuild_pending', recovery: { hint: FTS_REBUILD_PENDING_HINT } },
+        );
+      }
       const { clauses: filterClauses, params: filterParams } = buildFilterClauses(
         options.filters ?? [],
         realColumns,
@@ -418,9 +438,16 @@ export function sqliteMirrorStore(spec: SqliteMirrorStoreSpec): MirrorStore {
 
     syncLease,
 
+    /**
+     * A run through a store without its `syncLease` writes its state here
+     * first, so a pending FTS index is built here as in the lease's commit.
+     */
     async writeState(state: SyncState): Promise<void> {
-      const { handle } = await open();
-      writeSyncState(handle, state);
+      const { handle, hasFts } = await open();
+      handle.transaction(() => {
+        if (hasFts) buildPendingFtsIndex(handle, spec.table, ftsColumns);
+        writeSyncState(handle, state);
+      }, 'immediate');
     },
 
     async raw(): Promise<SqliteHandle> {
@@ -428,14 +455,30 @@ export function sqliteMirrorStore(spec: SqliteMirrorStoreSpec): MirrorStore {
     },
 
     async integrityCheck(): Promise<{ ok: boolean; results: string[] }> {
-      const { handle } = await open();
-      const integrity = handle.prepare<{ integrity_check: string }>(`PRAGMA integrity_check`).all();
-      const quick = handle.prepare<{ quick_check: string }>(`PRAGMA quick_check`).all();
-      const results = [
-        ...integrity.map((r) => `integrity_check: ${r.integrity_check}`),
-        ...quick.map((r) => `quick_check: ${r.quick_check}`),
-      ];
-      return { ok: results.every((r) => r.endsWith('ok')), results };
+      const { handle, hasFts } = await open();
+      const integrity = handle
+        .prepare<{ integrity_check: string }>(`PRAGMA integrity_check`)
+        .all()
+        .map((r) => r.integrity_check);
+      const results = integrity.map((r) => `integrity_check: ${r}`);
+      // A clean file is the one row `ok`; any other row names a problem, whatever its text ends with.
+      const fileOk = integrity.length === 1 && integrity[0] === 'ok';
+      /**
+       * The content check reads every row, so on a file `integrity_check`
+       * failed it can throw reading the damaged pages, where the rows above
+       * already report the file not ok.
+       */
+      if (!hasFts || !fileOk) return { ok: fileOk, results };
+      // An index awaiting its first build fails the content check by construction.
+      if (ftsPending(handle, spec.table)) {
+        results.push(
+          `${ftsTable} integrity-check: rebuild pending; the next sync builds the index from the table's rows`,
+        );
+        return { ok: false, results };
+      }
+      const failure = ftsContentFailure(handle, ftsTable);
+      results.push(`${ftsTable} integrity-check: ${failure ?? 'ok'}`);
+      return { ok: failure === undefined, results };
     },
 
     close(): Promise<void> {
@@ -829,6 +872,121 @@ function stampLeaseExpiry(handle: SqliteHandle, lease: SyncLease): boolean {
       )
       .run(Date.now() + lease.ttlMs, lease.owner, lease.generation).changes === 1
   );
+}
+
+// ---------------------------------------------------------------------------
+// FTS index lifecycle
+// ---------------------------------------------------------------------------
+
+/** The caller-facing `data.recovery.hint` of a `match` the store refuses while its FTS index awaits its first build. */
+const FTS_REBUILD_PENDING_HINT =
+  "The server's local search index has not been built yet. The mirror's next sync builds it as its first step, which takes longer the more records the mirror holds; search again after that, and report it to the server's operator if it persists.";
+
+/**
+ * Whether `table`'s FTS index awaits its first build: the table holds a row and
+ * the index none. The index keeps a `docsize` row for every row it holds, one
+ * whose FTS columns are all NULL included, so a store its triggers kept indexed
+ * never reads as pending. Each `EXISTS` reads at most one row.
+ */
+function ftsPending(handle: SqliteHandle, table: string): boolean {
+  return (
+    handle
+      .prepare<{ pending: number }>(
+        `SELECT EXISTS (SELECT 1 FROM ${table}) AND NOT EXISTS (SELECT 1 FROM ${table}_fts_docsize) AS pending`,
+      )
+      .get()?.pending === 1
+  );
+}
+
+/**
+ * The DDL that brings `table`'s FTS sync triggers in line with its index, or
+ * `undefined` when they already are. A pending index has none: an update or
+ * delete of a row it never held fails `SQLITE_CORRUPT_VTAB` while it is empty
+ * and leaves it drifted once it holds any row, so writes before its build,
+ * migrations included, touch no index. Any other index has all three, the
+ * update trigger guarded: an update trigger exactly as framework versions
+ * before the guard created it for these columns is replaced, one for other
+ * columns left as it is.
+ */
+function ftsTriggerChanges(
+  handle: SqliteHandle,
+  table: string,
+  ftsColumns: string[],
+): string | undefined {
+  const names = ftsTriggerNames(table);
+  const stored = new Map(
+    handle
+      .prepare<{ name: string; sql: string }>(
+        `SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND name IN (?, ?, ?)`,
+      )
+      .all(...names)
+      .map((trigger) => [trigger.name, trigger.sql]),
+  );
+  if (ftsPending(handle, table)) {
+    const present = names.filter((name) => stored.has(name));
+    return present.length > 0
+      ? present.map((name) => `DROP TRIGGER ${name};`).join('\n')
+      : undefined;
+  }
+  const update = names[2];
+  const unguarded = stored.get(update) === unguardedFtsUpdateTriggerSql(table, ftsColumns);
+  if (!unguarded && names.every((name) => stored.has(name))) return undefined;
+  return `${unguarded ? `DROP TRIGGER ${update};\n` : ''}${buildFtsTriggerSql(table, ftsColumns)}`;
+}
+
+/**
+ * Bring `table`'s FTS sync triggers in line with its index on open, before
+ * migrations run. A store already in line takes no write lock; otherwise the
+ * read repeats under it before the change, so processes opening the store
+ * together change it once, and an index another process built meanwhile keeps
+ * its triggers.
+ */
+function settleFtsTriggers(handle: SqliteHandle, table: string, ftsColumns: string[]): void {
+  if (ftsTriggerChanges(handle, table, ftsColumns) === undefined) return;
+  handle.transaction(() => {
+    const changes = ftsTriggerChanges(handle, table, ftsColumns);
+    if (changes !== undefined) handle.exec(changes);
+  }, 'immediate');
+}
+
+/**
+ * Build a pending FTS index from every row of `table` with FTS5's `'rebuild'`,
+ * then create its sync triggers; does nothing to an index that is not pending.
+ * Runs inside the caller's write transaction, a sync's state write, so no open
+ * pays for it: its cost is linear in rows, all of it under the write lock.
+ */
+function buildPendingFtsIndex(handle: SqliteHandle, table: string, ftsColumns: string[]): void {
+  if (!ftsPending(handle, table)) return;
+  handle.prepare(`INSERT INTO ${table}_fts(${table}_fts) VALUES ('rebuild')`).run();
+  handle.exec(buildFtsTriggerSql(table, ftsColumns));
+}
+
+// ---------------------------------------------------------------------------
+// Integrity
+// ---------------------------------------------------------------------------
+
+/**
+ * FTS5's content check of `ftsTable` against its external content table: the
+ * `'integrity-check'` command with `rank` 1, the only form that compares the
+ * index with the table's rows (`PRAGMA integrity_check` runs FTS5's index-only
+ * check). Returns SQLite's message when the check raises `SQLITE_CORRUPT_VTAB`,
+ * FTS5's code for any discrepancy (an index drifted from its rows, or a damaged
+ * one), and `undefined` when it passes. Any other error throws as itself,
+ * `SQLITE_BUSY` among them: the command takes the write lock for its whole
+ * run, waiting up to `busy_timeout` for another connection's.
+ */
+function ftsContentFailure(handle: SqliteHandle, ftsTable: string): string | undefined {
+  try {
+    handle
+      .prepare(`INSERT INTO ${ftsTable}(${ftsTable}, rank) VALUES ('integrity-check', 1)`)
+      .run();
+    return undefined;
+  } catch (err) {
+    if (err instanceof Error && 'code' in err && err.code === 'SQLITE_CORRUPT_VTAB') {
+      return err.message;
+    }
+    throw err;
+  }
 }
 
 // ---------------------------------------------------------------------------

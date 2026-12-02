@@ -70,6 +70,116 @@ const rec = (id: string, over: Partial<MirrorRow> = {}): MirrorRow => ({
 /** A runtime value outside the declared type, as unvalidated JSON or a source produces. */
 const untyped = (value: unknown) => value as never;
 
+/**
+ * Run FTS5's content check of `papers_fts` against `papers` through `handle`
+ * and return what it throws, or `undefined` when the index and the table agree.
+ * For an external-content index only `rank` 1 compares the index with the
+ * table's rows; without it FTS5 checks the index alone and passes on drift.
+ */
+function ftsContentCheckError(handle: SqliteHandle, ftsTable = 'papers_fts'): unknown {
+  try {
+    handle
+      .prepare(`INSERT INTO ${ftsTable}(${ftsTable}, rank) VALUES ('integrity-check', 1)`)
+      .run();
+    return undefined;
+  } catch (err) {
+    return err;
+  }
+}
+
+/** `papers`'s FTS update trigger as versions before its guard created it, in the form `sqlite_schema` stores. */
+const UNGUARDED_PAPERS_AU = `CREATE TRIGGER papers_au AFTER UPDATE ON papers BEGIN
+  INSERT INTO papers_fts(papers_fts, rowid, title, abstract) VALUES ('delete', old.rowid, old.title, old.abstract);
+  INSERT INTO papers_fts(rowid, title, abstract) VALUES (new.rowid, new.title, new.abstract);
+END`;
+
+/** `papers`'s FTS update trigger as the store creates it, in the form `sqlite_schema` stores. */
+const GUARDED_PAPERS_AU = `CREATE TRIGGER papers_au AFTER UPDATE ON papers
+WHEN old.rowid IS NOT new.rowid
+  OR CAST(old.title AS TEXT) IS NOT CAST(new.title AS TEXT) COLLATE BINARY
+  OR CAST(old.abstract AS TEXT) IS NOT CAST(new.abstract AS TEXT) COLLATE BINARY
+BEGIN
+  INSERT INTO papers_fts(papers_fts, rowid, title, abstract) VALUES ('delete', old.rowid, old.title, old.abstract);
+  INSERT INTO papers_fts(rowid, title, abstract) VALUES (new.rowid, new.title, new.abstract);
+END`;
+
+/** The FTS index and sync triggers versions before the update trigger's guard gave `specFor`'s table. */
+const EARLIER_FTS_DDL = `CREATE VIRTUAL TABLE papers_fts USING fts5(
+  title,
+  abstract,
+  content='papers',
+  content_rowid='rowid',
+  tokenize="unicode61 remove_diacritics 2"
+);
+CREATE TRIGGER papers_ai AFTER INSERT ON papers BEGIN
+  INSERT INTO papers_fts(rowid, title, abstract) VALUES (new.rowid, new.title, new.abstract);
+END;
+CREATE TRIGGER papers_ad AFTER DELETE ON papers BEGIN
+  INSERT INTO papers_fts(papers_fts, rowid, title, abstract) VALUES ('delete', old.rowid, old.title, old.abstract);
+END;
+${UNGUARDED_PAPERS_AU};`;
+
+/** The rejection of `match` on a store whose FTS index awaits its first build. */
+const FTS_REBUILD_PENDING = {
+  code: JsonRpcErrorCode.ServiceUnavailable,
+  data: { reason: 'fts_rebuild_pending' },
+};
+
+/**
+ * What `path` holds of `papers`'s FTS index, read through a connection of its
+ * own: whether `papers_fts` exists, how many rows it has indexed, and the
+ * triggers on `papers` with the SQL `sqlite_schema` stores for each.
+ */
+async function ftsStateAt(path: string) {
+  const handle = await openSqliteHandle(path);
+  try {
+    const fts = handle.prepare(`SELECT 1 FROM sqlite_schema WHERE name = 'papers_fts'`).get();
+    return {
+      fts: fts !== undefined,
+      indexed: fts
+        ? handle.prepare<{ n: number }>(`SELECT COUNT(*) AS n FROM papers_fts_docsize`).get()?.n
+        : undefined,
+      triggers: Object.fromEntries(
+        handle
+          .prepare<{ name: string; sql: string }>(
+            `SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'papers' ORDER BY name`,
+          )
+          .all()
+          .map((t) => [t.name, t.sql]),
+      ),
+    };
+  } finally {
+    handle.close();
+  }
+}
+
+/** Runs `sql` on the store at `path` through a connection of its own. */
+async function execAt(path: string, sql: string): Promise<void> {
+  const handle = await openSqliteHandle(path);
+  try {
+    handle.exec(sql);
+  } finally {
+    handle.close();
+  }
+}
+
+/** The three sync triggers on `papers`, the update trigger guarded. */
+const CURRENT_TRIGGERS = {
+  papers_ad: expect.stringContaining('AFTER DELETE ON papers'),
+  papers_ai: expect.stringContaining('AFTER INSERT ON papers'),
+  papers_au: GUARDED_PAPERS_AU,
+};
+
+/** Claims the sync lease, commits an `in_progress` state through it, and releases it. */
+async function commitSyncState(store: MirrorStore): Promise<void> {
+  const lease = await store.syncLease!.claim('sync', 60_000);
+  expect(lease).toBeDefined();
+  await expect(
+    store.syncLease!.commit(lease!, { status: 'in_progress', mode: 'refresh' }),
+  ).resolves.toBe(true);
+  await store.syncLease!.release(lease!);
+}
+
 describe('sqliteMirrorStore', () => {
   let dir: string;
   let store: MirrorStore;
@@ -730,10 +840,7 @@ describe('sqliteMirrorStore', () => {
 
   /** FTS5's own consistency check of the index against the content table. */
   async function expectFtsConsistent(): Promise<void> {
-    const handle = await store.raw();
-    expect(() =>
-      handle.exec(`INSERT INTO papers_fts(papers_fts) VALUES('integrity-check')`),
-    ).not.toThrow();
+    expect(ftsContentCheckError(await store.raw())).toBeUndefined();
   }
 
   const matchIds = async (match: string): Promise<unknown[]> =>
@@ -804,6 +911,615 @@ describe('sqliteMirrorStore', () => {
     });
     expect(result.total).toBe(2);
     expect(result.rows.map((r) => r.id)).toEqual(['1', '4']);
+  });
+});
+
+/**
+ * `integrityCheck()` runs `PRAGMA integrity_check`, then, on a store with `fts`
+ * whose file passes it, FTS5's content check of the index against the table:
+ * `SQLITE_CORRUPT_VTAB` from that check becomes a not-ok result, and any other
+ * error rejects as itself.
+ */
+describe('sqliteMirrorStore integrityCheck', () => {
+  const PRAGMA = 'PRAGMA integrity_check';
+  const FTS_CONTENT_CHECK = `INSERT INTO papers_fts(papers_fts, rank) VALUES ('integrity-check', 1)`;
+  const CLEAN = { ok: true, results: ['integrity_check: ok', 'papers_fts integrity-check: ok'] };
+  let dir: string;
+  let path: string;
+  let store: MirrorStore;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'mirror-integrity-test-'));
+    path = join(dir, 'mirror.db');
+    store = sqliteMirrorStore(specFor(path));
+  });
+  afterEach(async () => {
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  /** The SQL `integrityCheck()` prepares on the store's own handle. */
+  async function statementsOf(target: MirrorStore): Promise<unknown[]> {
+    const prepare = vi.spyOn(await target.raw(), 'prepare');
+    try {
+      await target.integrityCheck();
+      return prepare.mock.calls.map(([sql]) => sql);
+    } finally {
+      prepare.mockRestore();
+    }
+  }
+
+  it('reports a clean empty store ok', async () => {
+    expect(await store.integrityCheck()).toEqual(CLEAN);
+  });
+
+  it('reports a store written through applyBatch inserts, updates, and tombstones ok, running integrity_check and the FTS content check and no quick_check', async () => {
+    await store.applyBatch(
+      [rec('1', { title: 'quasar survey' }), rec('2', { title: 'pulsar timing' })],
+      [],
+    );
+    await store.applyBatch([rec('1', { title: 'nebula catalog' })], ['2']);
+    // Deleting the highest rowid lets this insert take that rowid again.
+    await store.applyBatch([rec('3', { title: 'comet tail' })], []);
+    expect(await store.integrityCheck()).toEqual(CLEAN);
+    expect(await statementsOf(store)).toEqual([
+      PRAGMA,
+      expect.stringContaining('papers_fts_docsize'),
+      FTS_CONTENT_CHECK,
+    ]);
+  });
+
+  it('reports a store whose index awaits its first build not ok, naming papers_fts, without the FTS5 content check', async () => {
+    const adopting = join(dir, 'adopting.db');
+    const unindexed = sqliteMirrorStore(specFor(adopting, { fts: [] }));
+    await unindexed.applyBatch([rec('1', { title: 'quasar survey' })], []);
+    await unindexed.close();
+
+    const pending = sqliteMirrorStore(specFor(adopting));
+    try {
+      const report = {
+        ok: false,
+        results: [
+          'integrity_check: ok',
+          "papers_fts integrity-check: rebuild pending; the next sync builds the index from the table's rows",
+        ],
+      };
+      expect(await pending.integrityCheck()).toEqual(report);
+      expect(await statementsOf(pending)).toEqual([
+        PRAGMA,
+        expect.stringContaining('papers_fts_docsize'),
+      ]);
+
+      await commitSyncState(pending);
+      expect(await pending.integrityCheck()).toEqual(CLEAN);
+    } finally {
+      await pending.close();
+    }
+  });
+
+  it('runs no FTS check on a store without fts', async () => {
+    const plain = sqliteMirrorStore(specFor(join(dir, 'plain.db'), { fts: [] }));
+    try {
+      await plain.applyBatch([rec('1')], []);
+      expect(await plain.integrityCheck()).toEqual({ ok: true, results: ['integrity_check: ok'] });
+      expect(await statementsOf(plain)).toEqual([PRAGMA]);
+    } finally {
+      await plain.close();
+    }
+  });
+
+  it.each<[string, (handle: SqliteHandle) => void]>([
+    [
+      'an index entry with no row',
+      (h) =>
+        h
+          .prepare(`INSERT INTO papers_fts(rowid, title, abstract) VALUES (999, 'stray', 'stray')`)
+          .run(),
+    ],
+    [
+      'a row with no index entry',
+      (h) =>
+        h
+          .prepare(
+            `INSERT INTO papers_fts(papers_fts, rowid, title, abstract)
+             SELECT 'delete', rowid, title, abstract FROM papers WHERE id = '1'`,
+          )
+          .run(),
+    ],
+    [
+      'an index entry whose terms differ from its row',
+      (h) =>
+        h.exec(
+          `INSERT INTO papers_fts(papers_fts, rowid, title, abstract)
+             SELECT 'delete', rowid, title, abstract FROM papers WHERE id = '1';
+           INSERT INTO papers_fts(rowid, title, abstract)
+             SELECT rowid, 'espresso', abstract FROM papers WHERE id = '1';`,
+        ),
+    ],
+    [
+      'a row replaced through INSERT OR REPLACE, whose implicit delete fires no trigger',
+      (h) =>
+        h
+          .prepare(
+            `INSERT OR REPLACE INTO papers(id, title, abstract) VALUES ('1', 'replaced', 'replaced')`,
+          )
+          .run(),
+    ],
+  ])(
+    "reports %s not ok, naming papers_fts and carrying SQLite's message, until FTS5's rebuild repairs it",
+    async (_label, drift) => {
+      await store.applyBatch(
+        [rec('1', { title: 'quasar survey' }), rec('2', { title: 'pulsar timing' })],
+        [],
+      );
+      const handle = await store.raw();
+      drift(handle);
+      const error = ftsContentCheckError(handle);
+      expect(error).toMatchObject({ code: 'SQLITE_CORRUPT_VTAB' });
+
+      expect(await store.integrityCheck()).toEqual({
+        ok: false,
+        results: ['integrity_check: ok', `papers_fts integrity-check: ${(error as Error).message}`],
+      });
+
+      handle.prepare(`INSERT INTO papers_fts(papers_fts) VALUES ('rebuild')`).run();
+      expect(await store.integrityCheck()).toEqual(CLEAN);
+    },
+  );
+
+  it('reports a store not ok when integrity_check names a problem whose text ends in "ok"', async () => {
+    const handbook = sqliteMirrorStore({
+      path: join(dir, 'handbook.db'),
+      table: 'handbook',
+      primaryKey: 'id',
+      columns: { id: 'TEXT', year: 'INTEGER CHECK (year > 0)' },
+    });
+    try {
+      await handbook.applyBatch([{ id: '1', year: 2024 }], []);
+      const handle = await handbook.raw();
+      handle.exec('PRAGMA ignore_check_constraints = ON');
+      handle.prepare(`INSERT INTO handbook(id, year) VALUES ('2', -1)`).run();
+      handle.exec('PRAGMA ignore_check_constraints = OFF');
+      expect(await handbook.integrityCheck()).toEqual({
+        ok: false,
+        results: ['integrity_check: CHECK constraint failed in handbook'],
+      });
+    } finally {
+      await handbook.close();
+    }
+  });
+
+  /**
+   * On this row layout `integrity_check` reports the damaged page as rows,
+   * while FTS5's content check, which reads every row, throws `SQLITE_CORRUPT`.
+   */
+  it("reports a file with a damaged table page not ok from integrity_check's rows, without the FTS check that would fail reading it", async () => {
+    const narrow = specFor(join(dir, 'damaged.db'), {
+      columns: { id: 'TEXT', title: 'TEXT', abstract: 'TEXT' },
+      indexes: [],
+    });
+    const seeded = sqliteMirrorStore(narrow);
+    await seeded.applyBatch(
+      Array.from({ length: 4_000 }, (_, k) => ({
+        id: `r${k}`,
+        title: `hello word${k} ${'lorem ipsum dolor '.repeat(8)}`,
+        abstract: 'abs',
+      })),
+      [],
+    );
+    const seededHandle = await seeded.raw();
+    const pageSize =
+      seededHandle.prepare<{ page_size: number }>('PRAGMA page_size').get()?.page_size ?? 0;
+    const leaf = seededHandle
+      .prepare<{ pageno: number }>(
+        `SELECT pageno FROM dbstat WHERE name = 'papers' AND pagetype = 'leaf' LIMIT 1 OFFSET 5`,
+      )
+      .get()?.pageno;
+    seededHandle.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    await seeded.close();
+    expect(leaf).toBeGreaterThan(1);
+    const file = await open(narrow.path, 'r+');
+    try {
+      // A table leaf page's cell pointers start after its 8-byte header; point the first out of range.
+      await file.write(Buffer.from([0xff, 0xf0]), 0, 2, (leaf! - 1) * pageSize + 8);
+    } finally {
+      await file.close();
+    }
+
+    const damaged = sqliteMirrorStore(narrow);
+    try {
+      expect(ftsContentCheckError(await damaged.raw())).toMatchObject({ code: 'SQLITE_CORRUPT' });
+      const { ok, results } = await damaged.integrityCheck();
+      expect(ok).toBe(false);
+      expect(results[0]).toMatch(/^integrity_check: \*\*\* in database main \*\*\*/);
+      expect(results.filter((r) => r.startsWith('papers_fts'))).toEqual([]);
+    } finally {
+      await damaged.close();
+    }
+  });
+
+  it('rejects as SQLITE_BUSY, unchanged, when another connection holds the write lock past busyTimeoutMs', async () => {
+    const waiting = sqliteMirrorStore(specFor(path, { busyTimeoutMs: 50 }));
+    let holder: SqliteHandle | undefined;
+    try {
+      await waiting.applyBatch([rec('1')], []);
+      holder = await openSqliteHandle(path);
+      holder.exec('BEGIN IMMEDIATE');
+      holder.prepare(`INSERT INTO papers(id, title) VALUES ('held', 'held')`).run();
+      const error = await waiting.integrityCheck().then(
+        () => expect.unreachable('expected the check to reject'),
+        (err: unknown) => err,
+      );
+      expect(error).not.toBeInstanceOf(McpError);
+      expect(error).toMatchObject({ code: 'SQLITE_BUSY' });
+    } finally {
+      holder?.exec('ROLLBACK');
+      holder?.close();
+      await waiting.close();
+    }
+  });
+});
+
+/**
+ * A store written without `fts` and reopened with it, and one an earlier
+ * version gave the FTS index while it held rows. Each opens pending, its index
+ * empty and its sync triggers absent, until a sync's first commit builds the
+ * index from every row and creates the triggers.
+ */
+describe('sqliteMirrorStore adopting fts on a populated table', () => {
+  const ROWS = [
+    rec('1', { title: 'quasar survey' }),
+    rec('2', { title: 'pulsar timing' }),
+    rec('3', { title: null, abstract: null }),
+  ];
+  const PENDING_STATE = { fts: true, indexed: 0, triggers: {} };
+  let dir: string;
+  let path: string;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'mirror-adopt-test-'));
+    path = join(dir, 'mirror.db');
+    const unindexed = sqliteMirrorStore(specFor(path, { fts: [] }));
+    await unindexed.applyBatch(ROWS, []);
+    await unindexed.close();
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const matchIds = async (store: MirrorStore, match: string): Promise<unknown[]> =>
+    (await store.query({ match, limit: 10, offset: 0 })).rows.map((r) => r.id);
+
+  it('opens with papers_fts created and empty and no sync triggers, running a migration that updates rows in that version', async () => {
+    const store = sqliteMirrorStore(
+      specFor(path, {
+        version: 2,
+        migrations: [{ version: 2, up: (h) => h.exec(`UPDATE papers SET updated = '2025-01-01'`) }],
+      }),
+    );
+    try {
+      expect((await store.getByIds(['1', '2'])).map((r) => r.updated)).toEqual([
+        '2025-01-01',
+        '2025-01-01',
+      ]);
+    } finally {
+      await store.close();
+    }
+    expect(await ftsStateAt(path)).toEqual(PENDING_STATE);
+  });
+
+  it('applies upserts and tombstones of existing rows before the next sync, rejects match as fts_rebuild_pending, and answers every other read', async () => {
+    const store = sqliteMirrorStore(specFor(path));
+    try {
+      await store.applyBatch([rec('1', { title: 'quasar census' }), rec('4')], ['2']);
+      const error = await store.query({ match: 'quasar', limit: 10, offset: 0 }).then(
+        () => expect.unreachable('expected the match to reject'),
+        (err: unknown) => err,
+      );
+      expect(error).toBeInstanceOf(McpError);
+      expect(error).toMatchObject(FTS_REBUILD_PENDING);
+      expect((await store.query({ limit: 10, offset: 0 })).rows.map((r) => r.id)).toEqual([
+        '1',
+        '3',
+        '4',
+      ]);
+      expect(
+        await store.query({
+          filters: [{ column: 'title', op: 'eq', value: 'quasar census' }],
+          limit: 10,
+          offset: 0,
+        }),
+      ).toEqual({ rows: [rec('1', { title: 'quasar census' })], total: 1 });
+      expect((await store.getByIds(['1', '2', '4'])).map((r) => r.id)).toEqual(['1', '4']);
+      expect(await store.count()).toBe(3);
+    } finally {
+      await store.close();
+    }
+    expect(await ftsStateAt(path)).toEqual(PENDING_STATE);
+  });
+
+  it('stays pending through processes that open it, read, and close it', async () => {
+    for (const _process of [1, 2]) {
+      const store = sqliteMirrorStore(specFor(path));
+      try {
+        expect(await store.count()).toBe(3);
+        expect(await store.readState()).toEqual({ status: 'pending' });
+        await store.integrityCheck();
+        await expect(store.query({ match: 'quasar', limit: 10, offset: 0 })).rejects.toMatchObject(
+          FTS_REBUILD_PENDING,
+        );
+      } finally {
+        await store.close();
+      }
+      expect(await ftsStateAt(path)).toEqual(PENDING_STATE);
+    }
+  });
+
+  it.each<[string, (store: MirrorStore) => Promise<void>]>([
+    ['sync lease commit', commitSyncState],
+    ['writeState', (store) => store.writeState({ status: 'in_progress', mode: 'refresh' })],
+  ])(
+    'builds the index and its triggers in the next %s, after which every row matches and upserts and tombstones keep the content check passing',
+    async (_label, commit) => {
+      const store = sqliteMirrorStore(specFor(path));
+      try {
+        await commit(store);
+        expect(await ftsStateAt(path)).toEqual({
+          fts: true,
+          indexed: 3,
+          triggers: CURRENT_TRIGGERS,
+        });
+        expect(await matchIds(store, 'quasar')).toEqual(['1']);
+        expect(await matchIds(store, 'pulsar')).toEqual(['2']);
+
+        await store.applyBatch([rec('1', { title: 'nebula census' })], ['2']);
+        expect(await matchIds(store, 'nebula')).toEqual(['1']);
+        expect(await matchIds(store, 'quasar OR pulsar')).toEqual([]);
+        expect(ftsContentCheckError(await store.raw())).toBeUndefined();
+      } finally {
+        await store.close();
+      }
+    },
+  );
+
+  it('builds nothing in a commit whose lease no longer holds', async () => {
+    const store = sqliteMirrorStore(specFor(path));
+    try {
+      const stale = { owner: 'stale', generation: 99, ttlMs: 60_000 };
+      await expect(store.syncLease!.commit(stale, { status: 'in_progress' })).resolves.toBe(false);
+      expect(await ftsStateAt(path)).toEqual(PENDING_STATE);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it('opens a store an earlier version gave the FTS index and triggers while it held rows as pending, dropping its triggers, and the next commit builds the index', async () => {
+    await execAt(path, EARLIER_FTS_DDL);
+    expect((await ftsStateAt(path)).triggers).toEqual({
+      papers_ad: expect.any(String),
+      papers_ai: expect.any(String),
+      papers_au: UNGUARDED_PAPERS_AU,
+    });
+
+    const store = sqliteMirrorStore(specFor(path));
+    try {
+      await store.applyBatch([rec('1', { title: 'quasar census' })], ['2']);
+      await expect(store.query({ match: 'quasar', limit: 10, offset: 0 })).rejects.toMatchObject(
+        FTS_REBUILD_PENDING,
+      );
+      expect(await ftsStateAt(path)).toEqual(PENDING_STATE);
+
+      await commitSyncState(store);
+      expect(await ftsStateAt(path)).toEqual({ fts: true, indexed: 2, triggers: CURRENT_TRIGGERS });
+      expect(await matchIds(store, 'census')).toEqual(['1']);
+      expect(ftsContentCheckError(await store.raw())).toBeUndefined();
+    } finally {
+      await store.close();
+    }
+  });
+
+  it.each<[string, () => Promise<string>]>([
+    ['a new store', async () => join(dir, 'new.db')],
+    [
+      'a table that is empty when fts arrives',
+      async () => {
+        const empty = join(dir, 'empty.db');
+        const unindexed = sqliteMirrorStore(specFor(empty, { fts: [] }));
+        await unindexed.count();
+        await unindexed.close();
+        return empty;
+      },
+    ],
+  ])('creates the FTS index and its triggers at open for %s', async (_label, pathOf) => {
+    const target = await pathOf();
+    const store = sqliteMirrorStore(specFor(target));
+    try {
+      await store.count();
+      expect(await ftsStateAt(target)).toEqual({
+        fts: true,
+        indexed: 0,
+        triggers: CURRENT_TRIGGERS,
+      });
+      await store.applyBatch([rec('1', { title: 'quasar survey' })], []);
+      expect(await matchIds(store, 'quasar')).toEqual(['1']);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("replaces an existing store's unguarded update trigger with the guarded one on its next open", async () => {
+    const earlier = join(dir, 'earlier.db');
+    await writeEarlierIndexedStore(earlier);
+    expect((await ftsStateAt(earlier)).triggers.papers_au).toBe(UNGUARDED_PAPERS_AU);
+
+    const store = sqliteMirrorStore(specFor(earlier));
+    try {
+      expect(await matchIds(store, 'quasar')).toEqual(['1']);
+      expect(await ftsStateAt(earlier)).toEqual({
+        fts: true,
+        indexed: 3,
+        triggers: CURRENT_TRIGGERS,
+      });
+      await store.applyBatch([rec('1', { title: 'nebula census' })], []);
+      expect(await matchIds(store, 'nebula')).toEqual(['1']);
+      expect(ftsContentCheckError(await store.raw())).toBeUndefined();
+    } finally {
+      await store.close();
+    }
+  });
+});
+
+/**
+ * Writes `specFor(path)`'s store as versions before the update trigger's guard
+ * left it: the FTS index and its three sync triggers from
+ * {@link EARLIER_FTS_DDL}, then three rows those triggers indexed.
+ */
+async function writeEarlierIndexedStore(path: string): Promise<void> {
+  const unindexed = sqliteMirrorStore(specFor(path, { fts: [] }));
+  await unindexed.count();
+  (await unindexed.raw()).exec(EARLIER_FTS_DDL);
+  await unindexed.applyBatch(
+    [rec('1', { title: 'quasar survey' }), rec('2', { title: 'pulsar timing' }), rec('3')],
+    [],
+  );
+  await unindexed.close();
+}
+
+/**
+ * The update trigger re-indexes a row only when its rowid or the text of an
+ * FTS column changes, and otherwise writes nothing to the index; every change
+ * it does make keeps FTS5's content check passing.
+ */
+describe('sqliteMirrorStore FTS update trigger', () => {
+  let dir: string;
+  let store: MirrorStore;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'mirror-fts-trigger-test-'));
+    store = sqliteMirrorStore(specFor(join(dir, 'mirror.db')));
+  });
+  afterEach(async () => {
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const matchIds = async (target: MirrorStore, match: string): Promise<unknown[]> =>
+    (await target.query({ match, limit: 10, offset: 0 })).rows.map((r) => r.id);
+
+  /** Every block of `papers_fts_data`, and how many rows the connection's statements have changed so far. */
+  function indexWrites(handle: SqliteHandle) {
+    return {
+      data: handle.prepare(`SELECT id, hex(block) AS block FROM papers_fts_data ORDER BY id`).all(),
+      changes: handle.prepare<{ n: number }>('SELECT total_changes() AS n').get()?.n ?? 0,
+    };
+  }
+
+  /** Rows with distinct indexed text, some with a NULL abstract and some with both FTS columns NULL. */
+  const CORPUS = Array.from({ length: 200 }, (_, i) =>
+    rec(`r${i}`, {
+      title: i % 50 === 0 ? null : `title word${i % 97} alpha${i}`,
+      abstract: i % 3 === 0 ? null : `abstract beta${i}`,
+    }),
+  );
+
+  it.each<[string, (row: MirrorRow) => MirrorRow]>([
+    ['identical records', (row) => row],
+    [
+      'records that change only non-FTS columns',
+      (row) => ({ ...row, category: 'astro-ph', updated: '2025-06-01', year: 2025 }),
+    ],
+  ])(
+    'leaves papers_fts_data as it was and changes one row per record when re-upserting %s',
+    async (_label, change) => {
+      await store.applyBatch(CORPUS, []);
+      const handle = await store.raw();
+      const before = indexWrites(handle);
+      await store.applyBatch(CORPUS.map(change), []);
+      const after = indexWrites(handle);
+      expect(after.data).toEqual(before.data);
+      expect(after.changes - before.changes).toBe(CORPUS.length);
+      expect(ftsContentCheckError(handle)).toBeUndefined();
+    },
+  );
+
+  it.each<[string, MirrorRow, MirrorRow]>([
+    ['NULL to text and back', rec('1', { title: null }), rec('1', { title: 'quasar survey' })],
+    [
+      'a title change while abstract is NULL, and back',
+      rec('1', { title: 'quasar survey', abstract: null }),
+      rec('1', { title: 'pulsar timing', abstract: null }),
+    ],
+    [
+      'an abstract change while title is NULL, and back',
+      rec('1', { title: null, abstract: 'quasar survey' }),
+      rec('1', { title: null, abstract: 'pulsar timing' }),
+    ],
+    [
+      'a row whose FTS columns are all NULL becoming text, and back',
+      rec('1', { title: null, abstract: null }),
+      rec('1', { title: 'quasar', abstract: 'pulsar' }),
+    ],
+  ])('keeps the content check passing through %s', async (_label, first, second) => {
+    await store.applyBatch([first, rec('2', { title: 'nebula catalog' })], []);
+    const handle = await store.raw();
+    for (const row of [second, first]) {
+      await store.applyBatch([row], []);
+      expect(ftsContentCheckError(handle)).toBeUndefined();
+    }
+  });
+
+  it('keeps the content check passing through a rowid change made through raw()', async () => {
+    await store.applyBatch([rec('1', { title: 'quasar survey' }), rec('2')], []);
+    const handle = await store.raw();
+    handle.prepare(`UPDATE papers SET rowid = 100 WHERE id = '1'`).run();
+    expect(ftsContentCheckError(handle)).toBeUndefined();
+    expect(await matchIds(store, 'quasar')).toEqual(['1']);
+  });
+
+  it('keeps the content check passing when an untyped column holding an integer takes the same number as REAL', async () => {
+    const notes = sqliteMirrorStore({
+      path: join(dir, 'untyped.db'),
+      table: 'notes',
+      primaryKey: 'id',
+      columns: { id: 'TEXT', body: '' },
+      fts: ['body'],
+    });
+    try {
+      await notes.applyBatch([{ id: '1', body: 1 }], []);
+      const handle = await notes.raw();
+      handle.exec(`UPDATE notes SET body = 1.0 WHERE id = '1'`);
+      expect(handle.prepare(`SELECT typeof(body) AS t FROM notes`).get()).toEqual({ t: 'real' });
+      expect(ftsContentCheckError(handle, 'notes_fts')).toBeUndefined();
+    } finally {
+      await notes.close();
+    }
+  });
+
+  it('keeps the content check passing through a case-only change in a COLLATE NOCASE column under a case-sensitive trigram tokenizer', async () => {
+    const notes = sqliteMirrorStore({
+      path: join(dir, 'nocase.db'),
+      table: 'notes',
+      primaryKey: 'id',
+      columns: { id: 'TEXT', title: 'TEXT COLLATE NOCASE' },
+      fts: ['title'],
+      ftsTokenizer: 'trigram case_sensitive 1',
+    });
+    try {
+      await notes.applyBatch([{ id: '1', title: 'Quasar' }], []);
+      await notes.applyBatch([{ id: '1', title: 'QUASAR' }], []);
+      expect(ftsContentCheckError(await notes.raw(), 'notes_fts')).toBeUndefined();
+      expect(await matchIds(notes, 'QUASAR')).toEqual(['1']);
+      expect(await matchIds(notes, 'Quasar')).toEqual([]);
+    } finally {
+      await notes.close();
+    }
+  });
+
+  it('indexes a row whose FTS columns are all NULL', async () => {
+    await store.applyBatch([rec('1', { title: null, abstract: null }), rec('2')], []);
+    const handle = await store.raw();
+    expect(handle.prepare(`SELECT COUNT(*) AS n FROM papers_fts_docsize`).get()).toEqual({ n: 2 });
+    expect(ftsContentCheckError(handle)).toBeUndefined();
   });
 });
 
@@ -2454,6 +3170,35 @@ describe("sqliteMirrorStore open during another connection's write", () => {
     }
   });
 
+  it.each<[string, (target: string) => Promise<void>, object]>([
+    ['whose update trigger an earlier open upgraded', writeEarlierIndexedStore, CURRENT_TRIGGERS],
+    [
+      'whose index awaits its first build, after an earlier open dropped its triggers',
+      async (target) => {
+        const unindexed = sqliteMirrorStore(specFor(target, { fts: [] }));
+        await unindexed.applyBatch([rec('1', { title: 'committed' })], []);
+        await unindexed.close();
+        await execAt(target, EARLIER_FTS_DDL);
+      },
+      {},
+    ],
+  ])('opens a store %s without the lock', async (_label, write, triggers) => {
+    const target = join(dir, 'settled.db');
+    await write(target);
+    const first = sqliteMirrorStore(specFor(target));
+    await first.count();
+    await first.close();
+
+    await hold(target);
+    const store = sqliteMirrorStore(specFor(target, { busyTimeoutMs: BUSY_TIMEOUT_MS }));
+    try {
+      expect(await store.count()).toBeGreaterThan(0);
+      expect((await ftsStateAt(target)).triggers).toEqual(triggers);
+    } finally {
+      await store.close();
+    }
+  });
+
   it('opens the same store to the same reads when no other connection holds the lock', async () => {
     const store = sqliteMirrorStore(specFor(path, { busyTimeoutMs: BUSY_TIMEOUT_MS }));
     try {
@@ -2484,6 +3229,14 @@ describe("sqliteMirrorStore open during another connection's write", () => {
           version: 2,
           migrations: [{ version: 2, up: (h) => h.exec('CREATE TABLE mig_log (x)') }],
         }),
+    ],
+    [
+      'with the FTS update trigger versions before its guard created',
+      async () => {
+        const earlier = join(dir, 'earlier.db');
+        await writeEarlierIndexedStore(earlier);
+        return specFor(earlier);
+      },
     ],
   ])(
     'still waits out the lock for a store %s, rejecting DatabaseError with SQLITE_BUSY, and its claim resolves undefined',
@@ -2602,6 +3355,110 @@ describe('sqliteMirrorStore first open across processes', () => {
           owner: 'after',
           generation: 1,
           ttlMs: 1_000,
+        });
+      } finally {
+        await store.close();
+      }
+    },
+    PROCESS_TIMEOUT_MS,
+  );
+});
+
+/**
+ * Real processes opening one populated store with `fts` together, on this
+ * runtime's driver. Each pauses after reading whether the index is pending
+ * until every process has read it, so any trigger change is made under the
+ * write lock by processes that all read the store's state before it.
+ */
+describe('sqliteMirrorStore adopting fts across processes', () => {
+  const PROCESS_TIMEOUT_MS = 60_000;
+  const PROCESSES = 4;
+  const ROWS = 50;
+  /** `items`'s FTS index and sync triggers as versions before the update trigger's guard created them. */
+  const EARLIER_ITEMS_FTS_DDL = `CREATE VIRTUAL TABLE items_fts USING fts5(title, content='items', content_rowid='rowid', tokenize="unicode61 remove_diacritics 2");
+CREATE TRIGGER items_ai AFTER INSERT ON items BEGIN
+  INSERT INTO items_fts(rowid, title) VALUES (new.rowid, new.title);
+END;
+CREATE TRIGGER items_ad AFTER DELETE ON items BEGIN
+  INSERT INTO items_fts(items_fts, rowid, title) VALUES ('delete', old.rowid, old.title);
+END;
+CREATE TRIGGER items_au AFTER UPDATE ON items BEGIN
+  INSERT INTO items_fts(items_fts, rowid, title) VALUES ('delete', old.rowid, old.title);
+  INSERT INTO items_fts(rowid, title) VALUES (new.rowid, new.title);
+END;`;
+  let dir: string;
+  let barriers: string;
+  let path: string;
+
+  const itemsSpec = (fts: string[]): SqliteMirrorStoreSpec => ({
+    path,
+    table: 'items',
+    primaryKey: 'id',
+    columns: { id: 'TEXT', title: 'TEXT' },
+    fts,
+  });
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'mirror-adopt-process-test-'));
+    barriers = join(dir, 'barriers');
+    await mkdir(barriers);
+    path = join(dir, 'shared.db');
+    // The store as the child declares it, without fts.
+    const unindexed = sqliteMirrorStore(itemsSpec([]));
+    await unindexed.applyBatch(
+      Array.from({ length: ROWS }, (_, i) => ({ id: `i${i}`, title: `item ${i}` })),
+      [],
+    );
+    await unindexed.close();
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it.each([
+    ['without an FTS index', undefined],
+    ['with the FTS index and triggers an earlier version created', EARLIER_ITEMS_FTS_DDL],
+  ])(
+    'opens in every process that opens a populated store %s at once, and the next sync builds an index that passes the content check',
+    async (_label, earlier) => {
+      if (earlier) await execAt(path, earlier);
+      const reports = await Promise.all(
+        Array.from({ length: PROCESSES }, () =>
+          runMirrorProcess({
+            role: 'open',
+            barriers,
+            path,
+            version: 1,
+            migrations: [],
+            fts: true,
+            startWith: { barrier: 'start', processes: PROCESSES },
+            pauseAfterFtsRead: { barrier: 'fts-read', processes: PROCESSES },
+          }),
+        ),
+      );
+
+      expect(reports).toEqual(Array.from({ length: PROCESSES }, () => ({ ok: true, upCalls: 0 })));
+      expect((await readdir(barriers)).filter((name) => name.startsWith('fts-read-'))).toHaveLength(
+        PROCESSES,
+      );
+      const inspect = await openSqliteHandle(path);
+      try {
+        expect(
+          inspect.prepare(`SELECT name FROM sqlite_schema WHERE type = 'trigger'`).all(),
+        ).toEqual([]);
+        expect(inspect.prepare(`SELECT COUNT(*) AS n FROM items_fts_docsize`).get()).toEqual({
+          n: 0,
+        });
+      } finally {
+        inspect.close();
+      }
+
+      const store = sqliteMirrorStore(itemsSpec(['title']));
+      try {
+        await commitSyncState(store);
+        expect(ftsContentCheckError(await store.raw(), 'items_fts')).toBeUndefined();
+        await expect(store.query({ match: 'item', limit: 1, offset: 0 })).resolves.toMatchObject({
+          total: ROWS,
         });
       } finally {
         await store.close();

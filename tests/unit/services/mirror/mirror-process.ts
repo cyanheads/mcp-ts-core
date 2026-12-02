@@ -36,8 +36,17 @@ export interface MigrationTask {
 /** Open a store (table `items`) at `version` with `migrations`, report how many `up` calls ran. */
 export interface OpenTask {
   barriers: string;
+  /** Declares `items` as `{ id, title }` with `fts: ['title']` instead of `{ id }`. */
+  fts?: boolean;
   migrations: MigrationTask[];
   path: string;
+  /**
+   * Runs once, right after the opener's read of whether the FTS index is
+   * pending a rebuild returns, made after it read the FTS triggers and before
+   * it takes the write lock to change them: the opener waits there until every
+   * process of the rendezvous has made that read.
+   */
+  pauseAfterFtsRead?: Rendezvous;
   /**
    * Runs once, right after the opener's first read of the sync state table's
    * columns returns: its check for the `mode` column, made before it takes the

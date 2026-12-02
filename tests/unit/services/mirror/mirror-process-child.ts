@@ -209,6 +209,9 @@ const isModeCheck = (sql: string) =>
 const isSeedRead = (sql: string) =>
   sql.includes('mirror_sync_state') && sql.includes('mirror_sync_lease');
 
+/** The open's check of whether the FTS index is pending a rebuild: a read of its `docsize` table. */
+const isFtsRead = (sql: string) => sql.includes('items_fts_docsize');
+
 /** `migration` with `pause` run on the first read of its `version`. */
 function pausedAtVersionRead(migration: Migration, pause: BarrierStep): Migration {
   let paused = false;
@@ -228,7 +231,7 @@ function pausedAtVersionRead(migration: Migration, pause: BarrierStep): Migratio
 async function openStore(open: OpenTask): Promise<OpenReport> {
   await waitAsync(open.startAfter);
   await rendezvous(open.startWith);
-  const { pauseAfterModeCheck, pauseAfterSeedRead } = open;
+  const { pauseAfterFtsRead, pauseAfterModeCheck, pauseAfterSeedRead } = open;
   if (pauseAfterModeCheck) {
     await pauseAfterRead(isModeCheck, () => {
       signal(pauseAfterModeCheck.signal);
@@ -237,6 +240,9 @@ async function openStore(open: OpenTask): Promise<OpenReport> {
   }
   if (pauseAfterSeedRead) {
     await pauseAfterRead(isSeedRead, () => rendezvousSync(pauseAfterSeedRead));
+  }
+  if (pauseAfterFtsRead) {
+    await pauseAfterRead(isFtsRead, () => rendezvousSync(pauseAfterFtsRead));
   }
   let upCalls = 0;
   const migrations = open.migrations.map((spec, index) => {
@@ -251,7 +257,8 @@ async function openStore(open: OpenTask): Promise<OpenReport> {
     path: open.path,
     table: 'items',
     primaryKey: 'id',
-    columns: { id: 'TEXT' },
+    columns: open.fts ? { id: 'TEXT', title: 'TEXT' } : { id: 'TEXT' },
+    ...(open.fts && { fts: ['title'] }),
     version: open.version,
     migrations,
   });

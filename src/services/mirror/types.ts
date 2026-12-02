@@ -236,7 +236,9 @@ export interface SyncLeaseStore {
   /**
    * Commit `state`, with a page's records and tombstones when given, in one
    * transaction, and push the lease's expiry out from the moment it commits.
-   * Resolves `false`, having written nothing, when `lease` no longer holds.
+   * An FTS index awaiting its first build (see {@link MirrorStore.query}) is
+   * built first, in the same transaction. Resolves `false`, having written
+   * nothing, when `lease` no longer holds.
    */
   commit(
     lease: SyncLease,
@@ -274,9 +276,30 @@ export interface MirrorStore extends AsyncDisposable {
    * row at each position; an id with no row is skipped.
    */
   getByIds(ids: string[]): Promise<MirrorRow[]>;
-  /** `PRAGMA integrity_check` + `quick_check`. */
+  /**
+   * Check the store's file with `PRAGMA integrity_check`, one
+   * `integrity_check: <row>` result per row it returns, and, on a store with an
+   * FTS index whose file that pragma reports `ok`, the index against its table
+   * with FTS5's content check (`'integrity-check'` with `rank` 1): one
+   * `<table>_fts integrity-check: <outcome>` result, `ok`, or SQLite's message
+   * when FTS5 raises `SQLITE_CORRUPT_VTAB` for an index that has drifted from
+   * its rows or is damaged. An index awaiting its first build (see
+   * {@link MirrorStore.query}) gets a result reporting the pending rebuild
+   * instead, not ok, and no content check. `ok` is true only when every check
+   * passed. Any other error rejects as itself. The content check takes the
+   * write lock for its whole run, so it waits out another connection's write,
+   * and a sync commit waits it out, each for up to `busy_timeout` before
+   * failing with `SQLITE_BUSY`.
+   */
   integrityCheck(): Promise<{ ok: boolean; results: string[] }>;
-  /** Generic flat query: FTS `MATCH` + indexed filters + sort + pagination. */
+  /**
+   * Generic flat query: FTS `MATCH` + indexed filters + sort + pagination. An
+   * FTS index declared on a table that already holds rows starts empty and
+   * awaits its first build, which the next sync makes in its first state write
+   * (`syncLease.commit`, or `writeState` on a store without one). Until then a
+   * query with `match` rejects `ServiceUnavailable` with
+   * `data.reason: 'fts_rebuild_pending'`, while one without `match` answers.
+   */
   query(options: QueryOptions): Promise<QueryResult>;
   /**
    * The opened runtime-agnostic handle — the escape hatch for server-specific
@@ -297,7 +320,11 @@ export interface MirrorStore extends AsyncDisposable {
    * only `defineMirror`'s per-instance guard.
    */
   syncLease?: SyncLeaseStore;
-  /** Write the persisted sync state. Durable fields (`completedAt`/`total`) are preserved when omitted. */
+  /**
+   * Write the persisted sync state. Durable fields (`completedAt`/`total`) are
+   * preserved when omitted. Builds an FTS index awaiting its first build in the
+   * same transaction, as `syncLease.commit` does (see {@link MirrorStore.query}).
+   */
   writeState(state: SyncState): Promise<void>;
 }
 

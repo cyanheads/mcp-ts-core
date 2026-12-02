@@ -26,6 +26,24 @@ const baseSpec: SchemaSpec = {
   indexes: [{ columns: ['updated'] }],
 };
 
+/** The FTS sync triggers `buildSchemaSql(baseSpec)` emits after the FTS table. */
+const BASE_SPEC_FTS_TRIGGERS = `CREATE TRIGGER IF NOT EXISTS papers_ai AFTER INSERT ON papers BEGIN
+  INSERT INTO papers_fts(rowid, title, abstract) VALUES (new.rowid, new.title, new.abstract);
+END;
+
+CREATE TRIGGER IF NOT EXISTS papers_ad AFTER DELETE ON papers BEGIN
+  INSERT INTO papers_fts(papers_fts, rowid, title, abstract) VALUES ('delete', old.rowid, old.title, old.abstract);
+END;
+
+CREATE TRIGGER IF NOT EXISTS papers_au AFTER UPDATE ON papers
+WHEN old.rowid IS NOT new.rowid
+  OR CAST(old.title AS TEXT) IS NOT CAST(new.title AS TEXT) COLLATE BINARY
+  OR CAST(old.abstract AS TEXT) IS NOT CAST(new.abstract AS TEXT) COLLATE BINARY
+BEGIN
+  INSERT INTO papers_fts(papers_fts, rowid, title, abstract) VALUES ('delete', old.rowid, old.title, old.abstract);
+  INSERT INTO papers_fts(rowid, title, abstract) VALUES (new.rowid, new.title, new.abstract);
+END;`;
+
 /** What `buildSchemaSql(baseSpec)` returns: the exported function's output, seeds included. */
 const BASE_SPEC_SQL = `CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
 
@@ -46,18 +64,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS papers_fts USING fts5(
   tokenize="unicode61 remove_diacritics 2"
 );
 
-CREATE TRIGGER IF NOT EXISTS papers_ai AFTER INSERT ON papers BEGIN
-  INSERT INTO papers_fts(rowid, title, abstract) VALUES (new.rowid, new.title, new.abstract);
-END;
-
-CREATE TRIGGER IF NOT EXISTS papers_ad AFTER DELETE ON papers BEGIN
-  INSERT INTO papers_fts(papers_fts, rowid, title, abstract) VALUES ('delete', old.rowid, old.title, old.abstract);
-END;
-
-CREATE TRIGGER IF NOT EXISTS papers_au AFTER UPDATE ON papers BEGIN
-  INSERT INTO papers_fts(papers_fts, rowid, title, abstract) VALUES ('delete', old.rowid, old.title, old.abstract);
-  INSERT INTO papers_fts(rowid, title, abstract) VALUES (new.rowid, new.title, new.abstract);
-END;
+${BASE_SPEC_FTS_TRIGGERS}
 
 CREATE TABLE IF NOT EXISTS mirror_sync_state (
   id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -140,11 +147,14 @@ describe('buildSchemaSql', () => {
 });
 
 describe('buildSchemaDdl', () => {
-  it('is buildSchemaSql without its two seed rows', () => {
+  it('is buildSchemaSql without its two seed rows and the FTS sync triggers', () => {
     expect(BASE_SPEC_SQL).toContain(STATE_SEED);
     expect(BASE_SPEC_SQL).toContain(LEASE_SEED);
+    expect(BASE_SPEC_SQL).toContain(BASE_SPEC_FTS_TRIGGERS);
     expect(buildSchemaDdl(baseSpec)).toBe(
-      BASE_SPEC_SQL.replace(`\n\n${STATE_SEED}`, '').replace(`\n\n${LEASE_SEED}`, ''),
+      BASE_SPEC_SQL.replace(`\n\n${STATE_SEED}`, '')
+        .replace(`\n\n${LEASE_SEED}`, '')
+        .replace(`\n\n${BASE_SPEC_FTS_TRIGGERS}`, ''),
     );
   });
 
@@ -240,7 +250,7 @@ describe('generated DDL executes', () => {
     handle.close();
   });
 
-  it('creates every table from buildSchemaDdl and leaves both singleton tables empty', async () => {
+  it('creates every table from buildSchemaDdl, and no trigger, and leaves both singleton tables empty', async () => {
     const handle = await openSqliteHandle(join(dir, 'ddl.db'));
     try {
       handle.exec(buildSchemaDdl(baseSpec));
@@ -258,6 +268,9 @@ describe('generated DDL executes', () => {
         'papers_fts',
         'schema_version',
       ]);
+      expect(handle.prepare(`SELECT name FROM sqlite_master WHERE type = 'trigger'`).all()).toEqual(
+        [],
+      );
       expect(handle.prepare('SELECT COUNT(*) AS n FROM mirror_sync_state').get()).toEqual({ n: 0 });
       expect(handle.prepare('SELECT COUNT(*) AS n FROM mirror_sync_lease').get()).toEqual({ n: 0 });
     } finally {

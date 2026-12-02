@@ -1504,3 +1504,99 @@ describe('mirror runner — sync lease across processes', () => {
     PROCESS_TIMEOUT_MS,
   );
 });
+
+/**
+ * A mirror that declares `fts` on a store an earlier deploy filled without it.
+ * Its index stays empty, and `match` rejects, until the next run builds the
+ * index in its first state write, before any page.
+ */
+describe('mirror runner — adopting fts on a store that already holds rows', () => {
+  const SPEC = {
+    table: 'docs',
+    primaryKey: 'id',
+    columns: { id: 'TEXT', title: 'TEXT', stamp: 'TEXT' },
+  };
+  const PENDING = {
+    code: JsonRpcErrorCode.ServiceUnavailable,
+    data: { reason: 'fts_rebuild_pending' },
+  };
+  let dir: string;
+  let dbPath: string;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'mirror-adopt-runner-test-'));
+    dbPath = join(dir, 'mirror.db');
+    const unindexed = sqliteMirrorStore({ ...SPEC, path: dbPath });
+    await unindexed.applyBatch(corpusOf(6), []);
+    await unindexed.writeState({
+      status: 'complete',
+      mode: 'init',
+      checkpoint: stamp(5),
+      completedAt: '2024-02-01T00:00:00.000Z',
+      total: 6,
+    });
+    await unindexed.close();
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const matchIds = async (mirror: Mirror, match: string): Promise<unknown[]> =>
+    (await mirror.query({ match, limit: 10, offset: 0 })).rows.map((r) => r.id);
+
+  async function expectAdoptedThrough(store: MirrorStore, mode: SyncMode): Promise<void> {
+    let beforeFirstPage: unknown[] | undefined;
+    const mirror = defineMirror({
+      name: 'adopting',
+      logger: {},
+      store,
+      // The generator runs after the run's first commit: what `match` finds here, that commit built.
+      async *sync(): AsyncGenerator<SyncPage> {
+        beforeFirstPage = await matchIds(mirror, 'paper');
+        // One page rewriting p0's title and tombstoning p1, rows the index never held before the run.
+        yield {
+          records: [{ id: 'p0', title: 'quasar survey', stamp: stamp(9) }],
+          tombstones: ['p1'],
+          checkpoint: stamp(9),
+        };
+      },
+    });
+    try {
+      await expect(mirror.query({ match: 'paper', limit: 10, offset: 0 })).rejects.toMatchObject(
+        PENDING,
+      );
+      // Readiness still means a full sync once completed; the pending index shows on match alone.
+      expect(await mirror.ready()).toBe(true);
+      await expect(mirror.runSync({ mode })).resolves.toEqual({
+        pagesFetched: 1,
+        recordsApplied: 1,
+        tombstonesApplied: 1,
+        total: 5,
+      });
+      expect(beforeFirstPage).toEqual(['p0', 'p1', 'p2', 'p3', 'p4', 'p5']);
+      expect(await matchIds(mirror, 'paper')).toEqual(['p2', 'p3', 'p4', 'p5']);
+      expect(await matchIds(mirror, 'quasar')).toEqual(['p0']);
+      const handle = await mirror.raw();
+      expect(() =>
+        handle.prepare(`INSERT INTO docs_fts(docs_fts, rank) VALUES ('integrity-check', 1)`).run(),
+      ).not.toThrow();
+    } finally {
+      await mirror.close();
+    }
+  }
+
+  it.each<SyncMode>(['init', 'refresh'])(
+    'builds the index in the first commit of a %s, so its page updates and tombstones rows the index never held',
+    (mode) =>
+      expectAdoptedThrough(sqliteMirrorStore({ ...SPEC, path: dbPath, fts: ['title'] }), mode),
+  );
+
+  it('builds the index in the first state write of a run through a store wrapped without its syncLease', async () => {
+    const { syncLease: _fenced, ...unfenced } = sqliteMirrorStore({
+      ...SPEC,
+      path: dbPath,
+      fts: ['title'],
+    });
+    await expectAdoptedThrough(unfenced, 'refresh');
+  });
+});

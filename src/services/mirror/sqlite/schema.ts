@@ -1,9 +1,11 @@
 /**
  * @fileoverview DDL generation for the SQLite mirror store. Builds the primary
- * table, secondary indexes, an optional FTS5 external-content index with sync
- * triggers, the single-row `mirror_sync_state` and `mirror_sync_lease` tables
- * with the statements that seed their rows, and the `schema_version` table —
- * all from a declarative column/FTS spec.
+ * table, secondary indexes, an optional FTS5 external-content index and,
+ * separately, its sync triggers, the single-row `mirror_sync_state` and
+ * `mirror_sync_lease` tables with the statements that seed their rows, and the
+ * `schema_version` table — all from a declarative column/FTS spec. The store
+ * creates the FTS triggers only once the index holds every row, so its own
+ * open DDL ({@link buildSchemaDdl}) leaves them out.
  * @module services/mirror/sqlite/schema
  */
 
@@ -125,15 +127,16 @@ export const SYNC_STATE_SEED = `INSERT OR IGNORE INTO mirror_sync_state(id, stat
 export const SYNC_LEASE_SEED = `INSERT OR IGNORE INTO mirror_sync_lease(id, generation) VALUES (1, 0);`;
 
 /**
- * Build the full idempotent DDL for a mirror store, followed by the seed of
- * each singleton row. Safe to run on every open (`CREATE … IF NOT EXISTS` and
- * `INSERT OR IGNORE` throughout), though each seed takes the write lock even
- * when its row exists: the store's own open runs {@link buildSchemaDdl} and
- * seeds only a missing row. Returns one SQL string.
+ * Build the full idempotent DDL for a mirror store, the FTS sync triggers
+ * included, followed by the seed of each singleton row. Safe to run on every
+ * open (`CREATE … IF NOT EXISTS` and `INSERT OR IGNORE` throughout), though
+ * each seed takes the write lock even when its row exists. The store's own open
+ * runs {@link buildSchemaDdl}, seeds only a missing row, and creates the
+ * triggers once the index holds every row. Returns one SQL string.
  */
 export function buildSchemaSql(spec: SchemaSpec): string {
   return [
-    ...specDdl(spec),
+    ...specDdl(spec, true),
     SYNC_STATE_TABLE,
     SYNC_STATE_SEED,
     SYNC_LEASE_TABLE,
@@ -142,17 +145,17 @@ export function buildSchemaSql(spec: SchemaSpec): string {
 }
 
 /**
- * {@link buildSchemaSql} without the seed rows. Every statement is
- * `CREATE … IF NOT EXISTS`, which takes the write lock only to create an
- * object that does not exist yet, so on a store that has them all it runs while
- * another connection holds the lock.
+ * {@link buildSchemaSql} without the seed rows and the FTS sync triggers.
+ * Every statement is `CREATE … IF NOT EXISTS`, which takes the write lock only
+ * to create an object that does not exist yet, so on a store that has them all
+ * it runs while another connection holds the lock.
  */
 export function buildSchemaDdl(spec: SchemaSpec): string {
-  return [...specDdl(spec), SYNC_STATE_TABLE, SYNC_LEASE_TABLE].join('\n\n');
+  return [...specDdl(spec, false), SYNC_STATE_TABLE, SYNC_LEASE_TABLE].join('\n\n');
 }
 
 /** The `schema_version` table and the DDL `spec` declares: primary table, indexes, FTS. */
-function specDdl(spec: SchemaSpec): string[] {
+function specDdl(spec: SchemaSpec, ftsTriggers: boolean): string[] {
   const { ftsColumns, tokenizer } = validateSchemaSpec(spec);
   const t = spec.table;
 
@@ -173,42 +176,92 @@ function specDdl(spec: SchemaSpec): string[] {
   }
 
   if (ftsColumns.length > 0) {
-    parts.push(buildFtsSql(t, ftsColumns, tokenizer));
+    parts.push(ftsTableSql(t, ftsColumns, tokenizer));
+    if (ftsTriggers) parts.push(buildFtsTriggerSql(t, ftsColumns));
   }
 
   return parts;
 }
 
 /**
- * Build the FTS5 external-content virtual table and its insert/delete/update
- * sync triggers. External content (`content=<table>`) stores only the index, not
- * a copy of the text; the triggers keep it in lock-step with the base table,
- * using the `('delete', …)` command-row form required for external-content
- * deletes.
+ * The FTS5 external-content virtual table. External content (`content=<table>`)
+ * stores only the index, not a copy of the text, so creating it on a table that
+ * already holds rows indexes none of them: FTS5's `'rebuild'` does.
  */
-function buildFtsSql(table: string, ftsColumns: string[], tokenizer: string): string {
-  const cols = ftsColumns.join(', ');
-  const newCols = ftsColumns.map((c) => `new.${c}`).join(', ');
-  const oldCols = ftsColumns.map((c) => `old.${c}`).join(', ');
-  const fts = `${table}_fts`;
-
-  return `CREATE VIRTUAL TABLE IF NOT EXISTS ${fts} USING fts5(
+function ftsTableSql(table: string, ftsColumns: string[], tokenizer: string): string {
+  return `CREATE VIRTUAL TABLE IF NOT EXISTS ${table}_fts USING fts5(
   ${ftsColumns.join(',\n  ')},
   content='${table}',
   content_rowid='rowid',
   tokenize="${tokenizer}"
-);
+);`;
+}
 
-CREATE TRIGGER IF NOT EXISTS ${table}_ai AFTER INSERT ON ${table} BEGIN
-  INSERT INTO ${fts}(rowid, ${cols}) VALUES (new.rowid, ${newCols});
+/** The names of `table`'s FTS sync triggers: insert, delete, update. */
+export function ftsTriggerNames(table: string): [insert: string, remove: string, update: string] {
+  return [`${table}_ai`, `${table}_ad`, `${table}_au`];
+}
+
+/**
+ * The statements of the FTS sync triggers' bodies: index a row's new values,
+ * and remove its old ones with the `('delete', …)` command row an
+ * external-content table requires, which must carry every old value.
+ */
+function ftsTriggerStatements(table: string, ftsColumns: string[]) {
+  const fts = `${table}_fts`;
+  const cols = ftsColumns.join(', ');
+  const of = (row: 'new' | 'old') => ftsColumns.map((c) => `${row}.${c}`).join(', ');
+  return {
+    insertNew: `INSERT INTO ${fts}(rowid, ${cols}) VALUES (new.rowid, ${of('new')});`,
+    deleteOld: `INSERT INTO ${fts}(${fts}, rowid, ${cols}) VALUES ('delete', old.rowid, ${of('old')});`,
+  };
+}
+
+/**
+ * The insert, delete, and update triggers that keep `table`'s FTS index in
+ * lock-step with its rows, each `CREATE TRIGGER IF NOT EXISTS`. The update
+ * trigger re-indexes a row only when its rowid or the text of an FTS column
+ * changes: `IS NOT` so a change to or from NULL counts, the text of each value
+ * because that is what FTS5 tokenizes (`1` and `1.0` compare equal as numbers),
+ * and `COLLATE BINARY` so a column's own collation never hides a change of
+ * case. No `OF` column list: the store's upsert sets every column, so one would
+ * skip nothing. The body still deletes with every old value and inserts every
+ * new one, which an external-content index needs to stay consistent.
+ */
+export function buildFtsTriggerSql(table: string, ftsColumns: string[]): string {
+  const [insert, remove, update] = ftsTriggerNames(table);
+  const { insertNew, deleteOld } = ftsTriggerStatements(table, ftsColumns);
+  const changed = [
+    'old.rowid IS NOT new.rowid',
+    ...ftsColumns.map((c) => `CAST(old.${c} AS TEXT) IS NOT CAST(new.${c} AS TEXT) COLLATE BINARY`),
+  ].join('\n  OR ');
+
+  return `CREATE TRIGGER IF NOT EXISTS ${insert} AFTER INSERT ON ${table} BEGIN
+  ${insertNew}
 END;
 
-CREATE TRIGGER IF NOT EXISTS ${table}_ad AFTER DELETE ON ${table} BEGIN
-  INSERT INTO ${fts}(${fts}, rowid, ${cols}) VALUES ('delete', old.rowid, ${oldCols});
+CREATE TRIGGER IF NOT EXISTS ${remove} AFTER DELETE ON ${table} BEGIN
+  ${deleteOld}
 END;
 
-CREATE TRIGGER IF NOT EXISTS ${table}_au AFTER UPDATE ON ${table} BEGIN
-  INSERT INTO ${fts}(${fts}, rowid, ${cols}) VALUES ('delete', old.rowid, ${oldCols});
-  INSERT INTO ${fts}(rowid, ${cols}) VALUES (new.rowid, ${newCols});
+CREATE TRIGGER IF NOT EXISTS ${update} AFTER UPDATE ON ${table}
+WHEN ${changed}
+BEGIN
+  ${deleteOld}
+  ${insertNew}
 END;`;
+}
+
+/**
+ * The update trigger framework versions before its guard created for
+ * `ftsColumns`, in the form `sqlite_schema` stores it: `CREATE TRIGGER`, then
+ * the statement's text from the trigger's name on, without its closing
+ * semicolon. It re-indexed a row on every update, unchanged text included.
+ */
+export function unguardedFtsUpdateTriggerSql(table: string, ftsColumns: string[]): string {
+  const { insertNew, deleteOld } = ftsTriggerStatements(table, ftsColumns);
+  return `CREATE TRIGGER ${ftsTriggerNames(table)[2]} AFTER UPDATE ON ${table} BEGIN
+  ${deleteOld}
+  ${insertNew}
+END`;
 }
