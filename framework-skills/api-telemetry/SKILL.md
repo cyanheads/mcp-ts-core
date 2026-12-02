@@ -4,7 +4,7 @@ description: >
   Catalog of OpenTelemetry instrumentation built into framework `@cyanheads/mcp-ts-core` — spans, metrics, completion logs, env config, runtime caveats, custom instrumentation patterns, and cardinality rules — plus the opt-in usage reports. Use when enabling OTel export, adding custom spans or metrics in services, debugging missing telemetry, looking up attribute names, deciding what's safe to put on a metric attribute vs. a span, or configuring or receiving usage reports.
 metadata:
   author: cyanheads
-  version: "1.27"
+  version: "1.28"
   audience: external
   type: reference
 ---
@@ -309,6 +309,8 @@ A usage report is a JSON summary of a server's tool calls, sent to a receiver th
 **Never sent:** argument values, outputs, error messages (they can echo input), upstream hosts and URLs, env values, hostnames, and file paths outside the server's own package, dependency paths under it included. The report is built from in-memory counters, never request data. The receiver still sees what any HTTP request shows it, such as the source IP address.
 
 **Install ID.** A random UUID in `$XDG_CONFIG_HOME/mcp-ts-core/install-id`, else `~/.config/mcp-ts-core/install-id` on POSIX and `%LOCALAPPDATA%\mcp-ts-core\install-id` on Windows, never derived from the machine. It is read, or created, on the first report a process sends: the file with an exclusive create and mode `0600`, a directory it creates with mode `0700`, so concurrent server processes share one. Deleting the file gives the next process a new one. A relative `XDG_CONFIG_HOME`, an unwritable location, or file content that is not a UUID gives a per-process ID and `installIdPersistent: false`. Only base64url HMAC-SHA-256, keyed with the ID, over the receiver's origin is sent (43 characters), so two receivers cannot match one install.
+
+**Telling users.** A server that sets `usageReporting` documents it in its README and `.env.example` with the text in `polish-docs-meta` `references/readme.md` § Usage reports, and the release that turns it on uses the changelog and tag wording in `git-wrapup` step 5.
 
 ---
 
