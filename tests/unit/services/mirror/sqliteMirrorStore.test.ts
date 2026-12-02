@@ -1282,6 +1282,42 @@ describe('sqliteMirrorStore adopting fts on a populated table', () => {
     },
   );
 
+  /**
+   * A table emptied while its index was pending no longer reads as pending,
+   * yet it still has no triggers: the commit creates them, so the rows the
+   * sync writes after it are indexed.
+   */
+  it.each<[string, (store: MirrorStore) => Promise<void>]>([
+    ['sync lease commit', commitSyncState],
+    ['writeState', (store) => store.writeState({ status: 'in_progress', mode: 'refresh' })],
+  ])(
+    'creates the triggers in the next %s when a migration emptied the pending table, so later rows match',
+    async (_label, commit) => {
+      const store = sqliteMirrorStore(
+        specFor(path, {
+          version: 2,
+          migrations: [{ version: 2, up: (h) => h.exec(`DELETE FROM papers`) }],
+        }),
+      );
+      try {
+        expect(await store.count()).toBe(0);
+        expect(await ftsStateAt(path)).toEqual(PENDING_STATE);
+
+        await commit(store);
+        expect(await ftsStateAt(path)).toEqual({
+          fts: true,
+          indexed: 0,
+          triggers: CURRENT_TRIGGERS,
+        });
+        await store.applyBatch([rec('4', { title: 'quasar census' })], []);
+        expect(await matchIds(store, 'quasar')).toEqual(['4']);
+        expect(ftsContentCheckError(await store.raw())).toBeUndefined();
+      } finally {
+        await store.close();
+      }
+    },
+  );
+
   it('builds nothing in a commit whose lease no longer holds', async () => {
     const store = sqliteMirrorStore(specFor(path));
     try {

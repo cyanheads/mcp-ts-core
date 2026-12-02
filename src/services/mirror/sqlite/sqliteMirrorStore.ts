@@ -914,14 +914,7 @@ function ftsTriggerChanges(
   ftsColumns: string[],
 ): string | undefined {
   const names = ftsTriggerNames(table);
-  const stored = new Map(
-    handle
-      .prepare<{ name: string; sql: string }>(
-        `SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND name IN (?, ?, ?)`,
-      )
-      .all(...names)
-      .map((trigger) => [trigger.name, trigger.sql]),
-  );
+  const stored = storedFtsTriggers(handle, table);
   if (ftsPending(handle, table)) {
     const present = names.filter((name) => stored.has(name));
     return present.length > 0
@@ -949,14 +942,29 @@ function settleFtsTriggers(handle: SqliteHandle, table: string, ftsColumns: stri
   }, 'immediate');
 }
 
+/** `table`'s FTS sync triggers present in the store, each name to the SQL `sqlite_schema` stores. */
+function storedFtsTriggers(handle: SqliteHandle, table: string): Map<string, string> {
+  return new Map(
+    handle
+      .prepare<{ name: string; sql: string }>(
+        `SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND name IN (?, ?, ?)`,
+      )
+      .all(...ftsTriggerNames(table))
+      .map((trigger) => [trigger.name, trigger.sql]),
+  );
+}
+
 /**
- * Build a pending FTS index from every row of `table` with FTS5's `'rebuild'`,
- * then create its sync triggers; does nothing to an index that is not pending.
- * Runs inside the caller's write transaction, a sync's state write, so no open
- * pays for it: its cost is linear in rows, all of it under the write lock.
+ * Build `table`'s FTS index from every row with FTS5's `'rebuild'`, then create
+ * its sync triggers, when the index is pending or a trigger is missing: a table
+ * emptied while its index was pending no longer reads as pending but still has
+ * no triggers, and the rows written after this commit would go unindexed. Does
+ * nothing to an index that is not pending under all three triggers. Runs inside
+ * the caller's write transaction, a sync's state write, so no open pays for it:
+ * its cost is linear in rows, all of it under the write lock.
  */
 function buildPendingFtsIndex(handle: SqliteHandle, table: string, ftsColumns: string[]): void {
-  if (!ftsPending(handle, table)) return;
+  if (storedFtsTriggers(handle, table).size === 3 && !ftsPending(handle, table)) return;
   handle.prepare(`INSERT INTO ${table}_fts(${table}_fts) VALUES ('rebuild')`).run();
   handle.exec(buildFtsTriggerSql(table, ftsColumns));
 }
