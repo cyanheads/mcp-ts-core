@@ -353,7 +353,7 @@ Patterns are tested against both the error `message` and `name`, case-insensitiv
 
 ### Provider-Specific Patterns
 
-Checked before common patterns. Cover: Cloudflare D1/KV/R2 binding failures, AWS exception names, HTTP status codes, DB connection/constraint errors, Supabase JWT/RLS, OpenRouter/LLM quota errors, and low-level network errors. The Cloudflare rows are anchored on the format the Workers runtime builds (`^` marks the start of the message), so a message that only quotes one of these texts keeps its code.
+Checked before common patterns. Cover: Cloudflare D1/KV/R2 binding failures, AWS exception names, HTTP status codes, DB connection/constraint errors, Supabase JWT/RLS, OpenRouter/LLM quota errors, and low-level network errors. Every row matches case-insensitively except the Cloudflare rows, which are anchored on the format the Workers runtime builds (`^` marks the start of the message) and match its casing only, so a message that only quotes one of these texts, or changes its case, keeps its code.
 
 | Pattern | Mapped Code |
 |:--------|:------------|
