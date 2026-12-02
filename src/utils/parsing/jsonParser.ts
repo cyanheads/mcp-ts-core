@@ -149,8 +149,9 @@ export class JsonParser {
       });
     }
 
+    // Loaded before the `try`: a missing peer's ConfigurationError is not a parse failure.
+    const { parse: parsePartialJson } = await getPartialJson();
     try {
-      const { parse: parsePartialJson } = await getPartialJson();
       return parsePartialJson(stringToParse, allowPartial) as T;
     } catch (e: unknown) {
       const error = e instanceof Error ? e : new Error(String(e));

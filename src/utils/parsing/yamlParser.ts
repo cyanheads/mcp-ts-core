@@ -97,8 +97,9 @@ export class YamlParser {
       });
     }
 
+    // Loaded before the `try`: a missing peer's ConfigurationError is not a parse failure.
+    const yaml = await getYaml();
     try {
-      const yaml = await getYaml();
       // js-yaml v5 removed DEFAULT_SCHEMA and defaults load() to the stricter 1.2
       // CORE_SCHEMA; YAML11_SCHEMA preserves the prior 1.1 load semantics
       // (yes/no/on/off → boolean, !!timestamp → Date) that LLM YAML output relies on.

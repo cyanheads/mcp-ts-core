@@ -4,7 +4,7 @@
  * Leverages the existing yamlParser for parsing extracted YAML content.
  * @module src/utils/parsing/frontmatterParser
  */
-import { McpError, validationError } from '@/types-global/errors.js';
+import { JsonRpcErrorCode, McpError, validationError } from '@/types-global/errors.js';
 import { logger } from '@/utils/internal/logger.js';
 import {
   type RequestContext,
@@ -144,6 +144,7 @@ export class FrontmatterParser {
    * @param budget - Optional UTF-8 byte budget for the input. Unbounded when omitted.
    * @returns A {@link FrontmatterResult} with `frontmatter`, `content`, and `hasFrontmatter`.
    * @throws {McpError} With code `ValidationError` if the YAML content is present but malformed.
+   * @throws {McpError} With code `ConfigurationError` if the optional peer `js-yaml` is not installed.
    * @example
    * ```typescript
    * import { frontmatterParser } from './frontmatterParser.js';
@@ -230,6 +231,8 @@ export class FrontmatterParser {
         hasFrontmatter: true,
       };
     } catch (e: unknown) {
+      // A missing `js-yaml` peer is a deployment fault, not malformed frontmatter.
+      if (e instanceof McpError && e.code === JsonRpcErrorCode.ConfigurationError) throw e;
       const error = e instanceof Error ? e : new Error(String(e));
       const errorLogContext =
         context ||

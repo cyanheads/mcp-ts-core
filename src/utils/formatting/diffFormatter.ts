@@ -135,6 +135,8 @@ export class DiffFormatter {
       ...options,
     };
 
+    // Loaded before the `try`: a missing peer's ConfigurationError is not a diff failure.
+    const Diff = await getDiff();
     try {
       logger.debug(
         'Generating diff',
@@ -145,8 +147,6 @@ export class DiffFormatter {
         }),
       );
 
-      // Generate diff using jsdiff library
-      const Diff = await getDiff();
       const patches = Diff.createPatch(
         opts.oldPath || 'a/file',
         oldText,
@@ -262,10 +262,11 @@ export class DiffFormatter {
       throw validationError('Both oldText and newText must be strings');
     }
 
+    // Loaded before the `try`, as in `diff`.
+    const DiffMod = await getDiff();
     try {
       logger.debug('Generating word-level diff', logContext);
 
-      const DiffMod = await getDiff();
       const changes = DiffMod.diffWords(oldText, newText);
 
       // Format word diff as inline changes
@@ -421,8 +422,9 @@ export class DiffFormatter {
         operation: 'DiffFormatter.getStats',
       });
 
+    // Loaded before the `try`, as in `diff`.
+    const DiffMod = await getDiff();
     try {
-      const DiffMod = await getDiff();
       const changes = DiffMod.diffLines(oldText, newText);
 
       const stats = changes.reduce(

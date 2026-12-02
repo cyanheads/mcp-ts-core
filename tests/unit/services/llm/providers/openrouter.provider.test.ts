@@ -191,6 +191,8 @@ describe('OpenRouter request boundary', () => {
 
     await expect(provider.chatCompletion(params, context)).rejects.toMatchObject({
       code: JsonRpcErrorCode.ConfigurationError,
+      message: 'Failed to construct OpenRouter client. Please check the configuration.',
+      cause: expect.objectContaining({ message: 'client construction failed' }),
     });
     expect(fetchMock.calls).toEqual([]);
     await expect(provider.chatCompletion(params, context)).resolves.toEqual(completion);

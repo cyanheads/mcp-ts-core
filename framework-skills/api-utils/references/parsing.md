@@ -40,7 +40,7 @@ const config = await yamlParser.parse<ServerConfig>(yamlString);
 |:-------|:----------|
 | `parse` | `<T = unknown>(xmlString, context?) -> Promise<T>` |
 
-Internal `XMLParser` instance constructed once with `{ processEntities: false, htmlEntities: false }` and cached. Entity refs pass through as-is.
+Internal `XMLParser` instance constructed once with `{ processEntities: false, htmlEntities: false }` and cached. Entity refs pass through as-is. Throws `ConfigurationError` if dep missing, `ValidationError` on empty/malformed input.
 
 ```ts
 const data = await xmlParser.parse<FeedResponse>(xmlString);
@@ -73,7 +73,7 @@ for (const row of result.data) { /* ... */ }
 |:-------|:----------|
 | `parse` | `<T = unknown>(jsonString, allowPartial?, context?) -> Promise<T>` |
 
-`allowPartial` defaults to `Allow.ALL`. Combine `Allow` flags with bitwise OR for fine-grained control over what partial constructs to accept.
+`allowPartial` defaults to `Allow.ALL`. Combine `Allow` flags with bitwise OR for fine-grained control over what partial constructs to accept. Throws `ConfigurationError` if dep missing, `ValidationError` on empty/malformed input.
 
 ### `Allow` flags
 
@@ -308,7 +308,7 @@ interface FrontmatterResult<T = unknown> {
 }
 ```
 
-Matches `--- ... ---` at the very start of the document. An empty `---\n---` block returns `frontmatter: {}` with `hasFrontmatter: true`. Delegates YAML parsing to `yamlParser`, so `<think>` blocks are also stripped from the YAML content.
+Matches `--- ... ---` at the very start of the document. An empty `---\n---` block returns `frontmatter: {}` with `hasFrontmatter: true`. Delegates YAML parsing to `yamlParser`, so `<think>` blocks are also stripped from the YAML content, and its errors pass through unchanged: `ConfigurationError` if `js-yaml` is missing, `ValidationError` on malformed YAML.
 
 ```ts
 const { frontmatter, content, hasFrontmatter } = await frontmatterParser.parse<SkillMeta>(markdown);

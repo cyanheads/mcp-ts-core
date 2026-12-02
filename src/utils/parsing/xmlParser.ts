@@ -8,7 +8,8 @@
  * Peer dependency: `fast-xml-parser` — install with `bun add fast-xml-parser`.
  * @module src/utils/parsing/xmlParser
  */
-import { configurationError, validationError } from '@/types-global/errors.js';
+import { validationError } from '@/types-global/errors.js';
+import { lazyImport } from '@/utils/internal/lazyImport.js';
 import { logger } from '@/utils/internal/logger.js';
 import {
   type RequestContext,
@@ -22,20 +23,15 @@ interface FxpModule {
   XMLParser: new (opts?: Record<string, unknown>) => { parse(data: string): unknown };
 }
 
-let _fxp: FxpModule | undefined;
 let _xmlParserInstance: { parse(data: string): unknown } | undefined;
 
+/** A non-literal specifier keeps TypeScript from resolving the optional peer statically. */
 const FXP_MODULE = 'fast-xml-parser';
 
-async function getFxp(): Promise<FxpModule> {
-  if (_fxp) return _fxp;
-  _fxp = await (import(FXP_MODULE) as Promise<FxpModule>).catch(() => {
-    throw configurationError(
-      'XML parsing needs the optional peer dependency "fast-xml-parser", which is not installed. Add it to the server\'s dependencies.',
-    );
-  });
-  return _fxp;
-}
+const getFxp = lazyImport(
+  () => import(FXP_MODULE) as Promise<FxpModule>,
+  'XML parsing needs the optional peer dependency "fast-xml-parser", which is not installed. Add it to the server\'s dependencies.',
+);
 
 /**
  * Utility class for parsing XML strings.
@@ -115,8 +111,9 @@ export class XmlParser {
       });
     }
 
+    // Loaded before the `try`: a missing peer's ConfigurationError is not a parse failure.
+    const fxp = await getFxp();
     try {
-      const fxp = await getFxp();
       _xmlParserInstance ??= new fxp.XMLParser({
         processEntities: false,
         htmlEntities: false,

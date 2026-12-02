@@ -89,7 +89,7 @@ Inline methods (`bold`, `italic`, `inlineCode`, `link`, `strikethrough`) do not 
 
 ## `diffFormatter`
 
-**Tier 3 peer:** `diff` (`bun add diff`). All methods are **async**.
+**Tier 3 peer:** `diff` (`bun add diff`). All methods are **async**. Every method throws `ConfigurationError` if `diff` is missing, and `InternalError` if the library itself fails.
 
 ### Types
 

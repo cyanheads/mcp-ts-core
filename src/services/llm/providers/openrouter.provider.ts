@@ -186,14 +186,18 @@ export class OpenRouterProvider implements ILlmProvider {
   /**
    * Returns the initialized `OpenAI` client, initializing it on first call.
    * Concurrent callers share a single initialization promise to avoid duplicate
-   * client construction.
+   * client construction. A failed initialization resets `clientInitPromise`, so
+   * the next call attempts it again.
    *
    * @returns The ready-to-use `OpenAI` client.
    * @throws {McpError} `ConfigurationError` if client initialization fails.
    */
   private async ensureClient(): Promise<OpenAI> {
     if (this.client) return this.client;
-    this.clientInitPromise ??= this.initClient();
+    this.clientInitPromise ??= this.initClient().catch((error: unknown) => {
+      this.clientInitPromise = undefined;
+      throw error;
+    });
     return await this.clientInitPromise;
   }
 
@@ -203,19 +207,14 @@ export class OpenRouterProvider implements ILlmProvider {
    * client with API key and optional site metadata headers, and stores the result
    * in `this.client`.
    *
-   * If initialization fails, `clientInitPromise` is reset so the next call to
-   * `ensureClient()` can attempt again.
-   *
    * @returns The newly constructed `OpenAI` client.
-   * @throws {McpError} `ConfigurationError` if the `openai` package is missing or
-   *   client construction throws.
+   * @throws {McpError} `ConfigurationError` carrying the loader's install hint if
+   *   the `openai` package is missing, or a generic one if client construction throws.
    */
   private async initClient(): Promise<OpenAI> {
-    const context = requestContextService.createRequestContext({
-      operation: 'OpenRouterProvider.initClient',
-    });
+    // Loaded before the construction `try`, so a missing peer keeps its install hint.
+    const OpenAIClass = await getOpenAI();
     try {
-      const OpenAIClass = await getOpenAI();
       const options: OpenRouterClientOptions = {
         apiKey: this.config.openrouterApiKey as string,
         siteUrl: this.config.openrouterAppUrl,
@@ -232,8 +231,10 @@ export class OpenRouterProvider implements ILlmProvider {
       });
       return this.client;
     } catch (e: unknown) {
-      this.clientInitPromise = undefined;
       const error = e instanceof Error ? e : new Error(String(e));
+      const context = requestContextService.createRequestContext({
+        operation: 'OpenRouterProvider.initClient',
+      });
       this.logger.error(
         'Failed to construct OpenRouter client',
         withExtra(context, { error: error.message }),
