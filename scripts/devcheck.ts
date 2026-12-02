@@ -750,39 +750,44 @@ const ALL_CHECKS: Check[] = [
     // is staged. `:(glob)` makes `**/` match zero or more directories, so each
     // shape is caught at the repository root too; under it `*` stops at `/`, so
     // the two name-prefix shapes carry a `/**` twin for the files inside a
-    // directory of that name (`secrets/`, `.env.d/`).
+    // directory of that name (`secrets/`, `.env.d/`). `icase` matches each shape
+    // in any letter case (`Secrets.json`, `.ENV`, `server.PEM`).
+    //
+    // The `exclude` pathspecs drop a path whatever shape matched it: source,
+    // test, snapshot, and doc files (`src/services/secret-store.ts`,
+    // `app.envFile.test.ts`), the `.env` templates anywhere, and GitHub's secret
+    // scanning config at the one path it reads. Excluding them in the same call
+    // keeps them out of the listing, so a failure names only the offenders.
     getCommand: () => {
       if (!isGitRepo()) return null; // no repo — `git ls-files` would exit 128, not a finding
+      const sensitive = [
+        '**/*.env*',
+        '**/*.env*/**',
+        '**/.npmrc',
+        '**/.netrc',
+        '**/credentials.json',
+        '**/*.pem',
+        '**/*.key',
+        '**/secret*',
+        '**/secret*/**',
+        '**/.htpasswd',
+      ];
+      const sourceExtensions = ['ts', 'mts', 'cts', 'tsx', 'js', 'mjs', 'cjs', 'jsx', 'md', 'snap'];
+      const envTemplates = ['.env.example', '.env.template', '.env.sample'];
       return [
         'git',
         'ls-files',
         '--cached',
         '--others',
         '--exclude-standard',
-        ':(glob)**/*.env*',
-        ':(glob)**/*.env*/**',
-        ':(glob)**/.npmrc',
-        ':(glob)**/.netrc',
-        ':(glob)**/credentials.json',
-        ':(glob)**/*.pem',
-        ':(glob)**/*.key',
-        ':(glob)**/secret*',
-        ':(glob)**/secret*/**',
-        ':(glob)**/.htpasswd',
+        ...sensitive.map((shape) => `:(glob,icase)${shape}`),
+        ...sourceExtensions.map((ext) => `:(exclude,glob,icase)**/*.${ext}`),
+        ...envTemplates.map((suffix) => `:(exclude,glob,icase)**/*${suffix}`),
+        ':(exclude,literal).github/secret_scanning.yml',
       ];
     },
-    // Success if output is empty OR only contains safe files: `.env` templates
-    // anywhere, and GitHub's secret scanning config at the one path it reads.
-    isSuccess: (result, _mode) => {
-      if (result.exitCode !== 0) return false;
-      const SAFE_SUFFIXES = ['.env.example', '.env.template', '.env.sample'];
-      const SAFE_PATHS = ['.github/secret_scanning.yml'];
-      const files = result.stdout.trim().split('\n').filter(Boolean);
-      const dangerous = files.filter(
-        (f) => !SAFE_PATHS.includes(f) && !SAFE_SUFFIXES.some((safe) => f.endsWith(safe)),
-      );
-      return dangerous.length === 0;
-    },
+    // Every path the command lists is an offender.
+    isSuccess: (result) => result.exitCode === 0 && result.stdout === '',
     tip: (c) =>
       `Add sensitive files to ${c.bold('.gitignore')}, and run ${c.bold('git rm --cached <file>')} for any already tracked.`,
   },

@@ -1,7 +1,7 @@
 /**
  * @fileoverview Tests devcheck's two git-backed scans against a git-initialized
  * scaffold: the TODOs/FIXMEs step (issues #588, #885) and the Tracked Secrets
- * step (issues #594, #629, #885). Both scan the working tree, untracked files
+ * step (issues #594, #629, #885, #900). Both scan the working tree, untracked files
  * included, so a file a change adds fails before it is ever staged; git's own
  * ignore rules and each step's pathspec excludes still apply, and staged-file
  * mode (`--husky-hook`) scans only the staged files.
@@ -101,6 +101,11 @@ function runStep(cwd: string, step: string, ...flags: string[]): { code: number;
 /** The step's summary row, isolated from the `--only` skip notices that also name it. */
 function summaryRow(out: string, step: string): string {
   return out.split('\n').find((line) => line.startsWith(step)) ?? '';
+}
+
+/** The output lines the summary prints under a failed step (`   | <line>`), in order. */
+function listedLines(out: string): string[] {
+  return out.split('\n').flatMap((line) => /^\s+\| (.+)$/.exec(line)?.slice(1) ?? []);
 }
 
 describe('devcheck TODOs/FIXMEs step (#588, #885)', { timeout: 20_000 }, () => {
@@ -297,7 +302,7 @@ describe('devcheck TODOs/FIXMEs step (#588, #885)', { timeout: 20_000 }, () => {
   });
 });
 
-describe('devcheck Tracked Secrets step (#594, #629, #885)', { timeout: 20_000 }, () => {
+describe('devcheck Tracked Secrets step (#594, #629, #885, #900)', { timeout: 20_000 }, () => {
   const STEP = 'Tracked Secrets';
   let dir: string;
 
@@ -359,9 +364,11 @@ describe('devcheck Tracked Secrets step (#594, #629, #885)', { timeout: 20_000 }
     'server.pem',
     'server.key',
     'secrets.json',
+    'secret.yaml',
     '.htpasswd',
     '.env',
     '.env.local',
+    'prod.env',
   ];
 
   // Each name at the repository root and in a subdirectory, then files inside
@@ -380,16 +387,22 @@ describe('devcheck Tracked Secrets step (#594, #629, #885)', { timeout: 20_000 }
     expect(out).toContain(file);
   });
 
-  it.each(['server.key', '.npmrc', 'config/credentials.json', 'secrets/prod.json'])(
-    'fails an untracked %s that no ignore rule covers, before it is ever added (#885)',
-    (file) => {
-      write(dir, { [file]: 'token=abc\n' });
-      const { code, out } = runStep(dir, STEP);
-      expect(code).toBe(1);
-      expect(summaryRow(out, STEP)).toContain('FAILED');
-      expect(out).toContain(file);
-    },
-  );
+  it.each([
+    'server.key',
+    'server.pem',
+    '.npmrc',
+    '.htpasswd',
+    'credentials.json',
+    'config/credentials.json',
+    'config/secret_scanning.yml',
+    'secrets/prod.json',
+  ])('fails an untracked %s that no ignore rule covers, before it is ever added (#885)', (file) => {
+    write(dir, { [file]: 'token=abc\n' });
+    const { code, out } = runStep(dir, STEP);
+    expect(code).toBe(1);
+    expect(summaryRow(out, STEP)).toContain('FAILED');
+    expect(out).toContain(file);
+  });
 
   it('passes untracked secret-shaped files that ignore rules cover, and untracked .env templates', () => {
     track(dir, { '.gitignore': '.env*\n!.env.example\nignored/\n' });
@@ -400,10 +413,58 @@ describe('devcheck Tracked Secrets step (#594, #629, #885)', { timeout: 20_000 }
       'config/.env.local': 'ACME_API_KEY=abc\n',
       'ignored/deep/credentials.json': '{"token":"abc"}\n',
       'server.key': 'token=abc\n',
+      '.github/secret_scanning.yml': 'paths-ignore: []\n',
       ...ENV_TEMPLATES,
     });
     const { code, out } = runStep(dir, STEP);
     expect(summaryRow(out, STEP)).toContain('PASSED');
     expect(code).toBe(0);
+  });
+
+  it.each([
+    'src/services/secret-store.ts',
+    'src/secret-store/index.ts',
+    'src/config.env.ts',
+    'tests/unit/app.envFile.test.ts',
+    'src/ui/secret-field.tsx',
+    'src/ui/SecretField.tsx',
+    'lib/secret.mjs',
+    'lib/secret.cjs',
+    'lib/secret.mts',
+    'lib/secret.cts',
+    'src/ui/secret-field.jsx',
+    'tests/unit/__snapshots__/secret-store.test.ts.snap',
+    'docs/secrets.md',
+  ])(
+    'passes a tracked %s: source, tests, snapshots, and docs are never secret files (#900)',
+    (file) => {
+      track(dir, { ...ENV_TEMPLATES, [file]: 'export const loadSecret = () => undefined;\n' });
+      const { code, out } = runStep(dir, STEP);
+      expect(summaryRow(out, STEP)).toContain('PASSED');
+      expect(code).toBe(0);
+    },
+  );
+
+  it.each(['Secrets.json', 'config/SECRET.yaml', '.ENV', 'Credentials.json', 'server.PEM'])(
+    'fails a tracked %s: the shapes match in any letter case (#900)',
+    (file) => {
+      track(dir, { ...ENV_TEMPLATES, [file]: 'token=abc\n' });
+      const { code, out } = runStep(dir, STEP);
+      expect(code).toBe(1);
+      expect(summaryRow(out, STEP)).toContain('FAILED');
+      expect(listedLines(out)).toEqual([file]);
+    },
+  );
+
+  it('lists only the offenders, never a template or a source file beside them (#900)', () => {
+    track(dir, {
+      '.env.local': 'ACME_API_KEY=abc\n',
+      '.env.example': 'ACME_API_KEY=\n',
+      'src/services/secret-store.ts': 'export const loadSecret = () => undefined;\n',
+    });
+    const { code, out } = runStep(dir, STEP);
+    expect(code).toBe(1);
+    expect(summaryRow(out, STEP)).toContain('FAILED');
+    expect(listedLines(out)).toEqual(['.env.local']);
   });
 });
