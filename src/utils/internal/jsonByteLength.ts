@@ -47,7 +47,7 @@ const bigintValueOf = BigInt.prototype.valueOf;
 /**
  * The UTF-8 byte length of `JSON.stringify(value)`, without building the
  * string. `toJSON` methods, getters, and proxy traps run as `JSON.stringify`
- * runs them, plus one read it never makes: `Symbol.toStringTag` on every
+ * runs them, plus reads it never makes: `Symbol.toStringTag`, twice on every
  * non-array object. A tag getter or proxy `get` trap with side effects, or one
  * that answers differently per call, can make the count differ from the
  * length of the string `JSON.stringify` returns.
