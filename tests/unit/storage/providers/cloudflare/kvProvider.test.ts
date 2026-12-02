@@ -71,6 +71,7 @@ describe('KvProvider', () => {
     });
 
     it.each([
+      ['KV GET failed: 500 Internal Server Error', JsonRpcErrorCode.ServiceUnavailable, true],
       ['KV GET failed: 503 Service Unavailable', JsonRpcErrorCode.ServiceUnavailable, true],
       ['KV GET failed: 429 Too Many Requests', JsonRpcErrorCode.RateLimited, true],
       [

@@ -34,6 +34,9 @@ const GET_MANY_CHUNK_SIZE = D1_MAX_BOUND_PARAMETERS - 2;
 /** The largest code point: nothing sorts between a string ending in it and that string's successor. */
 const MAX_CODE_POINT = 0x10ffff;
 
+/** A character that continues a SQL identifier, so the table a message names is a longer one. */
+const IDENTIFIER_CHAR = /[A-Za-z0-9_]/;
+
 /**
  * The least string above every string that starts with `prefix`, in the order
  * D1 compares TEXT (bytewise UTF-8, which is code point order): the prefix with
@@ -70,8 +73,9 @@ function prefixUpperBound(prefix: string): string | undefined {
  * - Cursor-based pagination with tenant-bound security
  * - Strong consistency (vs KV's eventual consistency)
  *
- * Schema Requirements (create the table before the first call; the primary key
- * is the index every lookup and `list` range uses):
+ * Schema Requirements (create the table before the first call, which otherwise
+ * rejects `ConfigurationError` naming it; the primary key is the index every
+ * lookup and `list` range uses):
  * ```sql
  * CREATE TABLE IF NOT EXISTS kv_store (
  *   tenant_id  TEXT NOT NULL,
@@ -115,6 +119,33 @@ export class D1Provider implements IStorageProvider {
   }
 
   /**
+   * Runs one D1 call. D1 rejects every statement against an absent table with
+   * `D1_ERROR: no such table: <name>: SQLITE_ERROR`, which the global classifier
+   * files as `NotFound`, readable as a missing key; this provider's own table
+   * becomes a `ConfigurationError` naming it. Any other rejection — another
+   * table, one whose name continues this one's — is rethrown unchanged.
+   */
+  private async execute<T>(call: () => Promise<T>): Promise<T> {
+    try {
+      return await call();
+    } catch (error: unknown) {
+      const missingTable = `D1_ERROR: no such table: ${this.tableName}`;
+      if (
+        error instanceof Error &&
+        error.message.startsWith(missingTable) &&
+        !IDENTIFIER_CHAR.test(error.message.charAt(missingTable.length))
+      ) {
+        throw configurationError(
+          `D1 table ${this.tableName} does not exist. Create it with the D1Provider schema before the first storage call.`,
+          { tableName: this.tableName },
+          { cause: error },
+        );
+      }
+      throw error;
+    }
+  }
+
+  /**
    * Helper to get current timestamp in milliseconds.
    */
   private getNow(): number {
@@ -144,10 +175,12 @@ export class D1Provider implements IStorageProvider {
           )
           .bind(tenantId, key);
 
-        const result = await stmt.first<{
-          value: string;
-          expires_at: number | null;
-        }>();
+        const result = await this.execute(() =>
+          stmt.first<{
+            value: string;
+            expires_at: number | null;
+          }>(),
+        );
 
         if (!result) {
           logger.debug(`[D1Provider] Key not found: ${key}`, context);
@@ -210,7 +243,7 @@ export class D1Provider implements IStorageProvider {
           )
           .bind(tenantId, key, serializedValue, expiresAt);
 
-        await stmt.run();
+        await this.execute(() => stmt.run());
         logger.debug(`[D1Provider] Successfully set key: ${key}`, context);
       },
       {
@@ -234,7 +267,7 @@ export class D1Provider implements IStorageProvider {
           .prepare(`DELETE FROM ${this.tableName} WHERE tenant_id = ? AND key = ?`)
           .bind(tenantId, key);
 
-        const result = await stmt.run();
+        const result = await this.execute(() => stmt.run());
 
         // D1's meta.changes indicates number of rows affected
         const deleted = (result.meta?.changes ?? 0) > 0;
@@ -310,15 +343,15 @@ export class D1Provider implements IStorageProvider {
         conditions.push('(expires_at IS NULL OR expires_at > ?)');
         params.push(this.getNow(), limit + 1);
 
-        const result = await this.db
+        const stmt = this.db
           .prepare(
             `SELECT key FROM ${this.tableName}
              WHERE ${conditions.join(' AND ')}
              ORDER BY key
              LIMIT ?`,
           )
-          .bind(...params)
-          .all<{ key: string }>();
+          .bind(...params);
+        const result = await this.execute(() => stmt.all<{ key: string }>());
         const rows = result.results ?? [];
 
         // Check if there are more results (for pagination)
@@ -385,11 +418,13 @@ export class D1Provider implements IStorageProvider {
             .bind(tenantId, ...chunk, now),
         );
 
-        const chunkResults = await this.db.batch<{
-          key: string;
-          value: string;
-          expires_at: number | null;
-        }>(statements);
+        const chunkResults = await this.execute(() =>
+          this.db.batch<{
+            key: string;
+            value: string;
+            expires_at: number | null;
+          }>(statements),
+        );
 
         const results = new Map<string, T>();
         const rows = chunkResults.flatMap((result) => result.results ?? []);
@@ -456,7 +491,7 @@ export class D1Provider implements IStorageProvider {
         });
 
         // Execute as a single transaction
-        await this.db.batch(statements);
+        await this.execute(() => this.db.batch(statements));
 
         logger.debug(`[D1Provider] Successfully set ${entries.size} keys in batch`, context);
       },
@@ -490,7 +525,7 @@ export class D1Provider implements IStorageProvider {
         );
 
         // Execute as a single transaction
-        const results = await this.db.batch(statements);
+        const results = await this.execute(() => this.db.batch(statements));
 
         // Count how many rows were actually deleted
         const deletedCount = results.reduce(
@@ -524,7 +559,7 @@ export class D1Provider implements IStorageProvider {
           .prepare(`DELETE FROM ${this.tableName} WHERE tenant_id = ?`)
           .bind(tenantId);
 
-        const result = await stmt.run();
+        const result = await this.execute(() => stmt.run());
         const deletedCount = result.meta?.changes ?? 0;
 
         logger.info(`[D1Provider] Cleared ${deletedCount} keys for tenant: ${tenantId}`, context);

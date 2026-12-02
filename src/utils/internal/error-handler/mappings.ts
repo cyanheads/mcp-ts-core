@@ -194,6 +194,29 @@ export const COMPILED_ERROR_PATTERNS: ReadonlyArray<Readonly<CompiledErrorMappin
  * @private — only consumed via COMPILED_PROVIDER_PATTERNS
  */
 const PROVIDER_ERROR_PATTERNS: ReadonlyArray<Readonly<BaseErrorMapping>> = [
+  /**
+   * Cloudflare Workers bindings, anchored on the formats the runtime builds so a
+   * message that merely quotes one keeps its code: D1's `D1_ERROR: <text>` for
+   * the failures Cloudflare says to retry (`Network connection lost.` is also
+   * workerd's text for any dropped fetch, socket, or RPC), KV's
+   * `KV <METHOD> failed: <status> <text>`, and R2's `<method>: <text> (<code>)`
+   * for codes 10001 (InternalError) and 10043 (ServiceUnavailable). The R2 code
+   * may be followed by the attempt count `withRetry` appends when it gives up.
+   * Each matches the runtime's casing only: `(?-i:…)` undoes the `i` that
+   * {@link getCompiledPattern} adds to every pattern.
+   */
+  {
+    pattern:
+      /^(?-i:(?:D1_ERROR: )?Network connection lost\.|D1_ERROR: (?:D1 DB reset because its code was updated|Internal error while starting up D1 DB storage caused object to be reset|Internal error in D1 DB storage caused object to be reset|Replica disconnected from primary|Cannot resolve D1 DB due to transient issue on remote node)\.)/,
+    errorCode: JsonRpcErrorCode.ServiceUnavailable,
+  },
+  { pattern: /^(?-i:D1_ERROR: D1 DB is overloaded\.)/, errorCode: JsonRpcErrorCode.RateLimited },
+  { pattern: /^(?-i:KV [A-Z_]+ failed: 5\d\d\b)/, errorCode: JsonRpcErrorCode.ServiceUnavailable },
+  {
+    pattern: /^(?-i:[a-z][A-Za-z]*: .* \((?:10001|10043)\)(?: \(failed after \d+ attempts?\))?)$/,
+    errorCode: JsonRpcErrorCode.ServiceUnavailable,
+  },
+
   // AWS Service Errors
   {
     pattern: /ThrottlingException|TooManyRequestsException/i,
@@ -271,7 +294,7 @@ const PROVIDER_ERROR_PATTERNS: ReadonlyArray<Readonly<BaseErrorMapping>> = [
  * because provider patterns are more specific (e.g. `status code 429` is more precise than
  * the generic `rate limit` common pattern).
  *
- * Covers: AWS service errors, HTTP status codes (401/403/404/409/429/5xx),
+ * Covers: Cloudflare D1/KV/R2 binding failures, AWS service errors, HTTP status codes (401/403/404/409/429/5xx),
  * database connection/constraint errors, Supabase JWT/RLS, OpenRouter/LLM quota errors,
  * and low-level network errors (ECONNREFUSED, ECONNRESET, ENOTFOUND, ETIMEDOUT).
  */

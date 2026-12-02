@@ -15,6 +15,7 @@ import { env } from 'cloudflare:workers';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { StorageService } from '@/storage/core/StorageService.js';
 import { D1Provider } from '@/storage/providers/cloudflare/d1Provider.js';
+import { JsonRpcErrorCode } from '@/types-global/errors.js';
 import worker from '../fixtures/worker-runtime.fixture.js';
 import { jsonrpc, MCP_HEADERS, parseSseDataFrames } from './wire-helpers.js';
 
@@ -272,5 +273,34 @@ describe('D1Provider.list prefix matching on real D1', () => {
     const loneSurrogate = await provider.list(tenant, 's\uD800', context);
     expect(loneSurrogate.keys).toHaveLength(2);
     expect(loneSurrogate.keys.filter((key) => key.endsWith('t'))).toHaveLength(1);
+  });
+});
+
+/**
+ * A database that never received the provider's table: real D1 rejects each
+ * statement and batch with `D1_ERROR: no such table: <name>`, which the
+ * provider reports as a ConfigurationError naming the table to create.
+ */
+describe('D1Provider on a database without its table', () => {
+  const provider = new D1Provider(env.DB, 'kv_unmigrated');
+  const context = {
+    tenantId: 'd1-unmigrated',
+    requestId: 'd1-unmigrated',
+    timestamp: '2026-12-02T00:00:00Z',
+  };
+  const missingTable = {
+    code: JsonRpcErrorCode.ConfigurationError,
+    data: { tableName: 'kv_unmigrated' },
+  };
+
+  it('rejects get, list, set, and getMany with ConfigurationError naming the table', async () => {
+    await expect(provider.get('d1-unmigrated', 'k', context)).rejects.toMatchObject(missingTable);
+    await expect(provider.list('d1-unmigrated', '', context)).rejects.toMatchObject(missingTable);
+    await expect(provider.set('d1-unmigrated', 'k', 1, context)).rejects.toMatchObject(
+      missingTable,
+    );
+    await expect(provider.getMany('d1-unmigrated', ['k'], context)).rejects.toMatchObject(
+      missingTable,
+    );
   });
 });

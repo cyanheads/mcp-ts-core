@@ -4,7 +4,7 @@ description: >
   McpError constructor, JsonRpcErrorCode reference, and error handling patterns for `@cyanheads/mcp-ts-core`. Use when looking up error codes, understanding where errors should be thrown vs. caught, or using ErrorHandler.tryCatch in services.
 metadata:
   author: cyanheads
-  version: "1.30"
+  version: "1.31"
   audience: external
   type: reference
 ---
@@ -309,7 +309,7 @@ The framework applies these steps in order — first match wins:
 3. **SDK transport-closed rejection** — an `SdkError` carrying `SdkErrorCode.ConnectionClosed` → `RequestCancelled`. The SDK rejects every in-flight request when the transport closes, which is what a client disconnect looks like from inside a handler. Matched on the code, not the message: one of its wordings says "aborted" and would otherwise be caught by the generic abort pattern in step 7 and read as a `Timeout`. Still the rule for a throw raised where no request signal is in scope — a service, an outbound leg, a background task.
 4. **Engine resource limit** — a `RangeError` whose **whole** message is one the engine raises when it runs out of a resource → `InternalError`: `Maximum call stack size exceeded` (JavaScriptCore adds a trailing period) and the maximum string size (V8 `Invalid string length`, JavaScriptCore `Out of memory`). A handler that recurses without bound names nothing a caller can change, so it is a server fault. Every other `RangeError` — `new Array(-1)`, `(1).toFixed(101)`, an invalid date, `1n / 0n`, or one whose message merely contains a limit text — continues to step 5.
 5. **JS constructor name** — matched against a fixed table (e.g. `ZodError` → `ValidationError`, `SyntaxError` → `ValidationError`). Note: `TypeError` is intentionally excluded — runtime TypeErrors are programmer errors, not validation failures.
-6. **Provider-specific patterns** — HTTP status codes, AWS exception names, Supabase, OpenRouter. Checked before common patterns because they are more specific (e.g. `status code 429` beats the generic `rate limit` pattern).
+6. **Provider-specific patterns** — Cloudflare D1/KV/R2 binding failures, HTTP status codes, AWS exception names, Supabase, OpenRouter. Checked before common patterns because they are more specific (e.g. `status code 429` beats the generic `rate limit` pattern).
 7. **Common message/name patterns** — broad keyword patterns covering auth, not-found, validation, etc. First match wins; order matters.
 8. **`AbortError` name** — `error.name === 'AbortError'` → `Timeout`.
 9. **Fallback** — `InternalError`.
@@ -353,10 +353,14 @@ Patterns are tested against both the error `message` and `name`, case-insensitiv
 
 ### Provider-Specific Patterns
 
-Checked before common patterns. Cover: AWS exception names, HTTP status codes, DB connection/constraint errors, Supabase JWT/RLS, OpenRouter/LLM quota errors, and low-level network errors.
+Checked before common patterns. Cover: Cloudflare D1/KV/R2 binding failures, AWS exception names, HTTP status codes, DB connection/constraint errors, Supabase JWT/RLS, OpenRouter/LLM quota errors, and low-level network errors. The Cloudflare rows are anchored on the format the Workers runtime builds (`^` marks the start of the message), so a message that only quotes one of these texts keeps its code.
 
 | Pattern | Mapped Code |
 |:--------|:------------|
+| `^(D1_ERROR: )?Network connection lost.`, or `^D1_ERROR: ` followed by a reset, startup, storage, replica, or resolve error Cloudflare says to retry | `ServiceUnavailable` |
+| `^D1_ERROR: D1 DB is overloaded.` | `RateLimited` |
+| `^KV <METHOD> failed: 5xx` | `ServiceUnavailable` |
+| R2's `^<method>: <text> (10001)` or `(10043)` ending the message, or followed only by `withRetry`'s `(failed after N attempts)` | `ServiceUnavailable` |
 | `ThrottlingException\|TooManyRequestsException` | `RateLimited` |
 | `AccessDenied\|UnauthorizedOperation` | `Forbidden` |
 | `ResourceNotFoundException` | `NotFound` |
@@ -377,6 +381,8 @@ Checked before common patterns. Cover: AWS exception names, HTTP status codes, D
 | `context_length_exceeded` | `ValidationError` |
 | `ENOTFOUND\|DNS` | `ServiceUnavailable` |
 | `ECONNRESET\|connection reset` | `ServiceUnavailable` |
+
+`D1_ERROR: no such table: …` has no provider row and reaches the common `no such` pattern (`NotFound`). The `cloudflare-d1` storage provider reports its own missing table itself, as `ConfigurationError` with the table in its message and `data.tableName` (`api-workers` § D1 schema setup).
 
 ---
 

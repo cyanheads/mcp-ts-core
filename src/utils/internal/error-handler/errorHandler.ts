@@ -154,7 +154,7 @@ export class ErrorHandler {
    * 3. Engine resource-limit `RangeError`s — a whole message in `ENGINE_RESOURCE_LIMIT_MESSAGES`
    *    (stack overflow, maximum string size) maps to `InternalError` (#482).
    * 4. Standard JS error constructor names via `ERROR_TYPE_MAPPINGS` (e.g. `SyntaxError` → `ValidationError`).
-   * 5. Provider-specific patterns (AWS, HTTP status codes, Supabase, OpenRouter) — checked before common patterns for specificity.
+   * 5. Provider-specific patterns (Cloudflare D1/KV/R2 bindings, AWS, HTTP status codes, Supabase, OpenRouter) — checked before common patterns for specificity.
    * 6. Common message/name patterns (auth, not-found, rate-limit, etc.).
    * 7. `AbortError` name — mapped to `Timeout`.
    * 8. Falls back to `JsonRpcErrorCode.InternalError`.

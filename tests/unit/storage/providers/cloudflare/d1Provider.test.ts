@@ -665,4 +665,100 @@ describe('D1Provider', () => {
       await expect(d1Provider.clear('tenant-1', context)).rejects.toThrow(McpError);
     });
   });
+
+  /**
+   * D1 rejects every statement against an absent table with
+   * `D1_ERROR: no such table: <name>: SQLITE_ERROR` (`first`, `run`, `all`, and
+   * `batch` alike). The provider reports its own table that way as a
+   * ConfigurationError naming it; any other `no such table` keeps the global
+   * classification.
+   */
+  describe('a missing table', () => {
+    const missingTable = (table: string) =>
+      new Error(`D1_ERROR: no such table: ${table}: SQLITE_ERROR`);
+
+    /** A D1 binding whose every statement and batch rejects with `error`. */
+    const rejectingD1 = (error: Error) => {
+      const db = createMockD1Database();
+      const stmt = db.prepare().bind();
+      stmt.first.mockRejectedValue(error);
+      stmt.run.mockRejectedValue(error);
+      stmt.all.mockRejectedValue(error);
+      db.batch.mockRejectedValue(error);
+      return db;
+    };
+
+    /** Every error reachable through `cause`, nearest first. */
+    const causesOf = (error: unknown): unknown[] => {
+      const causes: unknown[] = [];
+      for (let cause = (error as Error).cause; cause; cause = (cause as Error).cause) {
+        causes.push(cause);
+      }
+      return causes;
+    };
+
+    const calls: Record<string, (provider: D1Provider) => Promise<unknown>> = {
+      get: (provider) => provider.get('tenant-1', 'k', context),
+      set: (provider) => provider.set('tenant-1', 'k', 1, context),
+      delete: (provider) => provider.delete('tenant-1', 'k', context),
+      clear: (provider) => provider.clear('tenant-1', context),
+      list: (provider) => provider.list('tenant-1', '', context),
+      getMany: (provider) => provider.getMany('tenant-1', ['k'], context),
+      setMany: (provider) => provider.setMany('tenant-1', new Map([['k', 1]]), context),
+      deleteMany: (provider) => provider.deleteMany('tenant-1', ['k'], context),
+    };
+
+    it.each(Object.entries(calls))(
+      '%s rejects ConfigurationError naming the table, the D1 error on its cause chain',
+      async (_method, call) => {
+        const d1Error = missingTable('kv_store');
+
+        const error = await call(new D1Provider(rejectingD1(d1Error) as any)).catch(
+          (e: unknown) => e,
+        );
+
+        expect(error).toMatchObject({
+          code: JsonRpcErrorCode.ConfigurationError,
+          message:
+            'D1 table kv_store does not exist. Create it with the D1Provider schema before the first storage call.',
+          data: { tableName: 'kv_store' },
+        });
+        expect(causesOf(error)).toContain(d1Error);
+      },
+    );
+
+    it.each([
+      ['a custom table name', 'app_kv', 'D1_ERROR: no such table: app_kv: SQLITE_ERROR'],
+      ['a message that ends at the table name', 'kv_store', 'D1_ERROR: no such table: kv_store'],
+    ])('reports %s as ConfigurationError', async (_label, tableName, message) => {
+      const provider = new D1Provider(rejectingD1(new Error(message)) as any, tableName);
+
+      await expect(provider.get('tenant-1', 'k', context)).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ConfigurationError,
+        data: { tableName },
+      });
+    });
+
+    it.each([
+      ['a longer table name', 'kv_store', 'D1_ERROR: no such table: kv_store2: SQLITE_ERROR'],
+      [
+        'a table name the provider’s continues with _',
+        'kv_store',
+        'D1_ERROR: no such table: kv_store_extra: SQLITE_ERROR',
+      ],
+      ['another table', 'kv_store', 'D1_ERROR: no such table: users: SQLITE_ERROR'],
+      [
+        'the default table, from a provider for another',
+        'app_kv',
+        'D1_ERROR: no such table: kv_store: SQLITE_ERROR',
+      ],
+      ['the message without the D1_ERROR: prefix', 'kv_store', 'no such table: kv_store'],
+    ])('keeps %s NotFound', async (_label, tableName, message) => {
+      const provider = new D1Provider(rejectingD1(new Error(message)) as any, tableName);
+
+      await expect(provider.get('tenant-1', 'k', context)).rejects.toMatchObject({
+        code: JsonRpcErrorCode.NotFound,
+      });
+    });
+  });
 });
