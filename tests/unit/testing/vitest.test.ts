@@ -72,6 +72,19 @@ mcpTest('fetchMock fixture installs a strict upstream HTTP fake', async ({ fetch
   expect(fetchMock.calls).toHaveLength(1);
 });
 
+mcpTest('fetchMock fixture records a request no route matched', async ({ fetchMock }) => {
+  /** Fetches before it validates and swallows the rejection: the bug a zero-request assertion catches. */
+  const loadItem = async (id: string) => {
+    await fetch(`https://api.example.test/items/${id}`).catch(() => undefined);
+    if (!/^\d+$/.test(id)) throw new Error('id must be numeric');
+  };
+
+  await expect(loadItem('abc')).rejects.toThrow('id must be numeric');
+  expect(fetchMock.calls.map(({ request, route }) => [request.url, route])).toStrictEqual([
+    ['https://api.example.test/items/abc', undefined],
+  ]);
+});
+
 // Fixture teardown runs before `onTestFinished` callbacks, so the callback sees
 // what every later test in the run will see.
 const realFetch = globalThis.fetch;

@@ -8,7 +8,12 @@ import vm from 'node:vm';
 import { afterEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { tool } from '@/mcp-server/tools/utils/toolDefinition.js';
-import { createFetchMock, createMockSession, runToolContract } from '@/testing/index.js';
+import {
+  createFetchMock,
+  createMockSession,
+  type FetchMockRoute,
+  runToolContract,
+} from '@/testing/index.js';
 import { JsonRpcErrorCode, McpError } from '@/types-global/errors.js';
 import { fetchWithTimeout } from '@/utils/network/fetchWithTimeout.js';
 import { httpErrorFromResponse } from '@/utils/network/httpError.js';
@@ -56,7 +61,7 @@ describe('createFetchMock', () => {
     await expect(second.json()).resolves.toEqual({ id: '42' });
     expect(harness.calls).toHaveLength(2);
     expect(harness.calls[0]?.request.method).toBe('GET');
-    expect(harness.calls[0]?.route.method).toBe('get');
+    expect(harness.calls[0]?.route?.method).toBe('get');
   });
 
   it('supports regex and predicate routes, once semantics, and dynamic responders', async () => {
@@ -84,15 +89,20 @@ describe('createFetchMock', () => {
     await expect(response.json()).resolves.toEqual({ body: { name: 'example' } });
   });
 
-  it('uses an explicit fallback for unmatched requests', async () => {
+  it('uses an explicit fallback for unmatched requests and records them with no route', async () => {
     const harness = createFetchMock([], {
-      onUnhandled: (request) => new Response(`fallback:${request.method}`),
+      onUnhandled: async (request) =>
+        new Response(`fallback:${request.method}:${await request.text()}`),
     });
 
     await expect(
-      harness.fetch('https://api.example.test/miss').then((r) => r.text()),
-    ).resolves.toBe('fallback:GET');
-    expect(harness.calls).toHaveLength(0);
+      harness
+        .fetch('https://api.example.test/miss', { method: 'POST', body: 'payload' })
+        .then((r) => r.text()),
+    ).resolves.toBe('fallback:POST:payload');
+    expect(harness.calls.map(({ route }) => route)).toStrictEqual([undefined]);
+    // The entry is a clone taken before the fallback read the body.
+    await expect(harness.calls[0]?.request.text()).resolves.toBe('payload');
   });
 
   it('treats a request whose method differs from the route as unhandled', async () => {
@@ -103,7 +113,82 @@ describe('createFetchMock', () => {
     await expect(
       harness.fetch('https://api.example.test/items', { method: 'POST', body: '{}' }),
     ).rejects.toThrow('Unhandled fetch request: POST https://api.example.test/items');
-    expect(harness.calls).toHaveLength(0);
+    expect(
+      harness.calls.map(({ request, route }) => [request.method, request.url, route]),
+    ).toStrictEqual([['POST', 'https://api.example.test/items', undefined]]);
+  });
+
+  it('records every request in call order, an unmatched one with no route', async () => {
+    const listed: FetchMockRoute = {
+      match: 'https://api.example.test/items',
+      respond: new Response('listed'),
+    };
+    const harness = createFetchMock([listed]);
+
+    await harness.fetch('https://api.example.test/items').then((r) => r.text());
+    await expect(harness.fetch('https://api.example.test/stray')).rejects.toThrow(
+      'Unhandled fetch request: GET https://api.example.test/stray',
+    );
+    await harness.fetch('https://api.example.test/items').then((r) => r.text());
+
+    expect(harness.calls.map(({ request, route }) => [request.url, route])).toStrictEqual([
+      ['https://api.example.test/items', listed],
+      ['https://api.example.test/stray', undefined],
+      ['https://api.example.test/items', listed],
+    ]);
+  });
+
+  // `fetch` reports every failure through its promise; code that writes
+  // `fetch(url).catch(handle)` must see the same under the harness.
+  describe('never throws synchronously', () => {
+    const url = 'https://api.example.test/items';
+    const cases: Array<[string, () => Promise<Response>, string | typeof TypeError]> = [
+      ['an invalid URL', () => createFetchMock().fetch('not a url'), TypeError],
+      [
+        'a throwing match',
+        () =>
+          createFetchMock([
+            {
+              match: () => {
+                throw new Error('match exploded');
+              },
+              respond: new Response('ok'),
+            },
+          ]).fetch(url),
+        'match exploded',
+      ],
+      [
+        'a throwing onUnhandled',
+        () =>
+          createFetchMock([], {
+            onUnhandled: () => {
+              throw new Error('fallback exploded');
+            },
+          }).fetch(url),
+        'fallback exploded',
+      ],
+      [
+        'a throwing responder',
+        () =>
+          createFetchMock([
+            {
+              match: url,
+              respond: () => {
+                throw new Error('responder exploded');
+              },
+            },
+          ]).fetch(url),
+        'responder exploded',
+      ],
+    ];
+
+    it.each(cases)('rejects the returned promise for %s', async (_label, call, expected) => {
+      let pending: Promise<Response> | undefined;
+      expect(() => {
+        pending = call();
+      }).not.toThrow();
+      await expect(pending).rejects.toThrow(expected);
+    });
   });
 
   it('matches a global regular expression on every request, not every other one', async () => {
@@ -156,7 +241,10 @@ describe('createFetchMock', () => {
     await expect(
       globalThis.fetch('https://api.example.test/ok').then((response) => response.text()),
     ).resolves.toBe('ok');
-    expect(harness.calls).toHaveLength(1);
+    await expect(globalThis.fetch('https://api.example.test/miss')).rejects.toThrow(
+      'Unhandled fetch request',
+    );
+    expect(harness.calls).toHaveLength(2);
 
     harness.reset();
     expect(harness.calls).toHaveLength(0);

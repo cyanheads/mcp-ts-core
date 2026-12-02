@@ -385,17 +385,20 @@ export interface FetchMockRoute {
   respond: FetchMockResponder;
 }
 
-/** A captured upstream request and the route that matched it. */
+/** A captured upstream request and the route that matched it, if any. */
 export interface FetchMockCall {
-  /** Clone of the request, safe to inspect after the responder reads its body. */
+  /** Clone of the request, safe to inspect after the responder or `onUnhandled` reads its body. */
   request: Request;
-  /** The route selected for the request. */
-  route: FetchMockRoute;
+  /** The route selected for the request; `undefined` when no route matched. */
+  route: FetchMockRoute | undefined;
 }
 
 /** Options for {@link createFetchMock}. */
 export interface FetchMockOptions {
-  /** Optional fallback for unmatched requests. The default throws. */
+  /**
+   * Optional fallback for unmatched requests. The default rejects with
+   * `Unhandled fetch request: <METHOD> <url>`.
+   */
   onUnhandled?: (request: Request) => Promise<Response> | Response;
 }
 
@@ -404,7 +407,7 @@ export interface FetchMockOptions {
  * server-owned services. Routes are evaluated in registration order.
  */
 export interface FetchMockHarness {
-  /** Captured requests in call order. */
+  /** Every request in call order, matched or not; an unmatched one carries `route: undefined`. */
   readonly calls: readonly FetchMockCall[];
   /** Fetch-compatible function for explicit dependency injection. */
   fetch: typeof globalThis.fetch;
@@ -461,9 +464,13 @@ function matchesFetchRoute(route: FetchMockRoute, request: Request): boolean {
 /**
  * Creates a strict fetch/HTTP harness for upstream API tests.
  *
- * Unmatched requests throw by default, making accidental network access loud.
- * Use `harness.fetch` as an injected dependency or call `install()` and
- * `restore()` around code that reads `globalThis.fetch`.
+ * Unmatched requests reject by default, making accidental network access loud.
+ * Every request lands in `calls`, matched or not, so
+ * `expect(http.calls).toHaveLength(0)` holds only when the code under test
+ * fetched nothing. Like `fetch`, the harness never throws synchronously: an
+ * invalid URL, or a `match`, `onUnhandled`, or responder that throws, rejects
+ * the returned promise. Use `harness.fetch` as an injected dependency or call
+ * `install()` and `restore()` around code that reads `globalThis.fetch`.
  *
  * @example
  * ```ts
@@ -498,19 +505,26 @@ export function createFetchMock(
   let installedFetch: typeof globalThis.fetch | undefined;
 
   const mockFetch: typeof globalThis.fetch = (input, init) => {
-    const request = new Request(input, init);
-    requests.push(request);
-    const route = routes.find((candidate) => matchesFetchRoute(candidate, request));
-    if (!route) {
-      if (options.onUnhandled) return Promise.resolve(options.onUnhandled(request));
-      return Promise.reject(new Error(`Unhandled fetch request: ${request.method} ${request.url}`));
-    }
+    try {
+      const request = new Request(input, init);
+      requests.push(request);
+      const route = routes.find((candidate) => matchesFetchRoute(candidate, request));
+      calls.push({ request: request.clone(), route });
+      if (!route) {
+        if (options.onUnhandled) return Promise.resolve(options.onUnhandled(request));
+        return Promise.reject(
+          new Error(`Unhandled fetch request: ${request.method} ${request.url}`),
+        );
+      }
 
-    calls.push({ request: request.clone(), route });
-    if (route.once) routes.splice(routes.indexOf(route), 1);
-    return route.respond instanceof Response
-      ? serveStaticResponse(route.respond)
-      : Promise.resolve(route.respond(request));
+      if (route.once) routes.splice(routes.indexOf(route), 1);
+      return route.respond instanceof Response
+        ? serveStaticResponse(route.respond)
+        : Promise.resolve(route.respond(request));
+    } catch (error) {
+      // `fetch` reports every failure through its promise, never synchronously.
+      return Promise.reject(error);
+    }
   };
 
   const harness: FetchMockHarness = {
