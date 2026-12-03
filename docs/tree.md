@@ -1,6 +1,6 @@
 # mcp-ts-core - Directory Structure
 
-Generated on: 2026-12-02 22:28:48
+Generated on: 2026-12-03 00:21:16
 
 ```text
 mcp-ts-core/
@@ -17,10 +17,6 @@ mcp-ts-core/
 │   └── SECURITY.md
 ├── .husky/
 │   └── pre-commit
-├── .oss-scanner/
-│   ├── Dockerfile
-│   ├── Dockerfile.dockerignore
-│   └── threat_model.md
 ├── .vscode/
 │   ├── extensions.json
 │   └── settings.json
