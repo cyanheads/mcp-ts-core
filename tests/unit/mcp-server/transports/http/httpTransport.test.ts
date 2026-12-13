@@ -1109,6 +1109,38 @@ describe('HTTP Transport', () => {
       },
     );
 
+    test('returns 503 draining when serverFactory rejects on shutdown abort', async () => {
+      await withStatefulMode(async () => {
+        const { app, close, sessionStore } = await buildApp();
+        const entered = Promise.withResolvers<void>();
+        factory.mockImplementationOnce(
+          (ctx) =>
+            new Promise((_resolve, reject) => {
+              entered.resolve();
+              const signal = ctx.requestInfo?.signal;
+              if (signal?.aborted) {
+                reject(signal.reason);
+                return;
+              }
+              signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+            }),
+        );
+        const pending = app.request(ENDPOINT, {
+          method: 'POST',
+          headers: legacyHeaders(),
+          body: initializeBody(9),
+        });
+        await entered.promise;
+        await close();
+        const response = await pending;
+        expect(sessionStore?.getSessionCount()).toBe(0);
+        expect(response.status).toBe(503);
+        expect(response.headers.get('retry-after')).toBe('1');
+        expect(response.headers.has('mcp-session-id')).toBe(false);
+        expect(await response.json()).toMatchObject({ id: 9, error: { code: -32000 } });
+      });
+    });
+
     test('disconnects a server whose connect fails after attaching the transport', async () => {
       await withStatefulMode(async () => {
         const { app, sessionStore } = await buildApp();

@@ -819,6 +819,11 @@ export async function createHttpApp<TBindings extends object = HonoNodeBindings>
       registered = true;
       logger.debug('Session initialized', { ...requestContext, sessionId });
       return response;
+    } catch (error: unknown) {
+      if (draining && exchange?.signal.aborted && !request.signal.aborted) {
+        return refuseWhileDraining(c, singleRequestId(parsedBody));
+      }
+      throw error;
     } finally {
       if (exchange) inFlight?.delete(exchange);
       if (!registered) {
