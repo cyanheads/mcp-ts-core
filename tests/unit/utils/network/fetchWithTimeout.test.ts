@@ -629,7 +629,7 @@ describe('fetchWithTimeout', () => {
       const request = new AbortController();
 
       const promise = fetchWithTimeout('https://example.com', 30_000, context, {
-        signal: AbortSignal.any([request.signal, AbortSignal.timeout(30_000)]),
+        signal: AbortSignal.any([request.signal, new AbortController().signal]),
       });
       request.abort('client disconnected');
 

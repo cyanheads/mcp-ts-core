@@ -44,7 +44,7 @@ describe('server identity over stdio', () => {
     );
 
     transport = new StdioClientTransport({
-      command: 'node',
+      command: process.execPath,
       args: [DIST_INDEX],
       cwd: foreignCwd,
       env: {

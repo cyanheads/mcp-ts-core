@@ -749,35 +749,43 @@ describe('Tool Handler Pipeline Fuzz Tests', () => {
     });
 
     /**
-     * Keys past 1,024 characters, some sharing their first 1,024, and keys
-     * named like the records a cut writes beside `a`.
+     * Generate the middle once per tree. Drawing a thousand characters per
+     * nested key and value dominates the property. Keep both ends independent,
+     * including the characters on either side of the 1,024-character cut.
      */
-    const payloadKey = fc
-      .oneof(
-        fc.string({ maxLength: 3 }),
-        fc.constantFrom('a', 'aLength', 'aCount', 'aLengths', 'aKeyLength'),
-        fc.string({ minLength: 1_025, maxLength: 1_040 }),
-        fc.string({ minLength: 1, maxLength: 4 }).map((tail) => `${'p'.repeat(1_024)}${tail}`),
-      )
-      .filter((key) => key !== '__proto__');
+    const payloadArb = fc.string({ minLength: 992, maxLength: 992 }).chain((middle) => {
+      const longString = fc
+        .tuple(
+          fc.string({ minLength: 16, maxLength: 16 }),
+          fc.string({ minLength: 17, maxLength: 32 }),
+        )
+        .map(([start, end]) => `${start}${middle}${end}`);
 
-    /** Values past every cap: strings past 1,024 characters, lists and objects past 10 entries, nesting past two levels. */
-    const { node } = fc.letrec<{ node: unknown }>((tie) => ({
-      node: fc.oneof(
-        { depthSize: 'small', maxDepth: 5 },
-        fc.oneof(
+      // Also collide on the entire kept prefix and on the metadata names for `a`.
+      const payloadKey = fc
+        .oneof(
           fc.string({ maxLength: 3 }),
-          fc.string({ minLength: 1_025, maxLength: 1_040 }),
-          fc.integer(),
+          fc.constantFrom('a', 'aLength', 'aCount', 'aLengths', 'aKeyLength'),
+          longString,
+          fc.string({ minLength: 1, maxLength: 4 }).map((tail) => `${'p'.repeat(1_024)}${tail}`),
+        )
+        .filter((key) => key !== '__proto__');
+
+      /** Values past every cap: strings past 1,024 characters, lists and objects past 10 entries, nesting past two levels. */
+      const { node } = fc.letrec<{ node: unknown }>((tie) => ({
+        node: fc.oneof(
+          { depthSize: 'small', maxDepth: 5 },
+          fc.oneof(fc.string({ maxLength: 3 }), longString, fc.integer()),
+          fc.array(tie('node'), { maxLength: 12 }),
+          fc.dictionary(payloadKey, tie('node'), { maxKeys: 13 }),
         ),
-        fc.array(tie('node'), { maxLength: 12 }),
-        fc.dictionary(payloadKey, tie('node'), { maxKeys: 13 }),
-      ),
-    }));
+      }));
+      return fc.dictionary(payloadKey, node, { maxKeys: 14 });
+    });
 
     it('carries the caller data a custom issue holds cut to every cap, exactly within them (#648)', () => {
       fc.assert(
-        fc.property(fc.dictionary(payloadKey, node, { maxKeys: 14 }), (payload) => {
+        fc.property(payloadArb, (payload) => {
           const args = { payload };
           const data = rejection(echoTool, args);
           const first = prevalidateToolArguments(echoTool as AnyToolDefinition, args, undefined);

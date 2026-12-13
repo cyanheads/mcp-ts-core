@@ -4,7 +4,7 @@
  * @module tests/unit/utils/security/sensitiveFields.test
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { sanitization } from '@/utils/security/sanitization.js';
 import {
@@ -12,7 +12,7 @@ import {
   isSensitiveKey,
   toPinoRedactPaths,
 } from '@/utils/security/sensitiveFields.js';
-import { sampleCpuMs } from '../../../helpers/cpu-time.js';
+import { CPU_COST_TIMEOUT_MS, cpuMs, sampleCpuMs } from '../../../helpers/cpu-time.js';
 
 describe('sensitiveFields', () => {
   it('expands each field to top-level, one-deep, and two-deep pino paths', () => {
@@ -39,6 +39,14 @@ describe('sensitiveFields', () => {
     }
   });
 });
+
+/** Added fields are permanent in a module instance. Keep both sides of the registry together. */
+async function freshRegistry() {
+  vi.resetModules();
+  const { sanitization } = await import('@/utils/security/sanitization.js');
+  const { isSensitiveKey } = await import('@/utils/security/sensitiveFields.js');
+  return { sanitization, isSensitiveKey };
+}
 
 describe('isSensitiveKey', () => {
   it.each([
@@ -199,7 +207,8 @@ describe('isSensitiveKey', () => {
     expect(isSensitiveKey(key)).toBe(false);
   });
 
-  it('matches a name added through setSensitiveFields across words, after answering for it once', () => {
+  it('matches a name added through setSensitiveFields across words, after answering for it once', async () => {
+    const { sanitization, isSensitiveKey } = await freshRegistry();
     // Asked first, so a remembered verdict would survive the list change if the memo were not reset.
     expect(isSensitiveKey('upstream_session_id')).toBe(false);
 
@@ -210,40 +219,37 @@ describe('isSensitiveKey', () => {
     expect(isSensitiveKey('sessionIdle')).toBe(false);
   });
 
-  it('scans a key in time linear in its length', () => {
-    /**
-     * Fastest thread-CPU milliseconds of several samples over distinct keys of `length` characters, one
-     * per worst case of the word split: one all-caps word, one-letter words, a hump or acronym end at
-     * every character, and alternating letters and digits. Keys this long are never memoized.
-     */
-    const cost = (length: number): number => {
-      let best = Number.POSITIVE_INFINITY;
-      for (let sample = 0; sample < 5; sample++) {
-        const keys = ['A', 'a_', 'aB', 'ABc', 'a1', 'akey'].map(
-          (unit) => `${unit.repeat(length / unit.length)}${sample}`,
-        );
-        best = Math.min(
-          best,
-          sampleCpuMs(() => {
-            for (const key of keys) isSensitiveKey(key);
-          }),
-        );
-      }
-      return best;
-    };
+  /** One per worst case of the word split. Keys this long are never memoized. */
+  it.each([
+    ['one all-caps word', 'A'],
+    ['one-letter words', 'a_'],
+    ['a hump at every character', 'aB'],
+    ['an acronym end at every character', 'ABc'],
+    ['alternating letters and digits', 'a1'],
+    ['one word ending in key', 'akey'],
+  ])(
+    'scans a key of %s in time linear in its length',
+    (_label, unit) => {
+      /** A match of `unit` repeated to `length` characters. */
+      const runAt = (length: number) => {
+        const key = unit.repeat(length / unit.length);
+        return () => isSensitiveKey(key);
+      };
 
-    cost(5_000);
-    const at5k = cost(5_000);
-    const at20k = cost(20_000);
-    const at80k = cost(80_000);
+      sampleCpuMs(runAt(5_000));
+      const at5k = cpuMs(runAt(5_000), 5);
+      const at20k = cpuMs(runAt(20_000), 5, (ms) => ms / at5k < 12);
+      const at80k = cpuMs(runAt(80_000), 5, (ms) => ms / at5k < 48);
 
-    // 16× the characters: linear is ~16×, a scan over every run of words would be ~256×.
-    expect(at80k / at5k).toBeLessThan(48);
-    expect(at20k / at5k).toBeLessThan(12);
-  });
+      // 16× the characters: linear is ~16×, a scan over every run of words would be ~256×.
+      expect(at80k / at5k).toBeLessThan(48);
+      expect(at20k / at5k).toBeLessThan(12);
+    },
+    CPU_COST_TIMEOUT_MS,
+  );
 
-  // Runs last: the name it adds stays on the list for the rest of the file.
-  it('matches a short added name as the ending of any word', () => {
+  it('matches a short added name as the ending of any word', async () => {
+    const { sanitization, isSensitiveKey } = await freshRegistry();
     expect(isSensitiveKey('monkey')).toBe(false);
 
     sanitization.setSensitiveFields(['key']);

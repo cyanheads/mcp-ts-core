@@ -197,8 +197,9 @@ describe('sqliteMirrorStore', () => {
     await store.applyBatch([rec('asyncDispose1')], []);
     expect(await store.count()).toBe(1);
 
-    const disposable = store as unknown as { [Symbol.asyncDispose](): Promise<void> };
-    await expect(disposable[Symbol.asyncDispose]()).resolves.toBeUndefined();
+    const handle = await store.raw();
+    await expect(store[Symbol.asyncDispose]()).resolves.toBeUndefined();
+    expect(() => handle.prepare('SELECT 1').get()).toThrow();
 
     // Calling close() again on an already-closed store is a no-op
     await expect(store.close()).resolves.toBeUndefined();
@@ -221,6 +222,12 @@ describe('sqliteMirrorStore', () => {
     expect(reopened).not.toBe(handle);
     await expect(store.close()).resolves.toBeUndefined();
     expect(() => reopened.prepare('SELECT 1').get()).toThrow();
+  });
+
+  it('leaves the store unopened for empty batches and ID lookups', async () => {
+    await store.applyBatch([], []);
+    await expect(store.getByIds([])).resolves.toEqual([]);
+    expect(await readdir(dir)).toEqual([]);
   });
 
   it('treats repeat upserts as idempotent (replace in place)', async () => {
@@ -596,6 +603,27 @@ describe('sqliteMirrorStore', () => {
     } finally {
       await bounded.close();
     }
+  });
+
+  it('counts scalar filters and every in-list element against the same value limit', async () => {
+    await using bounded = sqliteMirrorStore(
+      specFor(join(dir, 'mixed.db'), { limits: { filterValues: 3 } }),
+    );
+    await bounded.applyBatch([rec('1'), rec('2', { year: 2023 })], []);
+    const query = (ids: string[]) =>
+      bounded.query({
+        filters: [
+          { column: 'id', op: 'in', value: ids },
+          { column: 'year', op: 'eq', value: 2024 },
+        ],
+        limit: 10,
+        offset: 0,
+      });
+    await expect(query(['1', '2'])).resolves.toEqual({ rows: [rec('1')], total: 1 });
+    await expect(query(['1', '2', '3'])).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { count: 4, max: 3 },
+    });
   });
 
   it('sorts by FTS relevance when match + relevance are given', async () => {
@@ -2356,6 +2384,33 @@ describe('sqliteMirrorStore sync lease', () => {
     await expect(holder.syncLease!.claim('third', TTL_MS)).resolves.toBeUndefined();
   });
 
+  it('rolls back rows, tombstones and FTS when a page cannot save its cursor', async () => {
+    const lease = (await holder.syncLease!.claim('holder', TTL_MS))!;
+    const first = { status: 'in_progress' as const, cursor: 'c1' };
+    const original = [rec('1', { title: 'original' }), rec('2')];
+    await expect(holder.syncLease!.commit(lease, first, original)).resolves.toBe(true);
+    const db = await holder.raw();
+    db.exec(`CREATE TEMP TRIGGER refuse_cursor BEFORE UPDATE ON mirror_sync_state
+             BEGIN SELECT RAISE(ABORT, 'cursor refused'); END`);
+    const next = { ...first, cursor: 'c2' };
+    const changes = [rec('1', { title: 'replacement' }), rec('3')];
+    const write = () => holder.syncLease!.commit(lease, next, changes, ['2']);
+    await expect(write()).rejects.toThrow('cursor refused');
+
+    expect(await other.readState()).toEqual(first);
+    expect(await other.getByIds(['1', '2', '3'])).toEqual(original);
+    expect(await other.query({ match: 'original', limit: 1, offset: 0 })).toEqual({
+      rows: [rec('1', { title: 'original' })],
+      total: 1,
+    });
+    expect((await other.integrityCheck()).ok).toBe(true);
+
+    db.exec('DROP TRIGGER refuse_cursor');
+    await expect(write()).resolves.toBe(true);
+    expect(await other.readState()).toEqual(next);
+    expect(await other.getByIds(['1', '2', '3'])).toEqual(changes);
+  });
+
   it('commits records, tombstones, and state together, and pushes the expiry out from the commit', async () => {
     const lease = (await holder.syncLease!.claim('holder', TTL_MS))!;
     const state = { status: 'in_progress' as const, cursor: 'c1', checkpoint: '2024-01-01' };
@@ -2405,6 +2460,38 @@ describe('sqliteMirrorStore migrations', () => {
     if ((exists?.n ?? 0) === 0) return -1; // table absent
     return handle.prepare<{ n: number }>(`SELECT COUNT(*) AS n FROM mig_log`).get()?.n ?? 0;
   };
+
+  it('shares an open failure with lease claimants, finishes close and retries on the same store', async () => {
+    const failure = new Error('migration interrupted');
+    let attempts = 0;
+    await using store = sqliteMirrorStore(
+      specFor(join(dir, 'retry.db'), {
+        version: 2,
+        migrations: [
+          {
+            version: 2,
+            up(handle) {
+              handle.exec('CREATE TABLE migration_marker (id INTEGER)');
+              if (++attempts === 1) throw failure;
+            },
+          },
+        ],
+      }),
+    );
+    const failed = { code: JsonRpcErrorCode.DatabaseError, cause: failure };
+    await Promise.all([
+      expect(store.count()).rejects.toMatchObject(failed),
+      expect(store.syncLease!.claim('sync', 60_000)).rejects.toMatchObject(failed),
+      expect(store.close()).resolves.toBeUndefined(),
+    ]);
+    expect(attempts).toBe(1);
+    expect(await schemaVersion(store)).toBe(2);
+    expect(attempts).toBe(2);
+    await expect(store.syncLease!.claim('sync', 60_000)).resolves.toMatchObject({
+      owner: 'sync',
+      generation: 1,
+    });
+  });
 
   it('runs every migration in ascending order on a fresh database, then stamps the target', async () => {
     const path = join(dir, 'fresh.db');

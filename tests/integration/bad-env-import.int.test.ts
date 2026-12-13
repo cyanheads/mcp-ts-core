@@ -12,11 +12,13 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { findNode } from '../leaks/harness/process.js';
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = process.cwd();
 const DIST_INDEX = resolve(REPO_ROOT, 'dist/index.js');
 const RUNTIMES = ['bun', 'node'] as const;
+const node = findNode();
 
 type ExportTarget = string | { import?: string; default?: string };
 
@@ -47,7 +49,7 @@ async function run(
   cwd: string,
 ): Promise<{ code: number; stderr: string; stdout: string }> {
   try {
-    const { stdout, stderr } = await execFileAsync(runtime, args, {
+    const { stdout, stderr } = await execFileAsync(runtime === 'node' ? node : runtime, args, {
       cwd,
       env: { ...process.env, DEBUG: '', ...env },
       timeout: 30_000,
@@ -78,13 +80,16 @@ describe('framework config is parsed at startup, never at import (#746)', () => 
   });
 
   it.each(RUNTIMES)('imports every subpath under %s with MCP_LOG_LEVEL=abc', async (runtime) => {
-    const script = `const failures = []; for (const [subpath, url] of Object.entries(${JSON.stringify(modules)})) { try { await import(url); } catch (error) { failures.push(subpath + ': ' + (error?.message ?? String(error))); } } console.log(JSON.stringify(failures));`;
+    const script = `const failures = []; for (const [subpath, url] of Object.entries(${JSON.stringify(modules)})) { try { await import(url); } catch (error) { failures.push(subpath + ': ' + (error?.message ?? String(error))); } } console.log(JSON.stringify({ failures, runtime: process.versions.bun ? 'bun' : 'node' }));`;
     const args = runtime === 'node' ? ['--input-type=module', '-e', script] : ['-e', script];
 
     const result = await run(runtime, args, { MCP_LOG_LEVEL: 'abc' }, cwd);
 
     expect(result.code, result.stderr).toBe(0);
-    expect(JSON.parse(result.stdout.trim().split('\n').at(-1) ?? 'null')).toEqual([]);
+    expect(JSON.parse(result.stdout.trim().split('\n').at(-1) ?? 'null')).toEqual({
+      failures: [],
+      runtime,
+    });
     expect(Object.keys(modules)).toEqual(expect.arrayContaining(['.', './worker', './testing']));
   });
 

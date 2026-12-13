@@ -17,12 +17,14 @@ import { pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { findNode } from '../leaks/harness/process.js';
 
 const REPO_ROOT = process.cwd();
 /** The built package root (`.`) and `/config` subpath a consumer server imports. */
 const DIST_ROOT_URL = pathToFileURL(resolve(REPO_ROOT, 'dist/core/index.js')).href;
 const DIST_CONFIG_URL = pathToFileURL(resolve(REPO_ROOT, 'dist/config/index.js')).href;
 const RUNTIMES = ['bun', 'node'] as const;
+const executable = { bun: 'bun', node: findNode() };
 const BANNER = 'Configuration error — server failed to start';
 
 /** Server config written to the `api-config` skill's pattern. */
@@ -146,7 +148,7 @@ async function runToExit(
   entry: string,
   cwd: string,
 ): Promise<{ code: number | null; stderr: string }> {
-  const child = spawn(runtime, [entry], {
+  const child = spawn(executable[runtime], [entry], {
     cwd,
     env: childEnv(),
     stdio: ['ignore', 'ignore', 'pipe'],
@@ -157,7 +159,7 @@ async function runToExit(
   child.stderr.on('data', (chunk: string) => {
     stderr += chunk;
   });
-  const [code] = (await once(child, 'exit')) as [number | null];
+  const [code] = (await once(child, 'close')) as [number | null];
   return { code, stderr };
 }
 
@@ -199,7 +201,7 @@ describe('server config read before createApp() sees ./.env on both runtimes (#6
         'ENVFILE_PROBE_READ_ONLY=true\nENVFILE_PROBE_BASE_DIR=/srv/repos\nENVFILE_PROBE_CLAMP_LIMITS=false\nENVFILE_PROBE_TIMEOUT_MS=9000\n',
       );
       const transport = new StdioClientTransport({
-        command: runtime,
+        command: executable[runtime],
         args: [gateEntry],
         cwd,
         env: childEnv({ ENVFILE_PROBE_TIMEOUT_MS: '1234' }),

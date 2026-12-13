@@ -32,7 +32,7 @@ describe('Stdio transport integration', () => {
 
   beforeAll(async () => {
     transport = new StdioClientTransport({
-      command: 'node',
+      command: process.execPath,
       args: [DIST_INDEX],
       env: {
         ...process.env,
@@ -134,7 +134,7 @@ async function runUntilTerminated(
   terminate: Terminator,
   { entry = DIST_INDEX, nodeArgs = [] }: { entry?: string; nodeArgs?: readonly string[] } = {},
 ): Promise<TerminatedRun> {
-  const child = spawn('node', [...nodeArgs, entry], {
+  const child = spawn(process.execPath, [...nodeArgs, entry], {
     stdio: ['pipe', 'pipe', 'pipe'],
     env: {
       ...process.env,
@@ -240,7 +240,7 @@ describe('Stdio transport stdin EOF with a request in flight', () => {
   const INFLIGHT_ENTRY = resolve(process.cwd(), 'tests/fixtures/stdio-inflight-server.js');
 
   it('aborts the handler, writes no response for it, and shuts down exactly once', async () => {
-    const child = spawn('node', [INFLIGHT_ENTRY], {
+    const child = spawn(process.execPath, [INFLIGHT_ENTRY], {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: {
         ...process.env,

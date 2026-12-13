@@ -317,6 +317,44 @@ describe('canvas · DuckDB scratch I/O', () => {
     }
   });
 
+  it('keeps staged data on repeated initialization and starts empty after shutdown', async () => {
+    const { parent, provider } = await makeProvider();
+    const id = 'repeated01';
+    await provider.initCanvas(id, ctx);
+    await provider.registerTable(id, 'orders', [{ label: 'original' }], ctx);
+    const scratch = await privateDirsUnder(parent);
+    expect(scratch).toHaveLength(1);
+
+    await provider.initCanvas(id, ctx);
+    expect(await privateDirsUnder(parent)).toEqual(scratch);
+    expect((await provider.query(id, 'SELECT label FROM orders', ctx)).rows).toEqual([
+      { label: 'original' },
+    ]);
+
+    await provider.shutdown();
+    expect(await readdir(parent)).toEqual([]);
+    await provider.initCanvas(id, ctx);
+    expect(await privateDirsUnder(parent)).toHaveLength(1);
+    await expect(provider.query(id, 'SELECT label FROM orders', ctx)).rejects.toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      data: { reason: 'missing_table' },
+    });
+  });
+
+  it('retries initialization after a file blocking the scratch directory is removed', async () => {
+    const parent = join(await throwaway(), 'scratch');
+    await writeFile(parent, 'keep');
+    const { provider } = await makeProvider({ parent });
+    await expect(provider.initCanvas('retrydir01', ctx)).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ConfigurationError,
+    });
+    expect(await readFile(parent, 'utf8')).toBe('keep');
+    await rm(parent);
+    await provider.initCanvas('retrydir01', ctx);
+    expect(await privateDirsUnder(parent)).toHaveLength(1);
+    expect((await provider.query('retrydir01', 'SELECT 1 AS n', ctx)).rows).toEqual([{ n: 1 }]);
+  });
+
   it('a stream export delivers the table and leaves no scratch file behind', async () => {
     const { parent, provider } = await makeProvider();
     await provider.initCanvas('streamexp1', ctx);

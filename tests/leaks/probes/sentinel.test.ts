@@ -13,7 +13,7 @@ it('exercises the lifecycle selected by the parent process', async () => {
     if (mode === 'unref-timer') timer.unref();
   } else if (mode === 'socket') {
     const server = createServer();
-    await new Promise<void>((resolve) => server.listen(0, resolve));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   } else if (mode === 'descendant-timer' || mode === 'descendant-socket') {
     const helperPath = './descendant.mjs';
     const { leakTimer, leakSocket } = await import(helperPath);
@@ -30,7 +30,7 @@ it('exercises the lifecycle selected by the parent process', async () => {
     clearTimeout(timer);
     await new Promise<void>((resolve) => process.nextTick(resolve));
     const server = createServer();
-    await new Promise<void>((resolve) => server.listen(0, resolve));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     await new Promise<void>((resolve, reject) =>
       server.close((error) => (error ? reject(error) : resolve())),
     );
@@ -39,5 +39,6 @@ it('exercises the lifecycle selected by the parent process', async () => {
   } else {
     throw new Error(`Unknown sentinel: ${mode}`);
   }
-  expect(true).toBe(true);
+  // The parent triggers collection by disconnecting IPC only after teardown.
+  expect(process.connected).toBe(true);
 });

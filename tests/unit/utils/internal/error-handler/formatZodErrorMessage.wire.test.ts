@@ -95,6 +95,15 @@ const describeRecord = prompt('describe_record', {
   },
 });
 
+const describeIds = prompt('describe_ids', {
+  description: 'Describes record IDs.',
+  args: z.object({ raw: z.string().describe('Comma-separated record IDs') }),
+  generate: ({ raw }) => {
+    const { ids } = Ids.parse({ ids: raw.split(',') });
+    return [{ role: 'user' as const, content: { type: 'text' as const, text: `${ids.length}` } }];
+  },
+});
+
 const Ids = z.object({
   ids: z.array(z.string().regex(/^\d+$/).describe('Record ID, digits only')).describe('Record IDs'),
 });
@@ -271,7 +280,7 @@ describe('a ZodError on the wire leads with its path (#620)', () => {
       [record, items, parsedItems, echoed, keyed, coded],
       services,
     ).registerAll(server);
-    await new PromptRegistry([describeRecord], logger).registerAll(server);
+    await new PromptRegistry([describeRecord, describeIds], logger).registerAll(server);
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     const send = serverTransport.send.bind(serverTransport);
     serverTransport.send = (message, options) => {
@@ -368,6 +377,7 @@ describe('a ZodError on the wire leads with its path (#620)', () => {
 
     expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
     expect(error.message).toBe(RECID_FAILURE);
+    expect(error.data).toEqual({ issues: RECID_ISSUES, requestId: expect.any(String) });
   });
 
   it('leaves the tool argument rejection text as it was (regression)', async () => {
@@ -480,6 +490,26 @@ describe('a ZodError on the wire leads with its path (#620)', () => {
         expectBoundedRecords();
       },
     );
+
+    it('rejects a ZodError a prompt generate() throws with -32007, the first 10 issues, and issuesCount, under 4 KiB (#927)', async () => {
+      const client = await connect();
+      captureLogs();
+
+      const error = (await client
+        .getPrompt({ name: 'describe_ids', arguments: { raw: BAD_IDS.join(',') } })
+        .then(() => expect.unreachable('expected prompts/get to reject'))
+        .catch((err: unknown) => err)) as {
+        code?: number;
+        data?: Record<string, unknown>;
+      } & Error;
+
+      expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(error.message).toBe(IDS_FAILURE);
+      expect(error.data).toEqual({ ...BOUNDED_IDS_DATA, requestId: expect.any(String) });
+      expect(responseBytes()).toBeGreaterThan(0);
+      expect(responseBytes()).toBeLessThan(4096);
+      expectBoundedRecords();
+    });
 
     it('returns the same bounded envelope through runToolContract', async () => {
       const result = await runToolContract(parseIds, { raw: BAD_IDS.join(',') });

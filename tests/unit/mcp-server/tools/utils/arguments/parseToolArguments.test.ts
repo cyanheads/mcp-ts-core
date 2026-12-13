@@ -22,7 +22,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 
 import { JsonRpcErrorCode } from '@/types-global/errors.js';
-import { cpuMs, fastestCpuMs } from '../../../../../helpers/cpu-time.js';
+import { CPU_COST_TIMEOUT_MS, cpuMs, fastestCpuMs } from '../../../../../helpers/cpu-time.js';
 import { makeServerContext } from '../../../../../helpers/server-context.js';
 import { withoutRequestId } from '../../../../../helpers/tool-result.js';
 
@@ -4033,6 +4033,7 @@ describe('tool argument pre-validation', () => {
           // 3× the depth: linear stays under ~3×, a walk that doubles per level is 65,536×.
           expect(costs[2]! / costs[0]!).toBeLessThan(6);
         },
+        CPU_COST_TIMEOUT_MS,
       );
     });
   });
@@ -6734,16 +6735,28 @@ describe('tool argument pre-validation', () => {
       return { root: node };
     };
 
-    /** `parseToolArguments` over `args(n)`, swallowing the rejection a rejected call throws. */
-    const parseCost = (definition: AnyToolDefinition, args: (n: number) => unknown, n: number) => {
+    /**
+     * `parseToolArguments` over `args(n)`, swallowing the rejection a rejected call throws;
+     * `within` is the bound the caller asserts, as {@link cpuMs} takes it.
+     */
+    const parseCost = (
+      definition: AnyToolDefinition,
+      args: (n: number) => unknown,
+      n: number,
+      within?: (ms: number) => boolean,
+    ) => {
       const built = args(n);
-      return cpuMs(() => {
-        try {
-          parseToolArguments(definition, built);
-        } catch {
-          // A rejected call is timed through its whole rejection.
-        }
-      });
+      return cpuMs(
+        () => {
+          try {
+            parseToolArguments(definition, built);
+          } catch {
+            // A rejected call is timed through its whole rejection.
+          }
+        },
+        3,
+        within,
+      );
     };
 
     it.each([
@@ -6938,26 +6951,30 @@ describe('tool argument pre-validation', () => {
          */
         expect(at80k).toBeLessThan(4_000);
       },
-      120_000,
+      CPU_COST_TIMEOUT_MS,
     );
 
-    it('never case-folds the keys the drop discarded from a call the first parse validates (#639)', () => {
-      // Folding a key costs its length; 200 keys of 20,000 characters make that visible.
-      const args = Object.fromEntries([
-        ['query', 'x'],
-        ...Array.from({ length: 200 }, (_, i) => [`_${i}${'A-b_'.repeat(5_000)}`, i]),
-      ]);
-      const parse = (input?: InputHandlingOptions) =>
-        cpuMs(() => parseToolArguments(search, args, input ? { input } : {}));
-      expect(parseToolArguments(search, args)).toEqual({ query: 'x' });
+    it(
+      'never case-folds the keys the drop discarded from a call the first parse validates (#639)',
+      () => {
+        // Folding a key costs its length; 200 keys of 20,000 characters make that visible.
+        const args = Object.fromEntries([
+          ['query', 'x'],
+          ...Array.from({ length: 200 }, (_, i) => [`_${i}${'A-b_'.repeat(5_000)}`, i]),
+        ]);
+        const parse = (input?: InputHandlingOptions) =>
+          cpuMs(() => parseToolArguments(search, args, input ? { input } : {}));
+        expect(parseToolArguments(search, args)).toEqual({ query: 'x' });
 
-      parse();
-      /**
-       * With case-style aliases off nothing is folded: the two cost about the same,
-       * where folding every discarded key cost ~90× more.
-       */
-      expect(parse() / parse({ caseStyleAliases: false })).toBeLessThan(8);
-    });
+        parse();
+        /**
+         * With case-style aliases off nothing is folded: the two cost about the same,
+         * where folding every discarded key cost ~90× more.
+         */
+        expect(parse() / parse({ caseStyleAliases: false })).toBeLessThan(8);
+      },
+      CPU_COST_TIMEOUT_MS,
+    );
 
     it('hands the handler every repaired value', () => {
       const ids = Array.from({ length: 80_000 }, (_, i) => i);
@@ -6992,12 +7009,17 @@ describe('tool argument pre-validation', () => {
         handler: record,
       });
       /**
-       * Thread CPU of `parseToolArguments` over `args`, rejection included,
-       * against `safeParse` of the same arguments.
+       * Asserts the thread CPU of `parseToolArguments` over `args`, rejection
+       * included, under `bound` times that of `safeParse` of the same
+       * arguments, measured first.
        */
-      const costToParse = (definition: AnyToolDefinition, args: unknown): number => {
-        const [parse = 0, through = 0] = fastestCpuMs([
-          () => definition.input.safeParse(args),
+      const expectCostToParseUnder = (
+        definition: AnyToolDefinition,
+        args: unknown,
+        bound: number,
+      ): void => {
+        const parse = cpuMs(() => definition.input.safeParse(args), 5);
+        const through = cpuMs(
           () => {
             try {
               parseToolArguments(definition, args);
@@ -7005,98 +7027,120 @@ describe('tool argument pre-validation', () => {
               // A rejected call is timed through its whole rejection.
             }
           },
-        ]);
-        return through / parse;
+          5,
+          (ms) => ms / parse < bound,
+        );
+        expect(through / parse).toBeLessThan(bound);
       };
 
-      it('rejects 80,000 values the repair reads and none holds', () => {
-        const args = { flags: Array.from({ length: 80_000 }, () => 1) };
-        expect(() => parseToolArguments(flags, args)).toThrow(/Invalid arguments/);
+      it(
+        'rejects 80,000 values the repair reads and none holds',
+        () => {
+          const args = { flags: Array.from({ length: 80_000 }, () => 1) };
+          expect(() => parseToolArguments(flags, args)).toThrow(/Invalid arguments/);
 
-        // ~6× on Bun, ~5× on Node, ~8× under coverage.
-        expect(costToParse(flags, args)).toBeLessThan(13);
-      });
-
-      it('accepts 80,000 values the repair reads as another type (#707)', () => {
-        const ids = Array.from({ length: 80_000 }, (_, i) => i);
-        const args = { ids: ids.map(String) };
-        expect(parseToolArguments(numbers, args)).toEqual({ ids });
-
-        // ~4× on Bun and Node, ~7.5× under coverage.
-        expect(costToParse(numbers, args)).toBeLessThan(11);
-      });
-
-      it('rejects 80,000 repaired values half of which hold (#706)', () => {
-        const args = { ids: Array.from({ length: 80_000 }, (_, i) => (i % 2 ? i : -i - 1)) };
-        expect(() => parseToolArguments(digits, args)).toThrow(/Invalid arguments/);
-
-        // ~6× on Bun and Node, ~8× under coverage.
-        expect(costToParse(digits, args)).toBeLessThan(12);
-      });
-    });
-
-    it('rejects a value 500 levels into a recursive union at about the cost of the parse', () => {
-      /** A filter tree whose every level is a discriminated union. */
-      const Filter: z.ZodType = z.lazy(() =>
-        z.discriminatedUnion('type', [
-          z.object({ type: z.literal('leaf'), value: z.string().describe('Value.') }),
-          z.object({ type: z.literal('not'), filter: Filter }),
-        ]),
+          // ~6× on Bun, ~5× on Node, ~8× under coverage.
+          expectCostToParseUnder(flags, args, 13);
+        },
+        CPU_COST_TIMEOUT_MS,
       );
-      const filtered = tool('prevalidation_filter_tree', {
-        description: 'Takes a filter tree.',
-        input: z.object({ where: Filter.describe('Filter.') }),
-        output: ok,
-        handler: record,
-      });
-      /**
-       * Zod's own parse of this tree exhausts a default stack between 1,000 and
-       * 1,500 levels on Node and Bun alike, before any framework code runs, so
-       * the depth stays well under that. `argumentAt`'s own walk is pinned
-       * linear at 2,000 levels in `schemaShape.test.ts`.
-       */
-      let where: Record<string, unknown> = { type: 'leaf', value: 2.5 };
-      for (let level = 0; level < 500; level++) where = { type: 'not', filter: where };
-      const args = { where };
 
-      // The issue line is cut at its first 1,024 characters (#648), mid-path.
-      expect(() => parseToolArguments(filtered, args)).toThrow(/: where(\.filter){145}\.fil…$/);
-      const parse = cpuMs(() => filtered.input.safeParse(args));
-      const rejection = parseCost(filtered, () => args, 0);
+      it(
+        'accepts 80,000 values the repair reads as another type (#707)',
+        () => {
+          const ids = Array.from({ length: 80_000 }, (_, i) => i);
+          const args = { ids: ids.map(String) };
+          expect(parseToolArguments(numbers, args)).toEqual({ ids });
 
-      /**
-       * Reading the leaf's path for the repair, the message, and the hint once
-       * each cost ~70× the parse at 2,000 levels, a ratio that grows with the
-       * depth, when every union re-walked the rest of the path.
-       */
-      expect(rejection / parse).toBeLessThan(10);
-    });
-
-    it('rejects a value 800 levels into a plain recursive union, each level lifted past a tag, at about the cost of the parse', () => {
-      /** Every level keeps its `not` branch and drops the `eq` branch, which failed on its tag alone. */
-      const Not: z.ZodType = z.lazy(() =>
-        z.union([
-          z.object({ op: z.literal('not'), filter: Not }),
-          z.object({ op: z.literal('eq'), value: z.string().optional() }),
-        ]),
+          // ~4× on Bun and Node, ~7.5× under coverage.
+          expectCostToParseUnder(numbers, args, 11);
+        },
+        CPU_COST_TIMEOUT_MS,
       );
-      const negated = tool('prevalidation_negated_filter', {
-        description: 'Takes a chain of negated filters.',
-        input: z.object({ where: Not.describe('Filter.') }),
-        output: ok,
-        handler: record,
-      });
-      let where: Record<string, unknown> = { op: 'eq', value: 2.5 };
-      for (let level = 0; level < 800; level++) where = { op: 'not', filter: where };
-      const args = { where };
 
-      expect(() => parseToolArguments(negated, args)).toThrow(/: where(\.filter){145}\.fil…$/);
-      const parse = cpuMs(() => negated.input.safeParse(args));
-      const rejection = parseCost(negated, () => args, 0);
+      it(
+        'rejects 80,000 repaired values half of which hold (#706)',
+        () => {
+          const args = { ids: Array.from({ length: 80_000 }, (_, i) => (i % 2 ? i : -i - 1)) };
+          expect(() => parseToolArguments(digits, args)).toThrow(/Invalid arguments/);
 
-      // ~29× the parse when each lifted level re-read the full path of every entry below it.
-      expect(rejection / parse).toBeLessThan(16);
+          // ~6× on Bun and Node, ~8× under coverage.
+          expectCostToParseUnder(digits, args, 12);
+        },
+        CPU_COST_TIMEOUT_MS,
+      );
     });
+
+    it(
+      'rejects a value 500 levels into a recursive union at about the cost of the parse',
+      () => {
+        /** A filter tree whose every level is a discriminated union. */
+        const Filter: z.ZodType = z.lazy(() =>
+          z.discriminatedUnion('type', [
+            z.object({ type: z.literal('leaf'), value: z.string().describe('Value.') }),
+            z.object({ type: z.literal('not'), filter: Filter }),
+          ]),
+        );
+        const filtered = tool('prevalidation_filter_tree', {
+          description: 'Takes a filter tree.',
+          input: z.object({ where: Filter.describe('Filter.') }),
+          output: ok,
+          handler: record,
+        });
+        /**
+         * Zod's own parse of this tree exhausts a default stack between 1,000 and
+         * 1,500 levels on Node and Bun alike, before any framework code runs, so
+         * the depth stays well under that. `argumentAt`'s own walk is pinned
+         * linear at 2,000 levels in `schemaShape.test.ts`.
+         */
+        let where: Record<string, unknown> = { type: 'leaf', value: 2.5 };
+        for (let level = 0; level < 500; level++) where = { type: 'not', filter: where };
+        const args = { where };
+
+        // The issue line is cut at its first 1,024 characters (#648), mid-path.
+        expect(() => parseToolArguments(filtered, args)).toThrow(/: where(\.filter){145}\.fil…$/);
+        const parse = cpuMs(() => filtered.input.safeParse(args));
+        const rejection = parseCost(filtered, () => args, 0);
+
+        /**
+         * Reading the leaf's path for the repair, the message, and the hint once
+         * each cost ~70× the parse at 2,000 levels, a ratio that grows with the
+         * depth, when every union re-walked the rest of the path.
+         */
+        expect(rejection / parse).toBeLessThan(10);
+      },
+      CPU_COST_TIMEOUT_MS,
+    );
+
+    it(
+      'rejects a value 800 levels into a plain recursive union, each level lifted past a tag, at about the cost of the parse',
+      () => {
+        /** Every level keeps its `not` branch and drops the `eq` branch, which failed on its tag alone. */
+        const Not: z.ZodType = z.lazy(() =>
+          z.union([
+            z.object({ op: z.literal('not'), filter: Not }),
+            z.object({ op: z.literal('eq'), value: z.string().optional() }),
+          ]),
+        );
+        const negated = tool('prevalidation_negated_filter', {
+          description: 'Takes a chain of negated filters.',
+          input: z.object({ where: Not.describe('Filter.') }),
+          output: ok,
+          handler: record,
+        });
+        let where: Record<string, unknown> = { op: 'eq', value: 2.5 };
+        for (let level = 0; level < 800; level++) where = { op: 'not', filter: where };
+        const args = { where };
+
+        expect(() => parseToolArguments(negated, args)).toThrow(/: where(\.filter){145}\.fil…$/);
+        const parse = cpuMs(() => negated.input.safeParse(args));
+        const rejection = parseCost(negated, () => args, 0);
+
+        // ~29× the parse when each lifted level re-read the full path of every entry below it.
+        expect(rejection / parse).toBeLessThan(16);
+      },
+      CPU_COST_TIMEOUT_MS,
+    );
 
     describe('a recursive union whose branches share one clause list (#648)', () => {
       /**
@@ -7134,76 +7178,89 @@ describe('tool argument pre-validation', () => {
         return { where: node };
       };
 
-      it('reports a leaf value whose repair did not hold, and not the one beside it whose repair did, in time linear in the depth (#706)', () => {
-        /**
-         * {@link Filter} with a length check on each leaf string. A check
-         * failure never aborts a branch, so Zod hands each one through every
-         * level as one issue at the leaf's full path, where the repair decodes
-         * the stringified lists. The re-parse then fails on `value`'s list as a
-         * type, which the `and` and `or` branches of every level both list, so
-         * the check of which repairs held walks the shared tree.
-         */
-        const Checked: z.ZodType = z.lazy(() =>
-          z.union([
-            z.object({ op: z.literal('and'), filters: z.array(Checked) }),
-            z.object({ op: z.literal('or'), filters: z.array(Checked) }),
-            z.object({
-              op: z.literal('eq'),
-              field: z.union([z.array(z.string()), z.string().min(10)]),
-              value: z.string().min(5),
-            }),
-          ]),
-        );
-        const checked = tool('prevalidation_checked_filter', {
-          description: 'Takes a filter of nested clauses whose leaf strings are length-checked.',
-          input: z.object({ where: Checked.describe('Filter.') }),
-          output: ok,
-          handler: record,
-        });
-        /** `field`'s list is one the field takes; `value`'s is not. */
-        const leaf = { op: 'eq', field: '["a"]', value: '[1]' };
-        /** The message `parseToolArguments` rejects `args` with. */
-        const rejectionMessage = (args: unknown): string => {
-          try {
-            parseToolArguments(checked, args);
-          } catch (error) {
-            return (error as Error).message;
-          }
-          throw new Error('Expected a rejection.');
-        };
-
-        const costs: number[] = [];
-        for (const depth of [8, 12, 16, 20, 24]) {
-          const args = nested(depth, leaf);
-          const at = ['where', ...Array.from({ length: depth }, () => 'filters.0')].join('.');
+      it(
+        'reports a leaf value whose repair did not hold, and not the one beside it whose repair did, in time linear in the depth (#706)',
+        () => {
           /**
-           * A check that broke `field`'s repair would report `field` as sent
-           * too, and one that held `value`'s would report the re-parse's union.
+           * {@link Filter} with a length check on each leaf string. A check
+           * failure never aborts a branch, so Zod hands each one through every
+           * level as one issue at the leaf's full path, where the repair decodes
+           * the stringified lists. The re-parse then fails on `value`'s list as a
+           * type, which the `and` and `or` branches of every level both list, so
+           * the check of which repairs held walks the shared tree.
            */
-          expect(rejectionMessage(args), `depth ${depth}`).toBe(
-            'Input validation error: Invalid arguments for tool prevalidation_checked_filter: ' +
-              `${at}.value: Too small: expected string to have >=5 characters`,
+          const Checked: z.ZodType = z.lazy(() =>
+            z.union([
+              z.object({ op: z.literal('and'), filters: z.array(Checked) }),
+              z.object({ op: z.literal('or'), filters: z.array(Checked) }),
+              z.object({
+                op: z.literal('eq'),
+                field: z.union([z.array(z.string()), z.string().min(10)]),
+                value: z.string().min(5),
+              }),
+            ]),
           );
-          const rejection = parseCost(checked, () => args, 0);
-          // Checked per depth, so a walk that doubles per level fails by 20 rather than running on.
-          expect(rejection, `depth ${depth}`).toBeLessThan(100);
-          costs.push(rejection);
-        }
+          const checked = tool('prevalidation_checked_filter', {
+            description: 'Takes a filter of nested clauses whose leaf strings are length-checked.',
+            input: z.object({ where: Checked.describe('Filter.') }),
+            output: ok,
+            handler: record,
+          });
+          /** `field`'s list is one the field takes; `value`'s is not. */
+          const leaf = { op: 'eq', field: '["a"]', value: '[1]' };
+          /** The message `parseToolArguments` rejects `args` with. */
+          const rejectionMessage = (args: unknown): string => {
+            try {
+              parseToolArguments(checked, args);
+            } catch (error) {
+              return (error as Error).message;
+            }
+            throw new Error('Expected a rejection.');
+          };
 
-        // 3× the depth: linear stays under ~3×, a walk that doubles per level is 65,536×.
-        expect(costs[4]! / costs[0]!).toBeLessThan(6);
-      });
+          const costs: number[] = [];
+          for (const depth of [8, 12, 16, 20, 24]) {
+            const args = nested(depth, leaf);
+            const at = ['where', ...Array.from({ length: depth }, () => 'filters.0')].join('.');
+            /**
+             * A check that broke `field`'s repair would report `field` as sent
+             * too, and one that held `value`'s would report the re-parse's union.
+             */
+            expect(rejectionMessage(args), `depth ${depth}`).toBe(
+              'Input validation error: Invalid arguments for tool prevalidation_checked_filter: ' +
+                `${at}.value: Too small: expected string to have >=5 characters`,
+            );
+            const rejection = parseCost(checked, () => args, 0);
+            // Checked per depth, so a walk that doubles per level fails by 20 rather than running on.
+            expect(rejection, `depth ${depth}`).toBeLessThan(100);
+            costs.push(rejection);
+          }
 
-      it('rejects one bad leaf at about the cost of the parse at every depth to 24', () => {
-        for (const depth of [8, 12, 16, 20, 24]) {
-          const args = nested(depth);
-          const parse = cpuMs(() => filtered.input.safeParse(args));
-          const rejection = parseCost(filtered, () => args, 0);
-          // Checked per depth, so a rejection that doubles per level fails at 16 rather than running on.
-          expect(rejection, `depth ${depth}`).toBeLessThan(100);
-          expect(rejection / parse, `depth ${depth}`).toBeLessThan(40);
-        }
-      });
+          // 3× the depth: linear stays under ~3×, a walk that doubles per level is 65,536×.
+          expect(costs[4]! / costs[0]!).toBeLessThan(6);
+        },
+        CPU_COST_TIMEOUT_MS,
+      );
+
+      it(
+        'rejects one bad leaf at about the cost of the parse at every depth to 24',
+        () => {
+          for (const depth of [8, 12, 16, 20, 24]) {
+            const args = nested(depth);
+            const parse = cpuMs(() => filtered.input.safeParse(args));
+            const rejection = parseCost(
+              filtered,
+              () => args,
+              0,
+              (ms) => ms < 100 && ms / parse < 40,
+            );
+            // Checked per depth, so a rejection that doubles per level fails at 16 rather than running on.
+            expect(rejection, `depth ${depth}`).toBeLessThan(100);
+            expect(rejection / parse, `depth ${depth}`).toBeLessThan(40);
+          }
+        },
+        CPU_COST_TIMEOUT_MS,
+      );
     });
 
     describe('a recursive union whose options both hold the clause list', () => {
@@ -7247,13 +7304,19 @@ describe('tool argument pre-validation', () => {
           for (const depth of [8, 12, 16, 20, 24]) {
             const args = nested(depth, leaf);
             const parse = cpuMs(() => clauses.input.safeParse(args));
-            const rejection = parseCost(clauses, () => args, 0);
+            const rejection = parseCost(
+              clauses,
+              () => args,
+              0,
+              (ms) => ms < 100 && ms / parse < 40,
+            );
             // Checked per depth, so a walk that doubles per level fails by 16 rather than running on.
             expect(rejection, `depth ${depth}`).toBeLessThan(100);
             expect(rejection / parse, `depth ${depth}`).toBeLessThan(40);
           }
           expect(() => parseToolArguments(clauses, nested(24, leaf))).toThrow(line);
         },
+        CPU_COST_TIMEOUT_MS,
       );
     });
   });
@@ -7271,21 +7334,25 @@ describe('tool argument pre-validation', () => {
       handler: record,
     });
 
-    it('adds little to the parse when every key is one the tool declares', () => {
-      const args = { query: 'x', pageSize: 5, sort: 'a' };
-      expect(parseToolArguments(paged, args)).toEqual(args);
+    it(
+      'adds little to the parse when every key is one the tool declares',
+      () => {
+        const args = { query: 'x', pageSize: 5, sort: 'a' };
+        expect(parseToolArguments(paged, args)).toEqual(args);
 
-      const [parse = 0, through = 0] = fastestCpuMs([
-        () => paged.input.safeParse(args),
-        () => parseToolArguments(paged, args),
-      ]);
+        const [parse = 0, through = 0] = fastestCpuMs([
+          () => paged.input.safeParse(args),
+          () => parseToolArguments(paged, args),
+        ]);
 
-      /**
-       * ~1.8× the parse on Bun and Node, ~2.6× under coverage; ~6× when such a
-       * call still ran both key stages and built the repair's transform cache.
-       */
-      expect(through / parse).toBeLessThan(4);
-    });
+        /**
+         * ~1.8× the parse on Bun and Node, ~2.6× under coverage; ~6× when such a
+         * call still ran both key stages and built the repair's transform cache.
+         */
+        expect(through / parse).toBeLessThan(4);
+      },
+      CPU_COST_TIMEOUT_MS,
+    );
   });
 
   // -----------------------------------------------------------------------

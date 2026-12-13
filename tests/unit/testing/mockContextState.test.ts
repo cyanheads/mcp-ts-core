@@ -142,9 +142,10 @@ describe('createMockContext state — storage parity', () => {
     const ctx = createMockContext({ tenantId: 'default', signal: controller.signal });
 
     await ctx.state.set(VALID_KEY, 'value');
-    controller.abort();
+    const reason = new Error('caller disconnected');
+    controller.abort(reason);
 
-    await expect(ctx.state.get(VALID_KEY)).rejects.toThrow();
+    await expect(ctx.state.get(VALID_KEY)).rejects.toBe(reason);
   });
 });
 

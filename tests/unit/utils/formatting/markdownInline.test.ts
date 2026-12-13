@@ -21,7 +21,7 @@ import {
   readCommonMarkInlines,
   readCommonMarkTarget,
 } from '../../../helpers/commonmark.js';
-import { expectLinearCost } from '../../../helpers/cpu-time.js';
+import { CPU_COST_TIMEOUT_MS, expectLinearCost } from '../../../helpers/cpu-time.js';
 
 const PRESETS: CommonMarkPreset[] = ['commonmark', 'gfm'];
 
@@ -369,63 +369,71 @@ describe('escapeMarkdownInline', () => {
    * linear work on a loaded machine. Each size's thread-CPU bound stops a cost
    * beyond linear.
    */
-  it('encodes in time linear in the length of its input', () => {
-    /**
-     * One input of about `length` characters per shape the encoder treats
-     * differently: a run of a single character between two letters, for every
-     * character class it escapes, references, or passes through; a run of edge
-     * whitespace after and before text; one long line ending in a break; breaks
-     * throughout; and Markdown-active prose.
-     */
-    const EDGE = [' ', '\t', ' ', '　'];
-    const inputs = (length: number): string[] => [
-      ...['a', '1', '_', '*', '`', '\\', '<', '&', '#', '-', '[', ' ', '\t', ' ', '　', '\v'].map(
-        (unit) => `x${unit.repeat(length)}y`,
-      ),
-      ...EDGE.flatMap((unit) => [`x${unit.repeat(length)}`, `${unit.repeat(length)}x`]),
-      `x${'😀'.repeat(length / 2)}y`,
-      `${'§1 x'.repeat(length / 4)}\ny`,
-      '  \r\n'.repeat(length / 4),
-      '<1@'.repeat(length / 3),
-      '&#1'.repeat(length / 3),
-      'A*p* <b>x</b> [a](b) &copy; _c_ # '.repeat(length / 34),
-    ];
-    expectLinearCost((length) => {
-      // The edge-whitespace runs at this size, each a reference.
-      for (const unit of EDGE) {
-        const run = unit.repeat(length);
-        const references = `&#${unit.codePointAt(0)};`.repeat(length);
-        expect(escapeMarkdownInline(`x${run}`)).toBe(`x${references}`);
-        expect(escapeMarkdownInline(`${run}x`)).toBe(`${references}x`);
-      }
-      const batch = inputs(length);
-      return () => {
-        for (const input of batch) escapeMarkdownInline(input);
-      };
-    });
-  }, 0);
-
-  it('encodes literals in time linear in the length of its input', () => {
-    /**
-     * Lines that spans split into many runs: the only unit to decide past
-     * every span, a decided unit inside every span, and a `<` tested against
-     * the spans rendered after it.
-     */
-    expectLinearCost((length) => {
-      const farCandidate = `${'x '.repeat(length / 2)}*`;
-      expect(escapeMarkdownInlineWithLiterals(farCandidate, ['x'])).toBe(
-        `${'`x` '.repeat(length / 2)}\\*`,
-      );
-      const inputs: Array<[string, string[]]> = [
-        [farCandidate, ['x']],
-        ['* '.repeat(length / 2), ['*']],
-        ['<x '.repeat(length / 3), ['x']],
+  it(
+    'encodes in time linear in the length of its input',
+    () => {
+      /**
+       * One input of about `length` characters per shape the encoder treats
+       * differently: a run of a single character between two letters, for every
+       * character class it escapes, references, or passes through; a run of edge
+       * whitespace after and before text; one long line ending in a break; breaks
+       * throughout; and Markdown-active prose.
+       */
+      const EDGE = [' ', '\t', ' ', '　'];
+      const inputs = (length: number): string[] => [
+        ...['a', '1', '_', '*', '`', '\\', '<', '&', '#', '-', '[', ' ', '\t', ' ', '　', '\v'].map(
+          (unit) => `x${unit.repeat(length)}y`,
+        ),
+        ...EDGE.flatMap((unit) => [`x${unit.repeat(length)}`, `${unit.repeat(length)}x`]),
+        `x${'😀'.repeat(length / 2)}y`,
+        `${'§1 x'.repeat(length / 4)}\ny`,
+        '  \r\n'.repeat(length / 4),
+        '<1@'.repeat(length / 3),
+        '&#1'.repeat(length / 3),
+        'A*p* <b>x</b> [a](b) &copy; _c_ # '.repeat(length / 34),
       ];
-      return () => {
-        for (const [input, literals] of inputs) escapeMarkdownInlineWithLiterals(input, literals);
-      };
-    });
-  }, 0);
+      expectLinearCost((length) => {
+        // The edge-whitespace runs at this size, each a reference.
+        for (const unit of EDGE) {
+          const run = unit.repeat(length);
+          const references = `&#${unit.codePointAt(0)};`.repeat(length);
+          expect(escapeMarkdownInline(`x${run}`)).toBe(`x${references}`);
+          expect(escapeMarkdownInline(`${run}x`)).toBe(`${references}x`);
+        }
+        const batch = inputs(length);
+        return () => {
+          for (const input of batch) escapeMarkdownInline(input);
+        };
+      });
+    },
+    CPU_COST_TIMEOUT_MS,
+  );
+
+  it(
+    'encodes literals in time linear in the length of its input',
+    () => {
+      /**
+       * Lines that spans split into many runs: the only unit to decide past
+       * every span, a decided unit inside every span, and a `<` tested against
+       * the spans rendered after it.
+       */
+      expectLinearCost((length) => {
+        const farCandidate = `${'x '.repeat(length / 2)}*`;
+        expect(escapeMarkdownInlineWithLiterals(farCandidate, ['x'])).toBe(
+          `${'`x` '.repeat(length / 2)}\\*`,
+        );
+        const inputs: Array<[string, string[]]> = [
+          [farCandidate, ['x']],
+          ['* '.repeat(length / 2), ['*']],
+          ['<x '.repeat(length / 3), ['x']],
+        ];
+        return () => {
+          for (const [input, literals] of inputs) escapeMarkdownInlineWithLiterals(input, literals);
+        };
+      });
+    },
+    CPU_COST_TIMEOUT_MS,
+  );
 
   it('reads a table cell edged with a space and an ideographic space back under gfm', () => {
     expectSlotReadBack('table cell', ' a　', 'gfm');

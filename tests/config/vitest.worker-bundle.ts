@@ -10,6 +10,7 @@ const repoRoot = resolve(import.meta.dirname, '../..');
 export default defineConfig({
   root: repoRoot,
   test: {
+    allowOnly: false,
     include: ['tests/worker-bundle/**/*.test.ts'],
     environment: 'node',
     pool: 'forks',

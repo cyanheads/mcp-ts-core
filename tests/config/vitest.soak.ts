@@ -11,6 +11,7 @@ export default defineConfig({
   root: repoRoot,
   resolve: { tsconfigPaths: true },
   test: {
+    allowOnly: false,
     environment: 'node',
     expect: { requireAssertions: true },
     include: ['tests/soak/**/*.soak.test.ts'],

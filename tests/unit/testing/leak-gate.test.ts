@@ -2,7 +2,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 import { evidenceFilename, verifyEvidence } from '../../leaks/harness/evidence.js';
 import { findNode, runProcess } from '../../leaks/harness/process.js';
 
@@ -13,13 +13,15 @@ function temp() {
   directories.push(directory);
   return directory;
 }
-afterEach(() => {
+// Independent sentinel runs overlap. Keep their evidence until every child has exited.
+afterAll(() => {
   for (const directory of directories.splice(0))
     rmSync(directory, { recursive: true, force: true });
 });
 
 describe('leak gate self-tests', () => {
-  it.each([
+  // Concurrent cases count assertions on their own `expect`; the global one is shared between them.
+  it.concurrent.for([
     ['clean', null],
     ['promise', 'PROMISE'],
     ['adopted', 'PROMISE'],
@@ -30,9 +32,10 @@ describe('leak gate self-tests', () => {
     ['descendant-socket', 'TCPSERVERWRAP'],
     ['finalizer-promise', 'PROMISE'],
     ['finalizer-unref', 'Timeout'],
-  ])(
+  ] as const)(
     'returns a failing process status for retained resources: %s',
-    async (mode, type) => {
+    { timeout: 25_000 },
+    async ([mode, type], { expect }) => {
       const directory = temp();
       const result = await runProcess(
         node,
@@ -58,7 +61,6 @@ describe('leak gate self-tests', () => {
         expect(verifyEvidence(directory)).toHaveLength(1);
       }
     },
-    25_000,
   );
 
   it('fails when an unattributed finalizer keeps the actual test worker alive', async () => {
@@ -130,6 +132,7 @@ describe('leak gate self-tests', () => {
     'missing file',
     'retained resource',
     'unknown startup',
+    'misattributed promise',
     'missing lifetime',
     'forced worker exit',
     'worker timeout',
@@ -159,7 +162,16 @@ describe('leak gate self-tests', () => {
           startup:
             mode === 'unknown startup'
               ? [{ id: 2, type: 'UnknownAddonResource', stack: 'test stack', owner: 'unknown' }]
-              : [],
+              : mode === 'misattributed promise'
+                ? [
+                    {
+                      id: 2,
+                      type: 'PROMISE',
+                      stack: 'test stack',
+                      owner: 'node:stream/web: Node environment',
+                    },
+                  ]
+                : [],
         }),
       );
     if (mode !== 'missing lifetime')

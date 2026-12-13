@@ -21,7 +21,7 @@ export function findNode(path = process.env.PATH ?? ''): string {
       // This PATH entry is not a usable Node executable; inspect the next candidate.
     }
   }
-  throw new Error('test:leaks requires real Node >=24 on PATH (Bun shims do not qualify)');
+  throw new Error('This test suite requires real Node >=24 on PATH (Bun shims do not qualify)');
 }
 
 /** Wait for natural process completion. Timeout termination is always a failed result. */

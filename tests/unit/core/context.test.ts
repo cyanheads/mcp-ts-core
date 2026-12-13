@@ -945,7 +945,7 @@ describe('ContextState (ctx.state)', () => {
     const ctx = createContext(buildDeps({ appContext: buildAppContext({ tenantId: 'tenant-a' }) }));
     const schema = z.object({ count: z.number() });
 
-    await ctx.state.set('item-2', { count: 5 });
+    await ctx.state.set('item-2', { count: 5, extra: 'removed by the schema' });
     const value = await ctx.state.get('item-2', schema);
 
     expect(value).toEqual({ count: 5 });
@@ -957,7 +957,12 @@ describe('ContextState (ctx.state)', () => {
 
     await ctx.state.set('item-3', { count: 'not-a-number' });
 
-    await expect(ctx.state.get('item-3', schema)).rejects.toThrow();
+    await expect(ctx.state.get('item-3', schema)).rejects.toMatchObject({
+      name: 'ZodError',
+      issues: [
+        expect.objectContaining({ code: 'invalid_type', path: ['count'], expected: 'number' }),
+      ],
+    });
   });
 
   it('get returns null for a missing key even when a schema is supplied, without parsing null', async () => {
@@ -1071,6 +1076,21 @@ describe('ContextState (ctx.state)', () => {
     expect(page.items).toEqual([{ key: 'k-1', value: { v: 1 } }]);
   });
 
+  it('does not start a batch read when the caller cancels while listing keys', async () => {
+    const controller = new AbortController();
+    const reason = new Error('request ended during list');
+    const storage = new StorageService(new InMemoryProvider());
+    vi.spyOn(storage, 'list').mockImplementationOnce(async () => {
+      controller.abort(reason);
+      return { keys: ['item'] };
+    });
+    const read = vi.spyOn(storage, 'getMany');
+    const ctx = createContext(buildDeps({ storage, signal: controller.signal }));
+
+    await expect(ctx.state.list()).rejects.toBe(reason);
+    expect(read).not.toHaveBeenCalled();
+  });
+
   it('scopes state by tenant so two contexts sharing one StorageService cannot read each other', async () => {
     const storage = new StorageService(new InMemoryProvider());
     const ctxA = createContext(
@@ -1154,12 +1174,17 @@ describe('ContextState (ctx.state)', () => {
     );
 
     expect(ctx.tenantId).toBeUndefined();
-    await expect(ctx.state.get('any-key')).rejects.toMatchObject({
+    const missingTenant = {
       code: JsonRpcErrorCode.InvalidRequest,
-    });
-    await expect(ctx.state.set('any-key', 1)).rejects.toMatchObject({
-      code: JsonRpcErrorCode.InvalidRequest,
-    });
+      message: expect.stringContaining('tenantId required'),
+    };
+    await expect(ctx.state.get('any-key')).rejects.toMatchObject(missingTenant);
+    await expect(ctx.state.set('any-key', 1)).rejects.toMatchObject(missingTenant);
+    await expect(ctx.state.delete('any-key')).rejects.toMatchObject(missingTenant);
+    await expect(ctx.state.setMany(new Map([['any-key', 1]]))).rejects.toMatchObject(missingTenant);
+    await expect(ctx.state.list()).rejects.toMatchObject(missingTenant);
+    expect(() => ctx.state.getMany(['any-key'])).toThrow(expect.objectContaining(missingTenant));
+    expect(() => ctx.state.deleteMany(['any-key'])).toThrow(expect.objectContaining(missingTenant));
   });
 
   it('short-circuits every state operation on an already-aborted signal', async () => {
@@ -1174,7 +1199,8 @@ describe('ContextState (ctx.state)', () => {
     };
     const fakeStorage = methods as unknown as StorageService;
     const controller = new AbortController();
-    controller.abort();
+    const reason = new Error('request ended before storage');
+    controller.abort(reason);
 
     const ctx = createContext(
       buildDeps({
@@ -1184,13 +1210,13 @@ describe('ContextState (ctx.state)', () => {
       }),
     );
 
-    await expect(ctx.state.get('any-key')).rejects.toThrow();
-    await expect(ctx.state.set('any-key', 1)).rejects.toThrow();
-    await expect(ctx.state.delete('any-key')).rejects.toThrow();
-    expect(() => ctx.state.getMany(['any-key'])).toThrow();
-    expect(() => ctx.state.deleteMany(['any-key'])).toThrow();
-    await expect(ctx.state.setMany(new Map([['any-key', 1]]))).rejects.toThrow();
-    await expect(ctx.state.list('any-key')).rejects.toThrow();
+    await expect(ctx.state.get('any-key')).rejects.toBe(reason);
+    await expect(ctx.state.set('any-key', 1)).rejects.toBe(reason);
+    await expect(ctx.state.delete('any-key')).rejects.toBe(reason);
+    expect(() => ctx.state.getMany(['any-key'])).toThrow(reason);
+    expect(() => ctx.state.deleteMany(['any-key'])).toThrow(reason);
+    await expect(ctx.state.setMany(new Map([['any-key', 1]]))).rejects.toBe(reason);
+    await expect(ctx.state.list('any-key')).rejects.toBe(reason);
     for (const method of Object.values(methods)) expect(method).not.toHaveBeenCalled();
   });
 });

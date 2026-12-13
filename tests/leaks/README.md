@@ -1,7 +1,7 @@
 # Lifecycle gate
 
 `bun run test:leaks` runs the root Vitest runtime projects on real Node >=24:
-unit, compliance, smoke, and fuzz. Root type checks still run; integration and
+unit, compliance, contract, smoke, and fuzz. Root type checks still run. Integration and
 Workerd are separate lanes and are not measured here. File filters work as with
 Vitest: `bun run test:leaks tests/unit/services/llm/providers/openrouter.provider.test.ts`.
 
@@ -14,8 +14,8 @@ Pending promises that have become unreachable pass. Retained unresolved promises
 live timers (including unref'd timers), open sockets, and unclassified operation
 resources fail. The observer never inherits Vitest's broad resource-type ignores.
 
-Node's default DNS resolver and DuckDB's native reference reaper belong to their
-module/Node environment. Their exact import-time allocation IDs are inventoried
+Node's default DNS resolver, the internal Web Streams promise, and DuckDB's native
+reference reaper live for the module's lifetime. Their import-time allocation IDs are inventoried
 separately. Only those declared owners qualify; later allocations from their
 callbacks remain operations. A separate child loads both modules, runs and closes
 five real DuckDB database/connection/query cycles, and must exit naturally. A

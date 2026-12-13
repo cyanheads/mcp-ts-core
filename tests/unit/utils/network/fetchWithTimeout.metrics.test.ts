@@ -39,9 +39,12 @@ describe('fetchWithTimeout – http.client.request.duration histogram', () => {
   });
 
   it('uses the correct metric name and unit via createHistogram', async () => {
+    // The histogram is created lazily once per module, even if a previous test cleared the spy.
+    vi.resetModules();
+    const { fetchWithTimeout: firstFetch } = await import('@/utils/network/fetchWithTimeout.js');
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('ok', { status: 200 }));
 
-    await (await fetchWithTimeout('https://api.example.com/data', 5000, context)).text();
+    await (await firstFetch('https://api.example.com/data', 5000, context)).text();
 
     expect(createHistogramMock).toHaveBeenCalledWith(
       'http.client.request.duration',

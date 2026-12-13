@@ -1856,6 +1856,17 @@ describe('canvas · DuckDB round trip', () => {
       expect((await instance.describe({ tableName: 'rows' }))[0]?.rowCount).toBe(3);
     });
 
+    it('keeps the previous rows and TTL when the replacement has no columns', async () => {
+      await instance.registerTable('columnless', [{ id: 1 }], { ttlMs: 60_000 });
+      await expect(instance.registerTable('columnless', [{}])).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { tableName: 'columnless' },
+      });
+      const [table] = await instance.describe({ tableName: 'columnless' });
+      expect(table?.expiresAt).toBeDefined();
+      expect(await rowsOf(instance, 'columnless')).toEqual([{ id: '1' }]);
+    });
+
     it('keeps the previous table when a value fails conversion', async () => {
       await instance.registerTable('ts', [{ d: '2024-01-01T00:00:00Z' }], { schema: tsSchema });
 
@@ -3294,7 +3305,10 @@ describe('canvas · export of wide rows', () => {
       const stream = new WritableStream<Uint8Array>({
         write(chunk) {
           bytes += chunk.byteLength;
-          for (const byte of chunk) if (byte === 0x0a) lines += 1;
+          // Native search: a JS loop over every byte of 82 MB costs more than the export itself.
+          for (let at = chunk.indexOf(0x0a); at !== -1; at = chunk.indexOf(0x0a, at + 1)) {
+            lines += 1;
+          }
         },
       });
       const result = await wide.export(table, { format, stream });
@@ -4399,6 +4413,10 @@ describe('canvas · cancellation before execution', () => {
       ctx,
     );
     await provider.registerTable('earlyab001', 'small', [{ x: 1 }, { x: 2 }, { x: 3 }], ctx);
+    // The success case publishes tables and a view. Keep the abort fixtures pristine in any order.
+    await provider.initCanvas('success001', ctx);
+    await provider.initCanvas('success002', ctx);
+    await provider.registerTable('success001', 'small', [{ x: 1 }, { x: 2 }, { x: 3 }], ctx);
     // Path-export publication runs on a canvas of its own, keeping the table
     // lists the cases above assert unchanged.
     await provider.initCanvas('earlyab003', ctx);
@@ -4456,6 +4474,7 @@ describe('canvas · cancellation before execution', () => {
     vi.restoreAllMocks();
     await provider?.shutdown();
     await rm(exportRoot, { recursive: true, force: true });
+    expect([...opened].filter((connection) => !closed.has(connection))).toEqual([]);
   });
 
   /** How `run` settled, and how long it took. */
@@ -4820,18 +4839,18 @@ describe('canvas · cancellation before execution', () => {
 
   it('closes every per-call connection and still answers each entry point un-aborted', async () => {
     const signal = new AbortController().signal;
-    const result = await provider.query('earlyab001', 'SELECT x FROM small ORDER BY x', ctx, {
+    const result = await provider.query('success001', 'SELECT x FROM small ORDER BY x', ctx, {
       signal,
     });
     // Sniffed as BIGINT, which DuckDB returns as a string.
     expect(result.rows).toEqual([{ x: '1' }, { x: '2' }, { x: '3' }]);
-    const registered = await provider.query('earlyab001', 'SELECT x * 10 AS y FROM small', ctx, {
+    const registered = await provider.query('success001', 'SELECT x * 10 AS y FROM small', ctx, {
       signal,
       registerAs: 'scaled',
     });
     expect(registered).toMatchObject({ tableName: 'scaled', rowCount: 3, columns: ['y'] });
     const view = await provider.registerView(
-      'earlyab001',
+      'success001',
       'small_view',
       'SELECT x FROM small',
       ctx,
@@ -4841,7 +4860,7 @@ describe('canvas · cancellation before execution', () => {
     );
     expect(view.viewName).toBe('small_view');
     const exported = await provider.export(
-      'earlyab001',
+      'success001',
       'scaled',
       { format: 'csv', path: 'scaled.csv' },
       ctx,
@@ -4849,8 +4868,8 @@ describe('canvas · cancellation before execution', () => {
     );
     expect(exported.rowCount).toBe(3);
     const imported = await provider.importFrom(
-      'earlyab002',
-      'earlyab001',
+      'success002',
+      'success001',
       'scaled',
       'scaled',
       ctx,

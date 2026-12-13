@@ -16,7 +16,7 @@ import {
   getErrorCategory,
 } from '@/utils/internal/error-handler/mappings.js';
 import { defaultIsTransient, withRetry } from '@/utils/network/retry.js';
-import { expectLinearCost } from '../../../../helpers/cpu-time.js';
+import { CPU_COST_TIMEOUT_MS, expectLinearCost } from '../../../../helpers/cpu-time.js';
 
 describe('Error Handler Mappings', () => {
   describe('getErrorCategory', () => {
@@ -528,18 +528,22 @@ describe('Error Handler Mappings', () => {
       ];
     }
 
-    it('classifies a binding message in time linear in its length', () => {
-      expectLinearCost((size) => {
-        const cases = bindingMessages(size);
-        const errors = cases.map(([message]) => new Error(message));
-        // Each message classified at this size.
-        expect(errors.map((error) => ErrorHandler.determineErrorCode(error))).toEqual(
-          cases.map(([, code]) => code),
-        );
-        return () => {
-          for (const error of errors) ErrorHandler.determineErrorCode(error);
-        };
-      });
-    }, 0);
+    it(
+      'classifies a binding message in time linear in its length',
+      () => {
+        expectLinearCost((size) => {
+          const cases = bindingMessages(size);
+          const errors = cases.map(([message]) => new Error(message));
+          // Each message classified at this size.
+          expect(errors.map((error) => ErrorHandler.determineErrorCode(error))).toEqual(
+            cases.map(([, code]) => code),
+          );
+          return () => {
+            for (const error of errors) ErrorHandler.determineErrorCode(error);
+          };
+        });
+      },
+      CPU_COST_TIMEOUT_MS,
+    );
   });
 });

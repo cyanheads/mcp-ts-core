@@ -69,6 +69,8 @@ export default defineConfig({
     noExternal: ['zod'],
   },
   test: {
+    // Local release gates run outside CI, where Vitest otherwise accepts focused tests.
+    allowOnly: false,
     /**
      * Never write a snapshot implicitly. Vitest's local default (`new`) writes a
      * missing one and passes, which would let a deleted contract pin regenerate
@@ -80,7 +82,7 @@ export default defineConfig({
     },
     coverage: {
       provider: 'istanbul',
-      reporter: ['text', 'json', 'html'],
+      reporter: ['text', 'json', 'json-summary', 'html'],
       include: ['src/**/*.ts'],
       exclude: ['src/**/*.d.ts'],
       thresholds: {
@@ -121,6 +123,7 @@ export default defineConfig({
            * lane and out of the leak gate's own project list.
            */
           name: 'leak-gate',
+          maxConcurrency: 2,
           include: ['tests/unit/testing/leak-gate.test.ts'],
           exclude: ['node_modules/**'],
         },

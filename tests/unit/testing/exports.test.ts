@@ -5,6 +5,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { createInMemoryStorage, createMockLogger } from '@/testing/index.js';
+import { JsonRpcErrorCode } from '@/types-global/errors.js';
 import type { RequestContext } from '@/utils/internal/requestContext.js';
 
 function rctx(tenantId: string): RequestContext {
@@ -41,12 +42,25 @@ describe('createMockLogger', () => {
 });
 
 describe('createInMemoryStorage', () => {
-  it('respects the maxEntries option', async () => {
+  it('rejects new keys at capacity while allowing updates and reuse of a freed slot', async () => {
     const storage = createInMemoryStorage({ maxEntries: 2 });
     const ctx = rctx('cap');
 
     await storage.set('a', 1, ctx);
     await storage.set('b', 2, ctx);
-    await expect(storage.set('c', 3, ctx)).rejects.toThrow();
+    await expect(storage.set('c', 3, ctx)).rejects.toMatchObject({
+      code: JsonRpcErrorCode.InternalError,
+      message: expect.stringContaining('capacity exceeded (max: 2)'),
+    });
+    await storage.set('a', 4, ctx);
+    expect(await storage.getMany(['a', 'b', 'c'], ctx)).toEqual(
+      new Map([
+        ['a', 4],
+        ['b', 2],
+      ]),
+    );
+    await storage.delete('b', ctx);
+    await storage.set('c', 3, ctx);
+    expect(await storage.get('c', ctx)).toBe(3);
   });
 });

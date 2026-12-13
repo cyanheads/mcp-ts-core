@@ -19,7 +19,7 @@ import {
   viewUnreadableError,
 } from '@/services/canvas/providers/duckdb/duckdbErrors.js';
 import { JsonRpcErrorCode, McpError, notFound, validationError } from '@/types-global/errors.js';
-import { expectLinearCost } from '../../../helpers/cpu-time.js';
+import { CPU_COST_TIMEOUT_MS, expectLinearCost } from '../../../helpers/cpu-time.js';
 
 /**
  * Messages measured from `@duckdb/node-api` 1.5.5 (#565). The caller-side
@@ -694,93 +694,105 @@ const CATALOG_HINT =
   "Correct the function, type, collation, or schema name the message reports missing — list the staged tables with this server's dataframe-describe tool.";
 
 describe('engine-message classification cost', () => {
-  it('classifies an engine message in time linear in its length', () => {
-    expectLinearCost((size) => {
-      const errors = engineMessages(size);
-      // Each message classified at this size, its host paths redacted throughout.
-      const classified = errors.map(
-        (err) => classifyDuckdbError(err, ['/srv/exports', '/tmp/mcp-canvas-x']) as McpError,
-      );
-      expect(classified.map((mcp) => mcp.data?.reason)).toEqual([
-        undefined,
-        undefined,
-        undefined,
-        'sql_execution_error',
-        undefined,
-        undefined,
-        'sql_parse_error',
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        'missing_table',
-        undefined,
-        'sql_execution_error',
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-      ]);
-      expect(classified[8]?.message).not.toContain('/srv/exports');
-      expect(classified[12]?.message).not.toContain('Possible solutions');
-      return () => {
-        for (const err of errors) classifyDuckdbError(err, ['/srv/exports', '/tmp/mcp-canvas-x']);
-      };
-    });
-  }, 0);
+  it(
+    'classifies an engine message in time linear in its length',
+    () => {
+      expectLinearCost((size) => {
+        const errors = engineMessages(size);
+        // Each message classified at this size, its host paths redacted throughout.
+        const classified = errors.map(
+          (err) => classifyDuckdbError(err, ['/srv/exports', '/tmp/mcp-canvas-x']) as McpError,
+        );
+        expect(classified.map((mcp) => mcp.data?.reason)).toEqual([
+          undefined,
+          undefined,
+          undefined,
+          'sql_execution_error',
+          undefined,
+          undefined,
+          'sql_parse_error',
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          'missing_table',
+          undefined,
+          'sql_execution_error',
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+        ]);
+        expect(classified[8]?.message).not.toContain('/srv/exports');
+        expect(classified[12]?.message).not.toContain('Possible solutions');
+        return () => {
+          for (const err of errors) classifyDuckdbError(err, ['/srv/exports', '/tmp/mcp-canvas-x']);
+        };
+      });
+    },
+    CPU_COST_TIMEOUT_MS,
+  );
 
-  it('picks a prepare-failure hint in time linear in the message length', () => {
-    expectLinearCost((size) => {
-      const messages = engineMessages(size).map((err) => err.message);
-      // Each message's class read at this size.
-      expect(messages.map((message) => prepareFailureRecovery(message))).toEqual([
-        BINDER_HINT,
-        BINDER_HINT,
-        BINDER_HINT,
-        CONSTANT_ARGUMENT_HINT,
-        BINDER_HINT,
-        BINDER_HINT,
-        PARSE_HINT,
-        CATALOG_HINT,
-        "Send a read-only SELECT over the staged tables — list them with this server's dataframe-describe tool. This surface reads no files and cannot create, alter, or drop anything.",
-        BINDER_HINT,
-        CATALOG_HINT,
-        CATALOG_HINT,
-        BINDER_HINT,
-        CONSTANT_ARGUMENT_HINT,
-        CATALOG_HINT,
-        CATALOG_HINT,
-        BINDER_HINT,
-        CATALOG_HINT,
-        CATALOG_HINT,
-        CATALOG_HINT,
-        CATALOG_HINT,
-      ]);
-      return () => {
-        for (const message of messages) prepareFailureRecovery(message);
-      };
-    });
-  }, 0);
+  it(
+    'picks a prepare-failure hint in time linear in the message length',
+    () => {
+      expectLinearCost((size) => {
+        const messages = engineMessages(size).map((err) => err.message);
+        // Each message's class read at this size.
+        expect(messages.map((message) => prepareFailureRecovery(message))).toEqual([
+          BINDER_HINT,
+          BINDER_HINT,
+          BINDER_HINT,
+          CONSTANT_ARGUMENT_HINT,
+          BINDER_HINT,
+          BINDER_HINT,
+          PARSE_HINT,
+          CATALOG_HINT,
+          "Send a read-only SELECT over the staged tables — list them with this server's dataframe-describe tool. This surface reads no files and cannot create, alter, or drop anything.",
+          BINDER_HINT,
+          CATALOG_HINT,
+          CATALOG_HINT,
+          BINDER_HINT,
+          CONSTANT_ARGUMENT_HINT,
+          CATALOG_HINT,
+          CATALOG_HINT,
+          BINDER_HINT,
+          CATALOG_HINT,
+          CATALOG_HINT,
+          CATALOG_HINT,
+          CATALOG_HINT,
+        ]);
+        return () => {
+          for (const message of messages) prepareFailureRecovery(message);
+        };
+      });
+    },
+    CPU_COST_TIMEOUT_MS,
+  );
 
-  it('reads a name clash a CTAS, a view definition, or a drop raises in time linear in the message length', () => {
-    expectLinearCost((size) => {
-      const errors = engineMessages(size);
-      // Which messages each read matches at this size: one each, the rest near-misses.
-      const matching = (read: (err: unknown) => boolean) =>
-        errors.flatMap((err, index) => (read(err) ? [index] : []));
-      expect(matching(isCtasNameTaken)).toEqual([15]);
-      expect(matching(isViewOverTable)).toEqual([18]);
-      expect(matching(isDropOverView)).toEqual([20]);
-      return () => {
-        for (const err of errors) {
-          isCtasNameTaken(err);
-          isViewOverTable(err);
-          isDropOverView(err);
-        }
-      };
-    });
-  }, 0);
+  it(
+    'reads a name clash a CTAS, a view definition, or a drop raises in time linear in the message length',
+    () => {
+      expectLinearCost((size) => {
+        const errors = engineMessages(size);
+        // Which messages each read matches at this size: one each, the rest near-misses.
+        const matching = (read: (err: unknown) => boolean) =>
+          errors.flatMap((err, index) => (read(err) ? [index] : []));
+        expect(matching(isCtasNameTaken)).toEqual([15]);
+        expect(matching(isViewOverTable)).toEqual([18]);
+        expect(matching(isDropOverView)).toEqual([20]);
+        return () => {
+          for (const err of errors) {
+            isCtasNameTaken(err);
+            isViewOverTable(err);
+            isDropOverView(err);
+          }
+        };
+      });
+    },
+    CPU_COST_TIMEOUT_MS,
+  );
 });

@@ -4,7 +4,7 @@ export function leakTimer() {
   setInterval(() => {}, 60_000);
 }
 export function leakSocket() {
-  createServer().listen(0);
+  createServer().listen(0, '127.0.0.1');
 }
 
 export function installFinalizer(mode) {

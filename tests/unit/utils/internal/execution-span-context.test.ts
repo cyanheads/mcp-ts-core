@@ -1,6 +1,8 @@
 /**
  * @fileoverview Verifies that a handler's `ctx.traceId` / `ctx.spanId` name the
- * execution span the handler runs in, on every transport (#296). Runs against a
+ * execution span the handler runs in, on every transport (#296), and that the
+ * execution span nests under the MCP SDK's request span, itself parented on a
+ * caller's `params._meta.traceparent` (SEP-414). Runs against a
  * real OpenTelemetry tracer provider and the unmocked handler factories — the
  * defect this covers is an ordering between two real subsystems, so a mocked
  * tracer or a mocked `measure*Execution` would assert the fix rather than the
@@ -8,7 +10,13 @@
  * @module tests/unit/utils/internal/execution-span-context.test
  */
 
-import { context as otelContext, trace } from '@opentelemetry/api';
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
+import {
+  context as otelContext,
+  propagation,
+  type TextMapPropagator,
+  trace,
+} from '@opentelemetry/api';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
 import {
   InMemorySpanExporter,
@@ -18,12 +26,17 @@ import {
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
 
+import { config } from '@/config/index.js';
 import type { Context } from '@/core/context.js';
+import { PromptRegistry } from '@/mcp-server/prompts/prompt-registration.js';
+import { ResourceRegistry } from '@/mcp-server/resources/resource-registration.js';
 import {
   type AnyResourceDefinition,
   resource,
 } from '@/mcp-server/resources/utils/resourceDefinition.js';
 import { createResourceHandler } from '@/mcp-server/resources/utils/resourceHandlerFactory.js';
+import { createMcpServerInstance } from '@/mcp-server/server.js';
+import { ToolRegistry } from '@/mcp-server/tools/tool-registration.js';
 import { type AnyToolDefinition, tool } from '@/mcp-server/tools/utils/toolDefinition.js';
 import { createToolHandler } from '@/mcp-server/tools/utils/toolHandlerFactory.js';
 import { logger } from '@/utils/internal/logger.js';
@@ -179,6 +192,89 @@ describe('handler context binds to its execution span (#296)', () => {
       expect(captured?.traceId).toBe(request.traceId);
       expect(captured?.spanId).toBe(execution.spanContext().spanId);
       expect(captured?.spanId).not.toBe(request.spanId);
+    });
+  });
+
+  describe('under the MCP SDK request span (SEP-414)', () => {
+    let captured: Context | undefined;
+
+    const def = tool('span_probe', {
+      description: 'Captures the context it is handed.',
+      input: z.object({ n: z.number().describe('A number.') }),
+      output: z.object({ n: z.number().describe('The same number.') }),
+      handler: (input, ctx) => {
+        captured = ctx;
+        return { n: input.n };
+      },
+    });
+
+    /** W3C `traceparent` alone, the trace context a caller puts in `params._meta`. */
+    const traceparentPropagator: TextMapPropagator = {
+      inject: (ctx, carrier, setter) => {
+        const span = trace.getSpanContext(ctx);
+        if (!span) return;
+        const flags = span.traceFlags.toString(16).padStart(2, '0');
+        setter.set(carrier, 'traceparent', `00-${span.traceId}-${span.spanId}-${flags}`);
+      },
+      extract: (ctx, carrier, getter) => {
+        const value = getter.get(carrier, 'traceparent');
+        const match =
+          typeof value === 'string'
+            ? /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/.exec(value)
+            : null;
+        if (!match) return ctx;
+        return trace.setSpanContext(ctx, {
+          traceId: match[1]!,
+          spanId: match[2]!,
+          traceFlags: Number.parseInt(match[3]!, 16),
+          isRemote: true,
+        });
+      },
+      fields: () => ['traceparent'],
+    };
+
+    beforeAll(() => {
+      propagation.setGlobalPropagator(traceparentPropagator);
+    });
+
+    afterAll(() => {
+      propagation.disable();
+    });
+
+    it('parents the SDK server span on the caller traceparent and the execution span on it', async () => {
+      const callerTraceId = '0af7651916cd43dd8448eb211c80319c';
+      const callerSpanId = 'b7ad6b7169203331';
+      const server = await createMcpServerInstance({
+        config,
+        openTelemetry: true,
+        promptRegistry: new PromptRegistry([], logger),
+        resourceRegistry: new ResourceRegistry([], services),
+        toolRegistry: new ToolRegistry([def as AnyToolDefinition], services),
+      });
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      const client = new Client({ name: 'span-test-client', version: '0.0.0' });
+      await server.connect(serverTransport);
+      await client.connect(clientTransport);
+      try {
+        await client.callTool({
+          name: 'span_probe',
+          arguments: { n: 4 },
+          _meta: { traceparent: `00-${callerTraceId}-${callerSpanId}-01` },
+        });
+      } finally {
+        await client.close();
+        await server.close();
+      }
+
+      const request = exportedSpan('tools/call span_probe');
+      const execution = exportedSpan('tool_execution:span_probe');
+
+      expect(request.instrumentationScope.name).toBe('@modelcontextprotocol/server');
+      expect(request.spanContext().traceId).toBe(callerTraceId);
+      expect(request.parentSpanContext?.spanId).toBe(callerSpanId);
+      expect(execution.spanContext().traceId).toBe(callerTraceId);
+      expect(execution.parentSpanContext?.spanId).toBe(request.spanContext().spanId);
+      expect(captured?.traceId).toBe(callerTraceId);
     });
   });
 });

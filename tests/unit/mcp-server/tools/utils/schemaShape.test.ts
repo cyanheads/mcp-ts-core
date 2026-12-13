@@ -23,7 +23,7 @@ import {
   stepInto,
   type TransformCache,
 } from '@/mcp-server/tools/utils/schemaShape.js';
-import { cpuMs } from '../../../../helpers/cpu-time.js';
+import { CPU_COST_TIMEOUT_MS, cpuMs } from '../../../../helpers/cpu-time.js';
 
 const byId = z.object({ mode: z.literal('byId'), id: z.string() });
 const byName = z.object({ mode: z.literal('byName'), name: z.string() });
@@ -639,30 +639,34 @@ describe('argumentAt (#599)', () => {
       });
     });
 
-    it('walks in time linear in the depth', () => {
-      const deepest = 2_000;
-      /** Thread-CPU ms of walking `deepest` levels' worth of paths `depth` levels deep, best of 3. */
-      const walkCost = (depth: number): number => {
-        const { args, path } = nested(depth);
-        const walks = deepest / depth;
-        const walk = () => {
-          for (let i = 0; i < walks; i++) argumentAt(tree, path, args);
+    it(
+      'walks in time linear in the depth',
+      () => {
+        const deepest = 2_000;
+        /** Thread-CPU ms of walking `deepest` levels' worth of paths `depth` levels deep, best of 3. */
+        const walkCost = (depth: number): number => {
+          const { args, path } = nested(depth);
+          const walks = deepest / depth;
+          const walk = () => {
+            for (let i = 0; i < walks; i++) argumentAt(tree, path, args);
+          };
+          walk();
+          return cpuMs(walk);
         };
-        walk();
-        return cpuMs(walk);
-      };
 
-      const shallow = walkCost(125);
-      const deep = walkCost(deepest);
+        const shallow = walkCost(125);
+        const deep = walkCost(deepest);
 
-      /**
-       * Each side walks 2,000 levels in all: linear is ~1×, a re-walk of the
-       * rest of the path at every union ~16×.
-       */
-      expect(deep / shallow).toBeLessThan(4);
-      // Under a few ms on Bun and Node; re-walking at every union took ~0.5 s.
-      expect(deep).toBeLessThan(100);
-    });
+        /**
+         * Each side walks 2,000 levels in all: linear is ~1×, a re-walk of the
+         * rest of the path at every union ~16×.
+         */
+        expect(deep / shallow).toBeLessThan(4);
+        // Under a few ms on Bun and Node; re-walking at every union took ~0.5 s.
+        expect(deep).toBeLessThan(100);
+      },
+      CPU_COST_TIMEOUT_MS,
+    );
   });
 
   describe('through a plain union whose options both hold the path, at every level', () => {
@@ -715,34 +719,38 @@ describe('argumentAt (#599)', () => {
         'routesThroughPipeAt',
         (args: unknown, path: PropertyKey[]) => routesThroughPipeAt(tree, path, args),
       ],
-    ])('walks with %s in time linear in the depth', (_label, walk) => {
-      for (const depth of [8, 12, 16, 20, 24]) {
-        const { args, path } = nested(depth);
-        // Checked per depth first, so a walk that doubles per level fails at 16 rather than running on.
-        expect(
-          cpuMs(() => walk(args, path)),
-          `depth ${depth}`,
-        ).toBeLessThan(25);
-      }
+    ])(
+      'walks with %s in time linear in the depth',
+      (_label, walk) => {
+        for (const depth of [8, 12, 16, 20, 24]) {
+          const { args, path } = nested(depth);
+          // Checked per depth first, so a walk that doubles per level fails at 16 rather than running on.
+          expect(
+            cpuMs(() => walk(args, path)),
+            `depth ${depth}`,
+          ).toBeLessThan(25);
+        }
 
-      const deepest = 200;
-      /** Thread-CPU ms of walking `deepest` levels' worth of paths `depth` levels deep, best of 3. */
-      const walkCost = (depth: number): number => {
-        const { args, path } = nested(depth);
-        const walks = deepest / depth;
-        const walkAll = () => {
-          for (let i = 0; i < walks; i++) walk(args, path);
+        const deepest = 200;
+        /** Thread-CPU ms of walking `deepest` levels' worth of paths `depth` levels deep, best of 3. */
+        const walkCost = (depth: number): number => {
+          const { args, path } = nested(depth);
+          const walks = deepest / depth;
+          const walkAll = () => {
+            for (let i = 0; i < walks; i++) walk(args, path);
+          };
+          walkAll();
+          return cpuMs(walkAll);
         };
-        walkAll();
-        return cpuMs(walkAll);
-      };
 
-      /**
-       * Each side walks 200 levels in all: linear is ~1×, a re-walk of the
-       * path from the root at every step ~8×.
-       */
-      expect(walkCost(deepest) / walkCost(25)).toBeLessThan(4);
-    });
+        /**
+         * Each side walks 200 levels in all: linear is ~1×, a re-walk of the
+         * path from the root at every step ~8×.
+         */
+        expect(walkCost(deepest) / walkCost(25)).toBeLessThan(4);
+      },
+      CPU_COST_TIMEOUT_MS,
+    );
   });
 });
 

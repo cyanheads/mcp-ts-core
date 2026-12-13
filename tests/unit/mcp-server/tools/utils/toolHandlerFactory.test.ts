@@ -25,7 +25,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { JsonRpcErrorCode, McpError } from '@/types-global/errors.js';
 import { readCommonMark } from '../../../../helpers/commonmark.js';
-import { cpuMsAsync, expectLinearCost } from '../../../../helpers/cpu-time.js';
+import { CPU_COST_TIMEOUT_MS, cpuMsAsync, expectLinearCost } from '../../../../helpers/cpu-time.js';
 import type { ServerContextOverrides } from '../../../../helpers/server-context.js';
 import {
   EVERY_INPUT_CAPABILITY,
@@ -2593,7 +2593,7 @@ describe('createToolHandler', () => {
           expect(at80k).toBeLessThan(2_000);
           expect(responseBytes(await reject(caps, args(80_000)))).toBeLessThan(8 * 1_024);
         },
-        120_000,
+        CPU_COST_TIMEOUT_MS,
       );
 
       describe('a recursive union whose branches share one clause list', () => {
@@ -2732,19 +2732,23 @@ describe('createToolHandler', () => {
           }
         });
 
-        it('answers one bad leaf in time linear in its depth', async () => {
-          const costs: number[] = [];
-          await rejectionCost(nested(8), filters);
-          for (const depth of [8, 12, 16, 20, 24]) {
-            const cost = await rejectionCost(nested(depth), filters);
-            // Checked per depth, so a walk that doubles per level fails at 16 rather than running on.
-            expect(cost, `depth ${depth}`).toBeLessThan(100);
-            costs.push(cost);
-          }
+        it(
+          'answers one bad leaf in time linear in its depth',
+          async () => {
+            const costs: number[] = [];
+            await rejectionCost(nested(8), filters);
+            for (const depth of [8, 12, 16, 20, 24]) {
+              const cost = await rejectionCost(nested(depth), filters);
+              // Checked per depth, so a walk that doubles per level fails at 16 rather than running on.
+              expect(cost, `depth ${depth}`).toBeLessThan(100);
+              costs.push(cost);
+            }
 
-          // 3× the depth: linear is ~3×, quadratic 9×, a walk of every path 65,536×.
-          expect(costs[4]! / costs[0]!).toBeLessThan(6);
-        }, 60_000);
+            // 3× the depth: linear is ~3×, quadratic 9×, a walk of every path 65,536×.
+            expect(costs[4]! / costs[0]!).toBeLessThan(6);
+          },
+          CPU_COST_TIMEOUT_MS,
+        );
       });
     });
   });
@@ -3908,88 +3912,104 @@ describe('createToolHandler', () => {
         );
       });
 
-      it('renders in time linear in the length of the message and hint', () => {
+      describe('rendered in time linear in the length of the message and hint', () => {
         /** `unit` repeated to `length` characters. */
         const fill = (unit: string, length: number) =>
           unit.repeat(Math.ceil(length / unit.length)).slice(0, length);
         const ids = Array.from({ length: 100 }, (_, i) => `id${String(i * 37).padStart(5, '0')}`);
         /**
-         * One error per kind of literal set a handler declares — one value, a
-         * handful that overlap one another, about a hundred identifiers, one
-         * value echoed from the call, as long as the rest of the text the call
-         * controls, one inside a longer run of its own character that touches
-         * it at every start, and a short value on every line beside a long one
-         * that never occurs — each quoting its values through about `length`
+         * An error that quotes its declared values through about `length`
          * characters of message and hint, with the text it renders at that
          * size where it is known.
          */
-        const errors: Array<
-          (length: number) => {
-            hint: string;
-            literals: string[];
-            message: string;
-            rendersAs?: string;
-          }
-        > = [
-          (length) => ({
-            message: fill(`Ticket ${TICKET} holds *2* <queries> & ${TICKET}_x; `, length / 2),
-            hint: fill(`Re-call with "${TICKET}" or \`list\` it. `, length / 2),
-            literals: [TICKET],
-          }),
-          (length) => ({
-            message: fill('a-b-c-d-e a-b-c-d_ xa-b c c-c ', length / 2),
-            hint: fill('a-b-c-d-e-f-g ', length / 2),
-            literals: ['a-b', 'a-b-c', 'b-c', 'c', 'a-b-c-d-e'],
-          }),
-          (length) => ({
-            message: fill(`${ids.join(', ')} xid00037 id0003 `, length / 2),
-            hint: fill(`${ids.slice(0, 10).join(' ')} `, length / 2),
-            literals: ids,
-          }),
-          (length) => {
-            const echo = `${fill('a-', length / 4)}z`;
-            return {
-              message: `No page for ${fill('a-', length / 2)}; ticket ${echo} expired.`,
-              hint: `Re-call with ${echo}.`,
-              literals: [echo],
-              rendersAs: `Error: No page for ${fill('a-', length / 2)}; ticket \`${echo}\` expired.\n\nRecovery: Re-call with \`${echo}\`.`,
-            };
-          },
-          (length) => {
-            const run = fill('a', length / 2);
-            return {
-              message: `Key ${run} here.`,
-              hint: `Re-call with ${run}b.`,
-              literals: [fill('a', length / 8)],
-              rendersAs: `Error: Key ${run} here.\n\nRecovery: Re-call with ${run}b.`,
-            };
-          },
-          (length) => {
-            const lines = Math.floor(length / 10);
-            const units = Math.floor(length / 12);
-            return {
-              message: 'id x\n'.repeat(lines),
-              hint: `${'§1 id '.repeat(units)}\ny`,
-              literals: ['id', fill('i', length / 8)],
-              rendersAs: `Error: ${Array(lines).fill('`id` x').join('\\\n')}&#10;\n\nRecovery: ${'§1 `id` '.repeat(units).slice(0, -1)}&#32;\\\ny`,
-            };
-          },
-        ];
+        type DeclaredError = (length: number) => {
+          hint: string;
+          literals: string[];
+          message: string;
+          rendersAs?: string;
+        };
 
-        for (const error of errors) {
-          expectLinearCost((length) => {
-            const { message, hint, literals, rendersAs } = error(length);
-            const render = () =>
-              buildToolErrorResult(
-                JsonRpcErrorCode.NotFound,
-                message,
-                { recovery: { hint } },
-                literals,
-              );
-            if (rendersAs !== undefined) expect(rendered(render())).toBe(rendersAs);
-            return render;
-          });
-        }
+        /** One per kind of literal set a handler declares. */
+        it.each<[string, DeclaredError]>([
+          [
+            'one value',
+            (length) => ({
+              message: fill(`Ticket ${TICKET} holds *2* <queries> & ${TICKET}_x; `, length / 2),
+              hint: fill(`Re-call with "${TICKET}" or \`list\` it. `, length / 2),
+              literals: [TICKET],
+            }),
+          ],
+          [
+            'a handful of values that overlap one another',
+            (length) => ({
+              message: fill('a-b-c-d-e a-b-c-d_ xa-b c c-c ', length / 2),
+              hint: fill('a-b-c-d-e-f-g ', length / 2),
+              literals: ['a-b', 'a-b-c', 'b-c', 'c', 'a-b-c-d-e'],
+            }),
+          ],
+          [
+            'about a hundred identifiers',
+            (length) => ({
+              message: fill(`${ids.join(', ')} xid00037 id0003 `, length / 2),
+              hint: fill(`${ids.slice(0, 10).join(' ')} `, length / 2),
+              literals: ids,
+            }),
+          ],
+          [
+            'one value echoed from the call, as long as the rest of the text the call controls',
+            (length) => {
+              const echo = `${fill('a-', length / 4)}z`;
+              return {
+                message: `No page for ${fill('a-', length / 2)}; ticket ${echo} expired.`,
+                hint: `Re-call with ${echo}.`,
+                literals: [echo],
+                rendersAs: `Error: No page for ${fill('a-', length / 2)}; ticket \`${echo}\` expired.\n\nRecovery: Re-call with \`${echo}\`.`,
+              };
+            },
+          ],
+          [
+            'one value inside a longer run of its own character that touches it at every start',
+            (length) => {
+              const run = fill('a', length / 2);
+              return {
+                message: `Key ${run} here.`,
+                hint: `Re-call with ${run}b.`,
+                literals: [fill('a', length / 8)],
+                rendersAs: `Error: Key ${run} here.\n\nRecovery: Re-call with ${run}b.`,
+              };
+            },
+          ],
+          [
+            'a short value on every line beside a long one that never occurs',
+            (length) => {
+              const lines = Math.floor(length / 10);
+              const units = Math.floor(length / 12);
+              return {
+                message: 'id x\n'.repeat(lines),
+                hint: `${'§1 id '.repeat(units)}\ny`,
+                literals: ['id', fill('i', length / 8)],
+                rendersAs: `Error: ${Array(lines).fill('`id` x').join('\\\n')}&#10;\n\nRecovery: ${'§1 `id` '.repeat(units).slice(0, -1)}&#32;\\\ny`,
+              };
+            },
+          ],
+        ])(
+          'quoting %s',
+          (_label, error) => {
+            expectLinearCost((length) => {
+              const { message, hint, literals, rendersAs } = error(length);
+              const render = () =>
+                buildToolErrorResult(
+                  JsonRpcErrorCode.NotFound,
+                  message,
+                  { recovery: { hint } },
+                  literals,
+                );
+              if (rendersAs !== undefined) expect(rendered(render())).toBe(rendersAs);
+              return render;
+            });
+          },
+          CPU_COST_TIMEOUT_MS,
+        );
       });
     });
   });
@@ -5012,13 +5032,15 @@ describe('createToolHandler', () => {
       async function runDeadlineFetch(
         name: string,
         requestSignal: AbortSignal,
-        deadlineMs: number,
+        deadline: AbortSignal,
+        abort: () => void,
       ) {
         const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
           (_url, init) =>
             new Promise((_resolve, reject) => {
               const signal = init?.signal;
               signal?.addEventListener('abort', () => reject(signal.reason));
+              abort();
             }),
         );
         const def = tool(name, {
@@ -5026,7 +5048,7 @@ describe('createToolHandler', () => {
           input: z.object({}),
           output: z.object({ ok: z.boolean().describe('Never returned.') }),
           handler: async (_input, ctx) => {
-            composedSignal = AbortSignal.any([ctx.signal, AbortSignal.timeout(deadlineMs)]);
+            composedSignal = AbortSignal.any([ctx.signal, deadline]);
             await fetchWithTimeout('https://upstream.example.com/data', 30_000, ctx, {
               signal: composedSignal,
             });
@@ -5044,7 +5066,13 @@ describe('createToolHandler', () => {
       it("reports the handler's own deadline as Timeout while the request is live", async () => {
         const request = new AbortController();
 
-        const result = await runDeadlineFetch('deadline_fetch_tool', request.signal, 10);
+        const deadline = new AbortController();
+        const result = await runDeadlineFetch(
+          'deadline_fetch_tool',
+          request.signal,
+          deadline.signal,
+          () => deadline.abort(new DOMException('Upstream deadline exceeded', 'TimeoutError')),
+        );
 
         // The text the agent reads carries the deadline's own reason and names no caller (#878).
         const reason = composedSignal?.reason as Error | undefined;
@@ -5059,9 +5087,12 @@ describe('createToolHandler', () => {
 
       it('reports the request being cancelled as RequestCancelled', async () => {
         const request = new AbortController();
-        setTimeout(() => request.abort('client disconnected'), 5);
-
-        const result = await runDeadlineFetch('cancelled_fetch_tool', request.signal, 30_000);
+        const result = await runDeadlineFetch(
+          'cancelled_fetch_tool',
+          request.signal,
+          new AbortController().signal,
+          () => request.abort('client disconnected'),
+        );
 
         expect(envelope(result).code).toBe(JsonRpcErrorCode.RequestCancelled);
       });

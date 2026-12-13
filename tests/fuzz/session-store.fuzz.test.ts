@@ -5,7 +5,7 @@
  */
 
 import fc from 'fast-check';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { type SessionConnection, SessionStore } from '@/mcp-server/transports/http/sessionStore.js';
 import { JsonRpcErrorCode, McpError } from '@/types-global/errors.js';
 
@@ -44,13 +44,14 @@ const identityArbitrary = fc.record({
   subject: fc.string({ minLength: 1, maxLength: 80 }),
 });
 
-/** Lets the fire-and-forget `terminate()` inside `isValidForIdentity` settle. */
-const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
-
 describe('SessionStore fuzzing', () => {
-  it('accepts valid IDs only for the identity snapshot that created them', () => {
-    fc.assert(
-      fc.property(hexIdArbitrary, identityArbitrary, (sessionId, identity) => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('accepts valid IDs only for the identity snapshot that created them', async () => {
+    await fc.assert(
+      fc.asyncProperty(hexIdArbitrary, identityArbitrary, async (sessionId, identity) => {
         const store = new SessionStore(30_000);
         try {
           store.register(sessionId, fakeConnection(), identity);
@@ -64,30 +65,34 @@ describe('SessionStore fuzzing', () => {
           // An identity-bound session is never reachable without an identity.
           expect(store.isValidForIdentity(sessionId)).toBe(false);
         } finally {
-          void store.destroy();
+          await store.destroy();
         }
       }),
       { numRuns: 100, seed: 20_260_805 },
     );
   });
 
-  it('rejects arbitrary non-session strings with InvalidParams', () => {
-    fc.assert(
-      fc.property(
-        fc.string().filter((value) => !/^[a-f0-9]{64}$/.test(value)),
-        (sessionId) => {
+  it('rejects arbitrary non-session strings with InvalidParams', async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.oneof(
+          fc.string().filter((value) => !/^[a-f0-9]{64}$/.test(value)),
+          hexIdArbitrary.map((id) => id.slice(1)),
+          hexIdArbitrary.map((id) => `${id}0`),
+          hexIdArbitrary.map((id) => `g${id.slice(1)}`),
+        ),
+        async (sessionId) => {
           const store = new SessionStore(30_000);
           try {
-            const connection = fakeConnection();
-            expect(() => store.register(sessionId, connection)).toThrowError(McpError);
-            try {
-              store.register(sessionId, connection);
-            } catch (error) {
-              expect((error as McpError).code).toBe(JsonRpcErrorCode.InvalidParams);
-            }
+            expect(() => store.register(sessionId, fakeConnection())).toThrow(
+              expect.objectContaining({
+                constructor: McpError,
+                code: JsonRpcErrorCode.InvalidParams,
+              }),
+            );
             expect(store.getSessionCount()).toBe(0);
           } finally {
-            void store.destroy();
+            await store.destroy();
           }
         },
       ),
@@ -95,12 +100,12 @@ describe('SessionStore fuzzing', () => {
     );
   });
 
-  it('never registers past the configured capacity', () => {
-    fc.assert(
-      fc.property(
+  it('never registers past the configured capacity', async () => {
+    await fc.assert(
+      fc.asyncProperty(
         fc.integer({ min: 1, max: 6 }),
         fc.uniqueArray(hexIdArbitrary, { minLength: 8, maxLength: 12 }),
-        (maxSessions, sessionIds) => {
+        async (maxSessions, sessionIds) => {
           const store = new SessionStore(30_000, maxSessions);
           try {
             let rejected = 0;
@@ -108,7 +113,8 @@ describe('SessionStore fuzzing', () => {
               try {
                 store.register(sessionId, fakeConnection());
               } catch (error) {
-                expect((error as McpError).code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+                expect(error).toBeInstanceOf(McpError);
+                expect(error).toMatchObject({ code: JsonRpcErrorCode.ServiceUnavailable });
                 rejected += 1;
               }
               expect(store.getSessionCount()).toBeLessThanOrEqual(maxSessions);
@@ -116,7 +122,7 @@ describe('SessionStore fuzzing', () => {
             expect(store.getSessionCount()).toBe(maxSessions);
             expect(rejected).toBe(sessionIds.length - maxSessions);
           } finally {
-            void store.destroy();
+            await store.destroy();
           }
         },
       ),
@@ -125,16 +131,18 @@ describe('SessionStore fuzzing', () => {
   });
 
   it('expires a stale session and closes its connection exactly once', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
     await fc.assert(
       fc.asyncProperty(hexIdArbitrary, identityArbitrary, async (sessionId, identity) => {
+        vi.setSystemTime(0);
         const store = new SessionStore(1);
         const connection = fakeConnection();
         try {
           store.register(sessionId, connection, identity);
-          await new Promise((resolve) => setTimeout(resolve, 5));
-
+          vi.setSystemTime(1);
+          expect(store.isValidForIdentity(sessionId, identity)).toBe(true);
+          vi.setSystemTime(2);
           expect(store.isValidForIdentity(sessionId, identity)).toBe(false);
-          await settle();
           expect(store.getSessionCount()).toBe(0);
           expect(store.getConnection(sessionId)).toBeUndefined();
           expect(connection.closes).toEqual({ server: 1, transport: 1 });

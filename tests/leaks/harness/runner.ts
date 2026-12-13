@@ -3,7 +3,7 @@ import { writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { TestRunner } from 'vitest';
-import { evidenceFilename } from './evidence.js';
+import { evidenceFilename, usesDuckDb } from './evidence.js';
 import { ResourceObserver } from './observer.js';
 
 /** The pool disconnects IPC only after Vitest acknowledges complete worker teardown. */
@@ -14,7 +14,10 @@ export default class LeakTestRunner extends TestRunner {
     observer.bootstrap('node:dns: Node environment', () =>
       createRequire(import.meta.url)('node:dns'),
     );
-    if (file.filepath.endsWith('/tests/smoke/services/canvas-duckdb.test.ts')) {
+    observer.bootstrap('node:stream/web: Node environment', () =>
+      createRequire(import.meta.url)('node:stream/web'),
+    );
+    if (usesDuckDb(file.filepath)) {
       observer.bootstrap('@duckdb/node-api: Node environment', () =>
         createRequire(import.meta.url)('@duckdb/node-api'),
       );

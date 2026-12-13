@@ -6,4 +6,7 @@
 
 import { assertBuildFresh } from '../helpers/server-process.js';
 
-assertBuildFresh();
+/** Check the shared build once, before any fixture process can start. */
+export default function setup(): void {
+  assertBuildFresh();
+}

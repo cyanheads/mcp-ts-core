@@ -3,18 +3,18 @@ import { AsyncLocalStorage, createHook } from 'node:async_hooks';
 import { performance } from 'node:perf_hooks';
 import { setImmediate, setTimeout } from 'node:timers/promises';
 
-interface Origin {
-  owner: string | null;
-  stack: string;
-}
-interface RecordEntry extends Origin {
+interface RecordEntry {
   id: number;
+  owner: string | null;
   ref: WeakRef<object>;
+  stack: Error | string;
   type: string;
 }
 /** Serializable evidence; startup identities remain separate from operation findings. */
-export interface ResourceFinding extends Origin {
+export interface ResourceFinding {
   id: number;
+  owner: string | null;
+  stack: string;
   type: string;
 }
 
@@ -27,6 +27,7 @@ export class ResourceObserver {
   private readonly stackLimit = Error.stackTraceLimit;
   private startupOwner: string | null = null;
   private captured = 0;
+  private collecting = false;
 
   constructor() {
     if (process.versions.bun || typeof globalThis.gc !== 'function') {
@@ -41,7 +42,8 @@ export class ResourceObserver {
           id,
           type,
           ref: new WeakRef(resource),
-          stack: new Error().stack!,
+          // Capture at allocation, but avoid formatting stacks for short-lived resources.
+          stack: this.collecting ? new Error().stack! : new Error(),
           owner: this.startupOwner,
         });
         this.captured++;
@@ -70,6 +72,14 @@ export class ResourceObserver {
   collect() {
     return this.instrumentation.run(true, async () => {
       try {
+        /**
+         * V8's lazy stack frames can retain the allocating closure. Release every
+         * frame before testing reachability, including new allocations during GC.
+         */
+        this.collecting = true;
+        for (const record of this.records.values()) {
+          if (typeof record.stack !== 'string') record.stack = record.stack.stack!;
+        }
         for (let turn = 0; turn < 8; turn++) {
           await setImmediate();
           this.gc();
@@ -92,6 +102,7 @@ export class ResourceObserver {
           // A collected promise cannot retain its losing race graph. Native resources
           // require a destroy callback: a collected wrapper alone proves nothing.
           if (type === 'PROMISE' && !ref.deref()) continue;
+          if (typeof stack !== 'string') throw new Error('Unformatted stack after collection');
           (owner ? startup : findings).push({ id, type, stack, owner });
         }
         return { captured: this.captured, findings, startup };

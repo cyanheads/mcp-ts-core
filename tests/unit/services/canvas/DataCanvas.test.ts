@@ -974,6 +974,32 @@ describe('DataCanvas · acquireShared (#598)', () => {
     await registry.shutdown(ctxWithTenant);
   });
 
+  it('returns the only tenant slot to a queued request after the first id write fails', async () => {
+    const { canvas, storage } = setup({ maxCanvasesPerTenant: 1 });
+    const writing = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const failure = new Error('write refused');
+    const refusing = withState(sharedCtx(storage), {
+      set: async () => {
+        writing.resolve();
+        await release.promise;
+        throw failure;
+      },
+    });
+    const first = canvas.acquireShared(refusing);
+    await writing.promise;
+    const waiter = canvas.acquireShared(sharedCtx(storage));
+    await loopTurn();
+    release.resolve();
+
+    await expect(first).rejects.toBe(failure);
+    const replacement = await waiter;
+    expect(replacement.isNew).toBe(true);
+    expect(await storedId(storage)).toBe(replacement.canvasId);
+    expect(canvas.countForTenant(ctxWithTenant)).toBe(1);
+    await canvas.shutdown(ctxWithTenant);
+  });
+
   it('rejects a queued waiter whose signal aborts before the lock releases, without running its resolution', async () => {
     const { registry, canvas, storage } = setup();
     const gate = Promise.withResolvers<void>();

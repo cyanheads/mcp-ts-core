@@ -164,24 +164,35 @@ describe('stored names at the backend limit', () => {
     ).rejects.toMatchObject({ code: JsonRpcErrorCode.InvalidParams });
   });
 
-  it('KV pages a list whose limit passes 1,000 keys through the native cursor', async () => {
-    const provider = new KvProvider(env.KV_NAMESPACE);
-    const keys = Array.from(
-      { length: 1_001 },
-      (_, index) => `page/${String(index).padStart(4, '0')}`,
-    );
-    await provider.setMany('t1', new Map(keys.map((key) => [key, 1])), context);
+  it.each(['KV', 'R2'])(
+    '%s lists and clears more than 1,000 keys without touching a neighboring tenant',
+    async (backend) => {
+      const provider =
+        backend === 'KV' ? new KvProvider(env.KV_NAMESPACE) : new R2Provider(env.R2_BUCKET);
+      const keys = Array.from(
+        { length: 1_001 },
+        (_, index) => `page/${String(index).padStart(4, '0')}`,
+      );
+      const tenant = { ...context, tenantId: 't1' };
+      const neighbor = { ...context, tenantId: 't10' };
+      await provider.setMany('t1', new Map(keys.map((key) => [key, 1])), tenant);
+      await provider.set('t10', 'page/1000', 'sentinel', neighbor);
 
-    const first = await provider.list('t1', 'page/', context, { limit: 5_000 });
-    expect(first.keys).toHaveLength(1_000);
-    expect(first.nextCursor).toEqual(expect.any(String));
-    const second = await provider.list('t1', 'page/', context, {
-      cursor: first.nextCursor as string,
-      limit: 5_000,
-    });
-    expect([...first.keys, ...second.keys]).toEqual(keys);
-    expect(second.nextCursor).toBeUndefined();
-  });
+      const first = await provider.list('t1', 'page/', tenant, { limit: 5_000 });
+      expect(first.keys).toHaveLength(1_000);
+      if (!first.nextCursor) throw new Error('Expected a cursor for the remaining key');
+      const second = await provider.list('t1', 'page/', tenant, {
+        cursor: first.nextCursor,
+        limit: 5_000,
+      });
+      expect([...first.keys, ...second.keys]).toEqual(keys);
+      expect(second.nextCursor).toBeUndefined();
+
+      await expect(provider.clear('t1', tenant)).resolves.toBe(1_001);
+      await expect(provider.list('t1', '', tenant)).resolves.toMatchObject({ keys: [] });
+      await expect(provider.get('t10', 'page/1000', neighbor)).resolves.toBe('sentinel');
+    },
+  );
 
   it('R2 deletes a batch of more than 1,000 keys', async () => {
     const provider = new R2Provider(env.R2_BUCKET);
@@ -194,6 +205,25 @@ describe('stored names at the backend limit', () => {
 });
 
 describe('Worker storage failures', () => {
+  it('rolls back earlier D1 writes when a later statement violates a table constraint', async () => {
+    await env.DB.exec(
+      "CREATE TABLE kv_store (tenant_id TEXT NOT NULL, key TEXT NOT NULL CHECK (key <> 'blocked'), value TEXT NOT NULL, expires_at INTEGER, PRIMARY KEY (tenant_id, key))",
+    );
+    const provider = new D1Provider(env.DB);
+    await provider.set(context.tenantId, 'stable', 'original', context);
+    const entries = new Map([
+      ['stable', 'replacement'],
+      ['new', 'insert'],
+      ['blocked', 'rejected'],
+    ]);
+    await expect(provider.setMany(context.tenantId, entries, context)).rejects.toMatchObject({
+      cause: expect.objectContaining({ message: expect.stringContaining('CHECK constraint') }),
+    });
+    await expect(provider.getMany(context.tenantId, [...entries.keys()], context)).resolves.toEqual(
+      new Map([['stable', 'original']]),
+    );
+  });
+
   it('classifies corrupt D1 JSON and accepts a replacement without losing other rows', async () => {
     await env.DB.exec(
       'CREATE TABLE kv_store (tenant_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, expires_at INTEGER, PRIMARY KEY (tenant_id, key))',
@@ -205,6 +235,12 @@ describe('Worker storage failures', () => {
       .run();
     await expect(provider.get(context.tenantId, 'bad', context)).rejects.toMatchObject({
       code: JsonRpcErrorCode.SerializationError,
+    });
+    await expect(
+      provider.getMany(context.tenantId, ['stable', 'bad'], context),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.SerializationError,
+      message: expect.stringContaining('bad'),
     });
     await provider.set(context.tenantId, 'bad', 'recovered', context);
     await expect(provider.getMany(context.tenantId, ['bad', 'stable'], context)).resolves.toEqual(

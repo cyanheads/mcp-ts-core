@@ -9,7 +9,7 @@ const base = resolve('reports/leaks');
 mkdirSync(base, { recursive: true });
 const directory = mkdtempSync(join(base, 'run-'));
 console.log(
-  `Leak gate: ${node}; root runtime suites (unit/compliance/smoke/fuzz). Evidence: ${directory}`,
+  `Leak gate: ${node}; root runtime suites (unit/compliance/contract/smoke/fuzz). Evidence: ${directory}`,
 );
 const native = await runProcess(node, ['--expose-gc', 'tests/leaks/probes/native-lifetime.mjs'], {
   timeoutMs: 15_000,

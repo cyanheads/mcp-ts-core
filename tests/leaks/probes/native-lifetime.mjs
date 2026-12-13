@@ -12,9 +12,14 @@ const hook = createHook({
   destroy(id) {
     startup.delete(id);
   },
+  promiseResolve(id) {
+    startup.delete(id);
+  },
 }).enable();
 owner = 'node:dns: Node environment';
 require('node:dns');
+owner = 'node:stream/web: Node environment';
+require('node:stream/web');
 owner = '@duckdb/node-api: Node environment';
 const { DuckDBInstance } = require('@duckdb/node-api');
 owner = null;
@@ -35,9 +40,11 @@ for (let cycle = 0; cycle < 5; cycle++) {
 hook.disable();
 const inventory = [...startup.values()];
 if (
-  inventory.length !== 2 ||
+  inventory.length !== 3 ||
   inventory[0].type !== 'DNSCHANNEL' ||
-  inventory[1].type !== 'DuckDBNapiRefReaper'
+  inventory[1].type !== 'PROMISE' ||
+  inventory[1].owner !== 'node:stream/web: Node environment' ||
+  inventory[2].type !== 'DuckDBNapiRefReaper'
 ) {
   throw new Error(`Unclassified module startup inventory: ${JSON.stringify(inventory)}`);
 }

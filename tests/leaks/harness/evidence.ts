@@ -23,6 +23,13 @@ const Manifest = z.object({
   unhandledErrors: z.literal(0),
 });
 
+/** Suites that load DuckDB's native binding in their test worker. */
+export function usesDuckDb(identity: string): boolean {
+  return /\/tests\/(?:smoke\/services\/canvas-[^/]+|unit\/services\/canvas\/canvasFactory)\.test\.ts$/.test(
+    identity,
+  );
+}
+
 /** Stable project/file identity prevents overwrites and missing-file false greens. */
 export function evidenceFilename(identity: string): string {
   return `${createHash('sha256').update(identity).digest('hex')}.json`;
@@ -46,11 +53,15 @@ export function verifyEvidence(directory: string) {
       // the same resource allocated during a test operation remains a failure.
       const dnsOwner =
         resource.owner === 'node:dns: Node environment' && resource.type === 'DNSCHANNEL';
+      const streamsOwner =
+        resource.owner === 'node:stream/web: Node environment' &&
+        resource.type === 'PROMISE' &&
+        resource.stack.includes('node:internal/webstreams/util:');
       const duckdbOwner =
-        identity.endsWith('/tests/smoke/services/canvas-duckdb.test.ts') &&
+        usesDuckDb(identity) &&
         resource.owner === '@duckdb/node-api: Node environment' &&
         resource.type === 'DuckDBNapiRefReaper';
-      if (!dnsOwner && !duckdbOwner)
+      if (!dnsOwner && !streamsOwner && !duckdbOwner)
         throw new Error(`Unclassified startup resource: ${resource.type}`);
     }
     if (new Set(report.startup.map((r) => r.owner)).size !== report.startup.length) {

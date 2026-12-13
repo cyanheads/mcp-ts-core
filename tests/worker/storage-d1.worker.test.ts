@@ -274,6 +274,23 @@ describe('D1Provider.list prefix matching on real D1', () => {
     expect(loneSurrogate.keys).toHaveLength(2);
     expect(loneSurrogate.keys.filter((key) => key.endsWith('t'))).toHaveLength(1);
   });
+
+  it.each([
+    ['single', 's\uDBFF', 's\uDC00'],
+    ['double', 's\uD800\uDBFF', 's\uD800\uE000'],
+  ])(
+    'excludes the next key at the %s high-surrogate boundary',
+    async (label, prefix, successor) => {
+      const tenant = `d1-${label}`;
+      const context = contextFor(tenant);
+      await provider.set(tenant, `${prefix}/match`, 1, context);
+      await provider.set(tenant, `${successor}/neighbor`, 2, context);
+
+      // D1 replaces lone surrogates on read. The ASCII suffix survives.
+      const page = await provider.list(tenant, prefix, context);
+      expect(page.keys).toEqual([expect.stringMatching(/\/match$/)]);
+    },
+  );
 });
 
 /**

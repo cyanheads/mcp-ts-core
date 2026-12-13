@@ -18,7 +18,7 @@
       "tests/*": ["./tests/*"]
     }
   },
-  "include": ["src/**/*", "tests/**/*", "examples/**/*"],
+  "include": ["src/**/*", "tests/**/*", "examples/**/*", "vitest.config.ts"],
   // The workerd lane needs the ambient Cloudflare globals; tsconfig.worker.json
   // checks it in its own program so those globals never reach this one.
   "exclude": [

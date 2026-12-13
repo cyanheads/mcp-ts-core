@@ -14,6 +14,7 @@ export default defineConfig({
     noExternal: ['zod'],
   },
   test: {
+    allowOnly: false,
     environment: 'node',
     expect: {
       requireAssertions: true,

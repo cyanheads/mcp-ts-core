@@ -930,6 +930,21 @@ describe('measureToolExecution', () => {
       expect(completion().inputBytes).toBe(expected);
     });
 
+    it('counts raw JSON verbatim and leaves ordinary rawJSON fields alone', async () => {
+      if (!('rawJSON' in JSON) || typeof JSON.rawJSON !== 'function') {
+        throw new Error('This test requires JSON.rawJSON');
+      }
+      const number: unknown = JSON.rawJSON('1234');
+      const text: unknown = JSON.rawJSON('"é"');
+      const input = { n: number };
+      const output = [{ toJSON: () => text }, { rawJSON: '1234' }];
+      await measureToolExecution(async () => output, context('raw'), input);
+      expect(completion()).toMatchObject({
+        inputBytes: Buffer.byteLength('{"n":1234}'),
+        outputBytes: Buffer.byteLength('["é",{"rawJSON":"1234"}]'),
+      });
+    });
+
     it('serializes a payload it cannot count by walking, such as one holding a BigInt', async () => {
       const input = { n: 1n };
       const stringify = vi.spyOn(JSON, 'stringify');

@@ -121,7 +121,7 @@ class RegisterCommand implements AsyncCommand<SessionModel, SessionReal> {
       expect(atCapacity).toBe(false);
       model.sessions.set(this.slot, { identity });
       real.connections.set(this.slot, connection);
-      expect(real.store.getConnection(SESSION_IDS[this.slot]!)).toBe(connection);
+      expect(real.store.getConnection(SESSION_IDS[this.slot]!, identity)).toBe(connection);
     } catch (error) {
       // The only legal rejection is the capacity gate; a rejected registration
       // must leave neither a session nor a half-closed connection behind.
@@ -162,15 +162,23 @@ class ValidateCommand implements AsyncCommand<SessionModel, SessionReal> {
 }
 
 class GetConnectionCommand implements AsyncCommand<SessionModel, SessionReal> {
-  constructor(private readonly slot: number) {}
+  private readonly slot: number;
+  private readonly identityIndex: number;
+
+  constructor(slot: number, identityIndex: number) {
+    this.slot = slot;
+    this.identityIndex = identityIndex;
+  }
 
   check(): boolean {
     return true;
   }
 
   async run(model: SessionModel, real: SessionReal): Promise<void> {
-    const connection = real.store.getConnection(SESSION_IDS[this.slot]!);
-    if (model.sessions.has(this.slot)) {
+    const identity = IDENTITIES[this.identityIndex];
+    const session = model.sessions.get(this.slot);
+    const connection = real.store.getConnection(SESSION_IDS[this.slot]!, identity);
+    if (session && expectedValidity(session, identity)) {
       expect(connection).toBe(real.connections.get(this.slot));
     } else {
       expect(connection).toBeUndefined();
@@ -179,7 +187,7 @@ class GetConnectionCommand implements AsyncCommand<SessionModel, SessionReal> {
   }
 
   toString(): string {
-    return `getConnection(slot=${this.slot})`;
+    return `getConnection(slot=${this.slot}, identity=${this.identityIndex})`;
   }
 }
 
@@ -225,7 +233,9 @@ const commandArbitraries = [
   fc
     .record({ slot: slotArbitrary, identityIndex: identityArbitrary })
     .map(({ slot, identityIndex }) => new ValidateCommand(slot, identityIndex)),
-  slotArbitrary.map((slot) => new GetConnectionCommand(slot)),
+  fc
+    .record({ slot: slotArbitrary, identityIndex: identityArbitrary })
+    .map(({ slot, identityIndex }) => new GetConnectionCommand(slot, identityIndex)),
   slotArbitrary.map((slot) => new TerminateCommand(slot)),
 ];
 

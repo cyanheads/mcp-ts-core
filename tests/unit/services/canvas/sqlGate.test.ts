@@ -37,7 +37,7 @@ import {
 } from '@/services/canvas/core/sqlGate.js';
 import { JsonRpcErrorCode, McpError } from '@/types-global/errors.js';
 import { readCommonMark } from '../../../helpers/commonmark.js';
-import { expectLinearCost } from '../../../helpers/cpu-time.js';
+import { CPU_COST_TIMEOUT_MS, expectLinearCost } from '../../../helpers/cpu-time.js';
 
 const validSelectPlan = {
   name: 'PROJECTION',
@@ -1517,36 +1517,36 @@ describe('sqlGate · assertNoSystemCatalogs · the internal metadata views', () 
     ).toBe('duckdb_tables');
   });
 
-  it('scans in time linear in the SQL length', () => {
-    const fill = (unit: string, size: number) =>
-      unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
-    const sqlAt = (size: number) => [
-      fill('pg_', size),
-      fill('pg_ ', size),
-      fill('pg_indexe ', size),
-      fill('duckdb_', size),
-      fill('duckdb_x ', size),
-      `duckdb_${fill('x', size)}${fill(' ', size)}`,
-      fill('sqlite_temp_maste ', size),
-      `${fill('§1 x', size)}\ny`,
-      fill('  \r\n', size),
-      fill("'", size),
-      fill('/*', size),
-    ];
-    expectLinearCost((size) => {
-      const inputs = sqlAt(size);
-      // The scan reads each input to its end at this size: a reference after it is found.
-      for (const sql of inputs) {
+  it.each([
+    repeated('pg_'),
+    repeated('pg_ '),
+    repeated('pg_indexe '),
+    repeated('duckdb_'),
+    repeated('duckdb_x '),
+    [
+      '"duckdb_" then "x" repeated then " " repeated',
+      (size: number) => `duckdb_${fill('x', size)}${fill(' ', size)}`,
+    ],
+    repeated('sqlite_temp_maste '),
+    ['"§1 x" repeated then a line', (size: number) => `${fill('§1 x', size)}\ny`],
+    repeated('  \r\n'),
+    repeated("'"),
+    repeated('/*'),
+  ])(
+    'scans %s in time linear in the SQL length',
+    (_label, sqlAt) => {
+      expectLinearCost((size) => {
+        const sql = sqlAt(size);
+        // The scan reads the input to its end at this size: a reference after it is found.
         expect(
           gateRejection(() => assertNoSystemCatalogs(`${sql}\nSELECT * FROM sqlite_master`)).data
             ?.catalog,
         ).toBe('sqlite_master');
-      }
-      return () => {
-        for (const sql of inputs) assertNoSystemCatalogs(sql);
-      };
-    });
-  });
+        return () => assertNoSystemCatalogs(sql);
+      });
+    },
+    CPU_COST_TIMEOUT_MS,
+  );
 });
 
 describe('sqlGate · assertNoSystemCatalogs case/whitespace tolerance', () => {
@@ -1769,69 +1769,68 @@ describe('sqlGate · the text scans read string literals and comments as the eng
     expect(denied(sql)).toThrow(/disallowed table function/);
   });
 
-  it('scans in time linear in the SQL length', () => {
-    const fill = (unit: string, size: number) =>
-      unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
-    const sqlAt = (size: number) => [
-      fill('/*', size),
-      `${fill('/*', size)}*/`,
-      fill('/* /* */', size),
-      fill('/* */', size),
-      fill("'", size),
-      fill("''x", size),
-      fill(`E'${B}`, size),
-      fill(`E'a' `, size),
-      `E'a'${fill(' \n-- x\n', size)}`,
-      fill('$a$', size),
-      fill('$a', size),
-      fill('$$x', size),
-      fill('--\r', size),
-      fill('"', size),
-      fill('`a`', size),
-      fill("`'", size),
-      `${fill('§1 x', size)}\ny`,
-      fill('  \r\n', size),
-    ];
-    expectLinearCost((size) => {
-      const inputs = sqlAt(size);
-      // The scan reads each input to its end at this size: a call after it is found.
-      for (const sql of inputs) {
+  it.each([
+    repeated('/*'),
+    ['"/*" repeated then "*/"', (size: number) => `${fill('/*', size)}*/`],
+    repeated('/* /* */'),
+    repeated('/* */'),
+    repeated("'"),
+    repeated("''x"),
+    repeated(`E'${B}`),
+    repeated(`E'a' `),
+    [`"E'a'" then " \\n-- x\\n" repeated`, (size: number) => `E'a'${fill(' \n-- x\n', size)}`],
+    repeated('$a$'),
+    repeated('$a'),
+    repeated('$$x'),
+    repeated('--\r'),
+    repeated('"'),
+    repeated('`a`'),
+    repeated("`'"),
+    ['"§1 x" repeated then a line', (size: number) => `${fill('§1 x', size)}\ny`],
+    repeated('  \r\n'),
+  ])(
+    'scans %s in time linear in the SQL length',
+    (_label, sqlAt) => {
+      expectLinearCost((size) => {
+        const sql = sqlAt(size);
+        // The scan reads the input to its end at this size: a call after it is found.
         expect(
           gateRejection(() => assertNoDeniedFunctions(`${sql}\nSELECT * FROM read_text(x)`)).data
             ?.function,
         ).toBe('read_text');
-      }
-      return () => {
-        for (const sql of inputs) {
+        return () => {
           assertNoDeniedFunctions(sql);
           assertNoSystemCatalogs(sql);
-        }
-      };
-    });
-  });
+        };
+      });
+    },
+    CPU_COST_TIMEOUT_MS,
+  );
 
-  it('matches denied calls in time linear in the SQL length', () => {
-    const fill = (unit: string, size: number) =>
-      unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
-    const sqlAt = (size: number) => [
-      fill('pragma_', size),
-      `pragma_${fill('x', size)}${fill(' ', size)}`,
-      fill('read_text ', size),
-    ];
-    expectLinearCost((size) => {
-      const inputs = sqlAt(size);
-      // The scan reads each input to its end at this size: a call after it is found.
-      for (const sql of inputs) {
-        expect(
-          gateRejection(() => assertNoDeniedFunctions(`${sql}\nSELECT * FROM read_text(x)`)).data
-            ?.function,
-        ).toBe('read_text');
-      }
-      return () => {
-        for (const sql of inputs) assertNoDeniedFunctions(sql);
-      };
-    });
-  });
+  it(
+    'matches denied calls in time linear in the SQL length',
+    () => {
+      const sqlAt = (size: number) => [
+        fill('pragma_', size),
+        `pragma_${fill('x', size)}${fill(' ', size)}`,
+        fill('read_text ', size),
+      ];
+      expectLinearCost((size) => {
+        const inputs = sqlAt(size);
+        // The scan reads each input to its end at this size: a call after it is found.
+        for (const sql of inputs) {
+          expect(
+            gateRejection(() => assertNoDeniedFunctions(`${sql}\nSELECT * FROM read_text(x)`)).data
+              ?.function,
+          ).toBe('read_text');
+        }
+        return () => {
+          for (const sql of inputs) assertNoDeniedFunctions(sql);
+        };
+      });
+    },
+    CPU_COST_TIMEOUT_MS,
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -1903,32 +1902,36 @@ describe('sqlGate · isReadShaped', () => {
     expect(isReadShaped(sql)).toBe(false);
   });
 
-  it('reads past a run of whitespace, parentheses, or comments in time linear in its length', () => {
-    // Whole units, so a run of comments ends closed.
-    const fill = (unit: string, size: number) => unit.repeat(Math.ceil(size / unit.length));
-    const runsAt = (size: number) => [
-      fill(' ', size),
-      fill('(', size),
-      fill('( \n', size),
-      fill('\r\n', size),
-      fill('/* */', size),
-      fill('/* /* */ */', size),
-      fill('-- x\n', size),
-    ];
-    // Openers the engine never closes: the rest is read as written, so no read follows.
-    const unclosedAt = (size: number) => [fill('/*', size), `/*${fill('x', size)}`];
-    expectLinearCost((size) => {
-      const runs = runsAt(size);
-      const unclosed = unclosedAt(size);
-      // At this size the check reads past each run to the keyword after it.
-      for (const sql of runs) expect(isReadShaped(`${sql}SELECT 1`)).toBe(true);
-      for (const sql of unclosed) expect(isReadShaped(`${sql} SELECT 1`)).toBe(false);
-      const refused = [...runs, ...unclosed].map((sql) => `${sql}!`);
-      return () => {
-        for (const sql of refused) isReadShaped(sql);
-      };
-    });
-  });
+  it(
+    'reads past a run of whitespace, parentheses, or comments in time linear in its length',
+    () => {
+      // Whole units, so a run of comments ends closed.
+      const wholeUnits = (unit: string, size: number) => unit.repeat(Math.ceil(size / unit.length));
+      const runsAt = (size: number) => [
+        wholeUnits(' ', size),
+        wholeUnits('(', size),
+        wholeUnits('( \n', size),
+        wholeUnits('\r\n', size),
+        wholeUnits('/* */', size),
+        wholeUnits('/* /* */ */', size),
+        wholeUnits('-- x\n', size),
+      ];
+      // Openers the engine never closes: the rest is read as written, so no read follows.
+      const unclosedAt = (size: number) => [wholeUnits('/*', size), `/*${wholeUnits('x', size)}`];
+      expectLinearCost((size) => {
+        const runs = runsAt(size);
+        const unclosed = unclosedAt(size);
+        // At this size the check reads past each run to the keyword after it.
+        for (const sql of runs) expect(isReadShaped(`${sql}SELECT 1`)).toBe(true);
+        for (const sql of unclosed) expect(isReadShaped(`${sql} SELECT 1`)).toBe(false);
+        const refused = [...runs, ...unclosed].map((sql) => `${sql}!`);
+        return () => {
+          for (const sql of refused) isReadShaped(sql);
+        };
+      });
+    },
+    CPU_COST_TIMEOUT_MS,
+  );
 });
 
 /**
@@ -1992,34 +1995,46 @@ describe('sqlGate · assertNoPivot', () => {
     );
   });
 
-  it('finds a PIVOT keyword in time linear in the SQL length', () => {
-    const fill = (unit: string, size: number) =>
-      unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
-    const sqlAt = (size: number) => [
-      fill('pivot_', size),
-      fill('unpivot ', size),
-      fill('pivo', size),
-      fill('/*', size),
-      fill(' ', size),
-    ];
-    expectLinearCost((size) => {
-      const inputs = sqlAt(size);
-      // The scan reads each input to its end at this size: a PIVOT after it is found.
-      for (const sql of inputs) {
-        expect(gateRejection(() => assertNoPivot(`${sql} PIVOT t ON c USING sum(v)`)).data).toEqual(
-          expect.objectContaining({ recovery: { hint: PIVOT_HINT } }),
-        );
-      }
-      return () => {
-        for (const sql of inputs) assertNoPivot(sql);
-      };
-    });
-  });
+  it(
+    'finds a PIVOT keyword in time linear in the SQL length',
+    () => {
+      const sqlAt = (size: number) => [
+        fill('pivot_', size),
+        fill('unpivot ', size),
+        fill('pivo', size),
+        fill('/*', size),
+        fill(' ', size),
+      ];
+      expectLinearCost((size) => {
+        const inputs = sqlAt(size);
+        // The scan reads each input to its end at this size: a PIVOT after it is found.
+        for (const sql of inputs) {
+          expect(
+            gateRejection(() => assertNoPivot(`${sql} PIVOT t ON c USING sum(v)`)).data,
+          ).toEqual(expect.objectContaining({ recovery: { hint: PIVOT_HINT } }));
+        }
+        return () => {
+          for (const sql of inputs) assertNoPivot(sql);
+        };
+      });
+    },
+    CPU_COST_TIMEOUT_MS,
+  );
 });
 
 // ---------------------------------------------------------------------------
 // Recovery hints (#299)
 // ---------------------------------------------------------------------------
+
+/** `unit` repeated to exactly `size` characters. */
+function fill(unit: string, size: number): string {
+  return unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
+}
+
+/** A scan-cost case of `unit` repeated to the size measured, named for its unit. */
+function repeated(unit: string): [string, (size: number) => string] {
+  return [`${JSON.stringify(unit)} repeated`, (size) => fill(unit, size)];
+}
 
 /** Run a gate assertion expected to reject, and hand back the thrown McpError. */
 function gateRejection(trigger: () => void): McpError {

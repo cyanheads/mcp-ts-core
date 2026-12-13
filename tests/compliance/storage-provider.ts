@@ -167,36 +167,49 @@ export function storageProviderTests(harness: StorageProviderHarness): void {
       await expect(storageA.deleteMany([], contextA)).resolves.toBe(0);
     });
 
-    it('reads batches past 100 keys, and a 1,000-key ctx.state.list page, with every value', async () => {
+    async function seedBatch(count: number) {
       const keys = Array.from(
-        { length: 1_000 },
+        { length: count },
         (_, index) => `bulk/${String(index).padStart(4, '0')}`,
       );
-      const stored = new Map(keys.map((key, index) => [key, { index }]));
-      await storageA.setMany(stored, contextA);
-      const expectedFor = (wanted: string[]) =>
-        new Map(wanted.map((key) => [key, stored.get(key)]));
+      await storageA.setMany(new Map(keys.map((key, index) => [key, { index }])), contextA);
+      return keys;
+    }
 
+    function expectBatch(actual: Map<string, unknown>, keys: string[]) {
+      expect(actual.size).toBe(keys.length);
+      expect(keys.map((key) => actual.get(key))).toEqual(keys.map((_, index) => ({ index })));
+    }
+
+    it('reads every value across batch boundaries with repeated and missing keys', async () => {
+      const present = await seedBatch(250);
       // D1 binds at most 100 parameters per statement; these straddle its chunk boundaries.
-      for (const count of [98, 99, 196, 197, 1_000]) {
-        const wanted = keys.slice(0, count);
-        await expect(storageA.getMany(wanted, contextA)).resolves.toEqual(expectedFor(wanted));
+      for (const count of [98, 99, 196, 197]) {
+        const wanted = present.slice(0, count);
+        expectBatch(await storageA.getMany(wanted, contextA), wanted);
       }
 
       // Repeated and missing keys interleaved across every chunk.
-      const present = keys.slice(0, 250);
       const mixed = present.flatMap((key, index) =>
         index % 3 === 0 ? [key, `bulk-missing/${index}`, key] : [key],
       );
-      await expect(storageA.getMany(mixed, contextA)).resolves.toEqual(expectedFor(present));
+      expectBatch(await storageA.getMany(mixed, contextA), present);
+    });
+
+    it('reads all 1,000 values through getMany and a full ctx.state.list page', async () => {
+      const keys = await seedBatch(1_000);
+      expectBatch(await storageA.getMany(keys, contextA), keys);
 
       // ctx.state.list reads the page's values through getMany when the provider lists keys only.
       const state = createContextState(storageA, contextA, new AbortController().signal);
       const page = await state.list('bulk/');
       expect(page.cursor).toBeUndefined();
-      expect(page.items).toEqual(keys.map((key) => ({ key, value: stored.get(key) })));
+      expect(page.items).toEqual(keys.map((key, index) => ({ key, value: { index } })));
+    });
 
-      if (capabilities.deterministicTtl) {
+    if (capabilities.deterministicTtl) {
+      it('filters interleaved expired keys across batch boundaries', async () => {
+        const keys = await seedBatch(200);
         const shortLived = Array.from({ length: 50 }, (_, index) => `bulk-ttl/${index}`);
         await storageA.setMany(new Map(shortLived.map((key) => [key, 'short'])), contextA, {
           ttl: 1,
@@ -206,13 +219,13 @@ export function storageProviderTests(harness: StorageProviderHarness): void {
           key,
           ...keys.slice(index * 4, index * 4 + 4),
         ]);
-        await expect(storageA.getMany(interleaved, contextA)).resolves.toHaveProperty('size', 250);
+        const live = await storageA.getMany(interleaved, contextA);
+        expect(live.size).toBe(250);
+        expect(shortLived.map((key) => live.get(key))).toEqual(shortLived.map(() => 'short'));
         now += 1_001;
-        await expect(storageA.getMany(interleaved, contextA)).resolves.toEqual(
-          expectedFor(keys.slice(0, 200)),
-        );
-      }
-    });
+        expectBatch(await storageA.getMany(interleaved, contextA), keys);
+      });
+    }
 
     it('isolates batch reads, overwrites, and deletes for colliding tenant keys', async () => {
       await storageA.setMany(

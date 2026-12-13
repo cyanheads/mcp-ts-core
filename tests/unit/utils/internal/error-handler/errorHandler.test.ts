@@ -11,7 +11,7 @@ import { z } from 'zod';
 import { JsonRpcErrorCode, McpError } from '@/types-global/errors.js';
 import { asRequestCancelled, ErrorHandler } from '@/utils/internal/error-handler/errorHandler.js';
 import { logger } from '@/utils/internal/logger.js';
-import { cpuMs } from '../../../../helpers/cpu-time.js';
+import { CPU_COST_TIMEOUT_MS, cpuMs } from '../../../../helpers/cpu-time.js';
 
 // Suppress logger output in tests
 vi.mock('@/utils/internal/logger.js', () => ({
@@ -525,20 +525,24 @@ describe('ErrorHandler', () => {
           return count;
         };
 
-        it('keeps at most 30 issues of the tree, in a bounded walk, at every depth to 24', () => {
-          const costs: number[] = [];
-          for (const depth of [8, 16, 24]) {
-            const error = Filter.safeParse(nested(depth)).error as z.ZodError;
-            const result = ErrorHandler.classifyOnly(error);
-            expect(result.code, `depth ${depth}`).toBe(JsonRpcErrorCode.ValidationError);
-            // Checked per depth, so a carried tree that doubles per level fails at 8.
-            expect(bytes(result.data), `depth ${depth}`).toBeLessThan(16_384);
-            expect(issueObjects(result.data?.issues), `depth ${depth}`).toBeLessThanOrEqual(30);
-            costs.push(cpuMs(() => ErrorHandler.classifyOnly(error)));
-          }
-          // 3× the depth: a bounded walk stays flat, one that doubles per level is 65,536×.
-          expect(costs[2]! / costs[0]!).toBeLessThan(6);
-        });
+        it(
+          'keeps at most 30 issues of the tree, in a bounded walk, at every depth to 24',
+          () => {
+            const costs: number[] = [];
+            for (const depth of [8, 16, 24]) {
+              const error = Filter.safeParse(nested(depth)).error as z.ZodError;
+              const result = ErrorHandler.classifyOnly(error);
+              expect(result.code, `depth ${depth}`).toBe(JsonRpcErrorCode.ValidationError);
+              // Checked per depth, so a carried tree that doubles per level fails at 8.
+              expect(bytes(result.data), `depth ${depth}`).toBeLessThan(16_384);
+              expect(issueObjects(result.data?.issues), `depth ${depth}`).toBeLessThanOrEqual(30);
+              costs.push(cpuMs(() => ErrorHandler.classifyOnly(error)));
+            }
+            // 3× the depth: a bounded walk stays flat, one that doubles per level is 65,536×.
+            expect(costs[2]! / costs[0]!).toBeLessThan(6);
+          },
+          CPU_COST_TIMEOUT_MS,
+        );
       });
     });
   });
