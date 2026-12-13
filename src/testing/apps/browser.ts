@@ -100,13 +100,11 @@ export async function launchBrowser(executable: string): Promise<LaunchedBrowser
           .send('Browser.close', {}, { signal: AbortSignal.timeout(2_000) })
           .catch(() => {});
       }
-      const exited = await Promise.race([
-        proc.exited.then(() => true),
-        new Promise<false>((resolve) => setTimeout(() => resolve(false), 3_000).unref()),
-      ]);
-      if (!exited) {
-        proc.kill();
+      const backstop = setTimeout(() => proc.kill(), 3_000).unref();
+      try {
         await proc.exited;
+      } finally {
+        clearTimeout(backstop);
       }
       proc.cdp.close();
       await rm(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });

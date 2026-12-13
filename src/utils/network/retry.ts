@@ -106,8 +106,8 @@ export interface RetryOptions {
   isTransient?: (error: unknown) => boolean;
 
   /**
-   * Jitter factor applied to each delay. `0` = no jitter, `1` = full jitter
-   * (delay randomized between 0 and calculated delay). Default: `0.25`.
+   * Fraction added or subtracted at random before enforcing `maxDelayMs`.
+   * Defaults to `0.25` (±25%). Set to `0` for deterministic waits.
    */
   jitter?: number;
 
@@ -165,7 +165,7 @@ function computeDelay(
   const exponential = Math.min(baseDelayMs * 2 ** attempt, maxDelayMs);
   if (jitter <= 0) return exponential;
   const jitterRange = exponential * jitter;
-  return exponential - jitterRange + Math.random() * jitterRange * 2;
+  return Math.min(maxDelayMs, exponential - jitterRange + Math.random() * jitterRange * 2);
 }
 
 /**
@@ -605,33 +605,18 @@ export async function withRetry<T>(
 }
 
 /** Sleeps for the given duration, aborting early if the signal fires. */
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(signal.reason);
-      return;
-    }
-
-    const controller = new AbortController();
-    // AbortSignal.any is available on all supported floors (Node ≥24, Bun ≥1.4, workerd).
-    const combined = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
-
+    signal.throwIfAborted();
     const timer = setTimeout(() => {
-      controller.abort();
+      signal.removeEventListener('abort', onAbort);
       resolve();
     }, ms);
 
-    combined.addEventListener(
-      'abort',
-      () => {
-        clearTimeout(timer);
-        // If the external signal fired, reject with its reason; otherwise the
-        // timer already resolved (controller.abort() does not set a reason here).
-        if (signal?.aborted) {
-          reject(signal.reason);
-        }
-      },
-      { once: true },
-    );
+    function onAbort() {
+      clearTimeout(timer);
+      reject(signal.reason);
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
   });
 }

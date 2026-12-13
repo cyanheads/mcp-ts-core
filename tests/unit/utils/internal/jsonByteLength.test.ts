@@ -7,7 +7,7 @@ import fc from 'fast-check';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { jsonByteLength } from '../../../../src/utils/internal/jsonByteLength.js';
-import { expectLinearCost } from '../../../helpers/cpu-time.js';
+import { CPU_COST_TIMEOUT_MS, expectLinearCost } from '../../../helpers/cpu-time.js';
 
 /** UTF-8 bytes of a string, read before any test removes `Buffer`. */
 const utf8Bytes = Buffer.byteLength.bind(Buffer);
@@ -210,29 +210,37 @@ describe('jsonByteLength', () => {
     withoutBuffer(() => fc.assert(fc.property(node, countsAsStringify), { numRuns: 1_000 }));
   });
 
-  it('never passes the value, or any string in it, to JSON.stringify', () => {
+  it('only passes proper slices of payload strings to JSON.stringify', () => {
+    // The surrogate pair shifts the first cut, leaving a final slice equal to the other member.
+    const collision = ['é', `${'x'.repeat(127)}😀${'x'.repeat(126)}é`];
     fc.assert(
       fc.property(node, (value) => {
-        const strings: unknown[] = [value];
+        const strings: string[] = [];
+        let expected: string | undefined;
         try {
-          JSON.stringify(value, (_key, member) => {
+          expected = JSON.stringify(value, (_key, member) => {
             if (typeof member === 'string') strings.push(member);
             return member;
           });
         } catch {
-          return; // a value JSON.stringify throws on, which the walk declines
+          expect(jsonByteLength(value)).toBeUndefined();
+          return;
         }
         const stringify = vi.spyOn(JSON, 'stringify');
         try {
-          jsonByteLength(value);
-          expect(stringify.mock.calls.filter(([argument]) => strings.includes(argument))).toEqual(
-            [],
+          const bytes = jsonByteLength(value);
+          const invalid = stringify.mock.calls.filter(
+            ([slice]) =>
+              typeof slice !== 'string' ||
+              !strings.some((s) => s.length > slice.length && s.includes(slice)),
           );
+          expect(invalid).toEqual([]);
+          expect(bytes).toBe(expected === undefined ? undefined : utf8Bytes(expected, 'utf8'));
         } finally {
           stringify.mockRestore();
         }
       }),
-      { numRuns: 300 },
+      { numRuns: 300, examples: [[collision], [['é']], [{ nested: '😀'.repeat(256) }]] },
     );
   });
 
@@ -437,28 +445,40 @@ describe('jsonByteLength', () => {
       };
     };
 
-    it('quotes a long string in time linear in its length', () => {
-      expectLinearCost(countingShapes);
-    }, 0);
+    it(
+      'quotes a long string in time linear in its length',
+      () => {
+        expectLinearCost(countingShapes);
+      },
+      CPU_COST_TIMEOUT_MS,
+    );
 
-    it('scans a long string in time linear in its length with Buffer absent', () => {
-      withoutBuffer(() => expectLinearCost(countingShapes));
-    }, 0);
+    it(
+      'scans a long string in time linear in its length with Buffer absent',
+      () => {
+        withoutBuffer(() => expectLinearCost(countingShapes));
+      },
+      CPU_COST_TIMEOUT_MS,
+    );
 
-    it('walks a value in time linear in its size, at the depth bound too', () => {
-      expectLinearCost((size) => {
-        const leaves = Array.from({ length: size / 8 }, (_, index) => ({ i: index }));
-        // 62 objects and the array above each leaf: 64 containers deep.
-        const deep = nestedObjects(62, leaves);
-        const wide = Object.fromEntries(leaves.map((entry, index) => [`k${index}`, entry]));
-        for (const input of [deep, wide]) {
-          expect(jsonByteLength(input)).toBe(stringifiedBytes(input));
-        }
-        return () => {
-          jsonByteLength(deep);
-          jsonByteLength(wide);
-        };
-      });
-    }, 0);
+    it(
+      'walks a value in time linear in its size, at the depth bound too',
+      () => {
+        expectLinearCost((size) => {
+          const leaves = Array.from({ length: size / 8 }, (_, index) => ({ i: index }));
+          // 62 objects and the array above each leaf: 64 containers deep.
+          const deep = nestedObjects(62, leaves);
+          const wide = Object.fromEntries(leaves.map((entry, index) => [`k${index}`, entry]));
+          for (const input of [deep, wide]) {
+            expect(jsonByteLength(input)).toBe(stringifiedBytes(input));
+          }
+          return () => {
+            jsonByteLength(deep);
+            jsonByteLength(wide);
+          };
+        });
+      },
+      CPU_COST_TIMEOUT_MS,
+    );
   });
 });

@@ -37,6 +37,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   rmSync(base, { force: true, recursive: true });
 });
@@ -77,9 +78,11 @@ function sentReport(fetch: ReturnType<typeof stubFetch>, n = 0): UsageReportPayl
 
 describe('createUsageReporter — what a flush sends', () => {
   it('sends nothing for a window with no calls', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const { fetch, reporter } = reporterWith();
     await reporter.flush(5000);
     expect(fetch).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('POSTs one strict report with the request options that keep it one-way', async () => {
@@ -214,11 +217,12 @@ describe('createUsageReporter — the response and failures', () => {
   });
 
   it('bounds the request with the given timeout and resolves when it fires', async () => {
-    const deadline = new AbortController();
-    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const started = Promise.withResolvers<void>();
     let seen: AbortSignal | undefined;
     const fetch = vi.fn((_input: string | URL | Request, init?: RequestInit) => {
       seen = init?.signal ?? undefined;
+      started.resolve();
       return new Promise<Response>((_resolve, reject) => {
         init?.signal?.addEventListener('abort', () => reject(init.signal?.reason));
       });
@@ -226,23 +230,31 @@ describe('createUsageReporter — the response and failures', () => {
     const { reporter } = reporterWith({ fetch: fetch as unknown as typeof globalThis.fetch });
     reporter.recorder.record(callOf());
     const flushed = reporter.flush(1500);
-    await vi.waitFor(() => expect(fetch).toHaveBeenCalled());
-    deadline.abort(new DOMException('timed out', 'TimeoutError'));
+    await started.promise;
+    vi.advanceTimersByTime(1499);
+    expect(seen?.aborted).toBe(false);
+    vi.advanceTimersByTime(1);
     await expect(flushed).resolves.toBeUndefined();
-    expect(timeout).toHaveBeenCalledWith(1500);
-    expect(seen).toBe(deadline.signal);
+    expect(seen?.aborted).toBe(true);
+    expect(seen?.reason).toMatchObject({ name: 'TimeoutError' });
   });
 
   it('resolves at the timeout even when the request ignores its signal', async () => {
-    const deadline = new AbortController();
-    vi.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
-    const fetch = vi.fn(() => new Promise<Response>(() => {}));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const started = Promise.withResolvers<void>();
+    const response = Promise.withResolvers<Response>();
+    const fetch = vi.fn(() => {
+      started.resolve();
+      return response.promise;
+    });
     const { reporter } = reporterWith({ fetch: fetch as unknown as typeof globalThis.fetch });
     reporter.recorder.record(callOf());
     const flushed = reporter.flush(1500);
-    await vi.waitFor(() => expect(fetch).toHaveBeenCalled());
-    deadline.abort();
+    await started.promise;
+    vi.advanceTimersByTime(1500);
     await expect(flushed).resolves.toBeUndefined();
+    response.resolve(new Response(null, { status: 204 }));
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 

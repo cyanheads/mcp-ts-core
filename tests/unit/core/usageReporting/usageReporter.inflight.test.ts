@@ -21,6 +21,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   rmSync(base, { force: true, recursive: true });
 });
 
@@ -77,24 +78,36 @@ describe('createUsageReporter — overlapping flushes', () => {
   });
 
   it('still settles at its own timeout when the earlier request never answers', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const first = Promise.withResolvers<void>();
+    const second = Promise.withResolvers<void>();
     const fetch = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
       if (fetch.mock.calls.length === 1) {
+        first.resolve();
         await new Promise<void>((_resolve, reject) => {
           init?.signal?.addEventListener('abort', () => reject(init.signal?.reason));
         });
       }
+      second.resolve();
       return new Response(null, { status: 204 });
     });
     const reporter = reporterWith(fetch);
 
     reporter.recorder.record(callOf({ tool: 'daily_window' }));
     const daily = reporter.flush(60_000);
-    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+    await first.promise;
 
     reporter.recorder.record(callOf({ tool: 'shutdown_window' }));
     // Resolves (never rejects) once its own 100 ms signal fires, though the daily request is still open.
-    await expect(reporter.flush(100)).resolves.toBeUndefined();
+    const shutdown = reporter.flush(100);
+    await second.promise;
+    vi.advanceTimersByTime(100);
+    await expect(shutdown).resolves.toBeUndefined();
     expect(fetch).toHaveBeenCalledTimes(2);
-    void daily;
+    expect(fetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
+    vi.advanceTimersByTime(59_900);
+    await daily;
+    expect(fetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

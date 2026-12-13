@@ -120,27 +120,29 @@ export function createUsageReporter(options: UsageReporterOptions): UsageReporte
   return {
     recorder,
     async flush(timeoutMs) {
-      const signal = AbortSignal.timeout(timeoutMs);
-      const delivered: Promise<void> = deliver(signal)
-        .catch(() => {
-          logger.debug('Usage report not delivered: the request failed.', reportContext());
-        })
-        .finally(() => inFlight.delete(delivered));
+      const controller = new AbortController();
+      const deadline = Promise.withResolvers<void>();
+      const timer = setTimeout(() => {
+        controller.abort(new DOMException('Usage report timed out', 'TimeoutError'));
+        deadline.resolve();
+      }, timeoutMs);
+      timer.unref();
+      const delivered = deliver(controller.signal).catch(() => {
+        logger.debug('Usage report not delivered: the request failed.', reportContext());
+      });
       inFlight.add(delivered);
-      // Each request ends with its own signal; a filesystem step that hangs past this one is left behind.
-      await Promise.race([Promise.all(inFlight), untilAborted(signal)]);
+      try {
+        // A blocked filesystem step or a fetch ignoring cancellation cannot hold up shutdown.
+        await Promise.race([Promise.all(inFlight), deadline.promise]);
+      } finally {
+        clearTimeout(timer);
+        deadline.resolve();
+        inFlight.delete(delivered);
+      }
     },
   };
 }
 
 function reportContext() {
   return requestContextService.createRequestContext({ operation: 'UsageReport' });
-}
-
-/** Settles once `signal` aborts. */
-function untilAborted(signal: AbortSignal): Promise<void> {
-  return new Promise((resolve) => {
-    if (signal.aborted) resolve();
-    else signal.addEventListener('abort', () => resolve(), { once: true });
-  });
 }

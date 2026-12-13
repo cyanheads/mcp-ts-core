@@ -273,12 +273,12 @@ describe('WhisperProvider', () => {
 
   describe('healthCheck', () => {
     it('should return true when models endpoint is reachable', async () => {
-      mockFetch.mockResolvedValue({
-        ok: true,
-      } as unknown as Response);
+      const cancel = vi.fn();
+      mockFetch.mockResolvedValue(new Response(new ReadableStream({ cancel })));
 
       const result = await provider.healthCheck();
       expect(result).toBe(true);
+      expect(cancel).toHaveBeenCalledOnce();
     });
 
     it('should return false when API is unreachable', async () => {

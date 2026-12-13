@@ -8,8 +8,31 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { mockConfig, pinoFactory } = vi.hoisted(() => {
+const { mockConfig, pinoFactory, streamSym, stream, instance } = vi.hoisted(() => {
+  const streamSym = Symbol('stream');
+  const errorListeners: Array<(err: unknown) => void> = [];
+  const stream = {
+    worker: {},
+    end: vi.fn(),
+    on(event: string, listener: (err: unknown) => void) {
+      if (event === 'error') errorListeners.push(listener);
+      return stream;
+    },
+    listenerCount(event: string) {
+      return event === 'error' ? errorListeners.length : 0;
+    },
+    emit(event: string, err: unknown) {
+      if (event !== 'error') return false;
+      if (errorListeners.length === 0) throw err;
+      for (const listener of errorListeners) listener(err);
+      return true;
+    },
+    removeAllListeners() {
+      errorListeners.length = 0;
+    },
+  };
   const instance = {
+    [streamSym]: stream,
     debug: vi.fn(),
     error: vi.fn(),
     fatal: vi.fn(),
@@ -19,6 +42,9 @@ const { mockConfig, pinoFactory } = vi.hoisted(() => {
     warn: vi.fn(),
   };
   return {
+    instance,
+    streamSym,
+    stream,
     mockConfig: {
       environment: 'development',
       logRateLimitThreshold: 0,
@@ -32,6 +58,7 @@ const { mockConfig, pinoFactory } = vi.hoisted(() => {
 
 vi.mock('pino', () => {
   const pino = Object.assign(pinoFactory, {
+    symbols: { streamSym },
     stdSerializers: { err: (err: Error) => ({ message: err.message }) },
   });
   return { default: pino };
@@ -62,7 +89,10 @@ async function targetsFor(environment: string, transportType: 'stdio' | 'http'):
 }
 
 beforeEach(() => {
-  pinoFactory.mockClear();
+  vi.clearAllMocks();
+  stream.removeAllListeners();
+  stream.end.mockReset();
+  instance.flush.mockImplementation((cb: (err?: Error) => void) => cb());
   vi.stubEnv('IS_SERVERLESS', '');
   vi.stubEnv('NO_COLOR', '');
   vi.stubEnv('FORCE_COLOR', '');
@@ -74,6 +104,48 @@ afterEach(() => {
 });
 
 describe('logger output targets', () => {
+  it('ends the worker transport after flushing the final records', async () => {
+    await targetsFor('production', 'stdio');
+    const created = pinoFactory.mock.results[0]?.value;
+    expect(created.flush).toHaveBeenCalledOnce();
+    expect(stream.end).toHaveBeenCalledOnce();
+    expect(created.flush).toHaveBeenCalledBefore(stream.end);
+  });
+
+  it('ends the worker transport once when flush times out and ignores a late callback', async () => {
+    vi.useFakeTimers();
+    try {
+      let lateCallback: (() => void) | undefined;
+      instance.flush.mockImplementationOnce((cb: (err?: Error) => void) => {
+        lateCallback = () => cb();
+      });
+      mockConfig.environment = 'production';
+      vi.resetModules();
+      const { Logger } = await import('@/utils/internal/logger.js');
+      const logger = Logger.getInstance();
+      await logger.initialize('info', 'stdio');
+
+      const closing = logger.close();
+      await vi.advanceTimersByTimeAsync(2_000);
+      await closing;
+
+      expect(stream.end).toHaveBeenCalledOnce();
+      lateCallback?.();
+      expect(stream.end).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('catches stream error events emitted while ending the worker transport', async () => {
+    stream.end.mockImplementationOnce(() => {
+      stream.emit('error', new Error('end() failed'));
+    });
+
+    await expect(targetsFor('production', 'stdio')).resolves.toEqual([STDERR_TARGET]);
+    expect(stream.end).toHaveBeenCalledOnce();
+  });
+
   it('writes stdio-mode records to stderr alone in development', async () => {
     expect(await targetsFor('development', 'stdio')).toEqual([STDERR_TARGET]);
   });

@@ -1180,6 +1180,14 @@ export class PdfParser {
       );
 
       const { getDocumentProxy, extractText: unpdfExtractText } = await getUnpdf();
+      // pdf.js retains its worker transport on an empty load, before unpdf returns a task to destroy.
+      if (pdfBytes.byteLength === 0) {
+        throw new McpError(
+          JsonRpcErrorCode.ValidationError,
+          'Failed to extract text from PDF: The PDF file is empty, i.e. its size is zero bytes.',
+          { reason: 'pdf_text_extract_failed' },
+        );
+      }
       const pdfProxy =
         options?.maxImageSize === undefined
           ? await getDocumentProxy(pdfBytes)

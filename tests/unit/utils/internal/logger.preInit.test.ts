@@ -208,6 +208,23 @@ describe('records logged before initialize', () => {
     );
   });
 
+  it('reports overflow once on a failed boot and clears the dropped count before replay', async () => {
+    const { logger, pino } = await freshLogger();
+    for (let index = 0; index < 252; index++) logger.info(`Step ${index}`);
+    logger.drainPendingToStderr();
+    logger.drainPendingToStderr();
+    expect(stderr).toHaveBeenCalledOnce();
+    const lines = String(stderr.mock.calls[0]?.[0]).trimEnd().split('\n');
+    expect(lines).toHaveLength(251);
+    expect(lines.slice(-2)).toEqual([
+      '[pre-init info] Step 249',
+      '[pre-init] 2 further record(s) dropped — buffer holds 250.',
+    ]);
+    await logger.initialize('info');
+    expect(messagesAt(pino, 'warn')).toEqual([]);
+    expect(messagesAt(pino, 'info')).toEqual(['Logger initialized. MCP level: info.']);
+  });
+
   it('drain nothing when no record was held', async () => {
     const { logger } = await freshLogger();
 

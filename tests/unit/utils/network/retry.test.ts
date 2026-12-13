@@ -3,6 +3,7 @@
  * @module tests/utils/network/retry.test
  */
 
+import { getEventListeners } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest';
 import { z } from 'zod';
 
@@ -81,9 +82,10 @@ describe('withRetry', () => {
 
   // jitter 0.25 on a 100ms backoff spans [75, 125); Math.random() picks the point.
   it.each([
-    ['the low end', 0, 75],
-    ['near the high end', 0.96, 123],
-  ])('waits a jittered delay at %s of its range', async (_label, random, expectedMs) => {
+    ['the low end', 0, 250, 75],
+    ['near the high end', 0.96, 250, 123],
+    ['the delay cap', 0.96, 110, 110],
+  ])('waits a jittered delay at %s', async (_label, random, maxDelayMs, expectedMs) => {
     vi.useFakeTimers();
 
     vi.spyOn(Math, 'random').mockReturnValue(random);
@@ -95,6 +97,7 @@ describe('withRetry', () => {
     const promise = withRetry(fn, {
       baseDelayMs: 100,
       jitter: 0.25,
+      maxDelayMs,
       maxRetries: 1,
       operation: 'jitteredCall',
       context,
@@ -114,6 +117,7 @@ describe('withRetry', () => {
 
   it('caps the exponential backoff at maxDelayMs', async () => {
     vi.useFakeTimers();
+    const { signal } = new AbortController();
 
     const fn = vi
       .fn<() => Promise<string>>()
@@ -124,6 +128,7 @@ describe('withRetry', () => {
       jitter: 0,
       maxDelayMs: 250,
       maxRetries: 3,
+      signal,
       operation: 'capped',
       context,
     }).catch((e: unknown) => e);
@@ -135,6 +140,7 @@ describe('withRetry', () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(fn).toHaveBeenCalledTimes(4);
     await promise;
+    expect(getEventListeners(signal, 'abort')).toHaveLength(0);
     expect(debugSpy).toHaveBeenNthCalledWith(
       3,
       'Retry 3/3 for capped: down — waiting 250ms',
@@ -269,6 +275,7 @@ describe('withRetry', () => {
     controller.abort(reason);
 
     await expect(promise).rejects.toBe(reason);
+    expect(vi.getTimerCount()).toBe(0);
     expect(debugSpy).toHaveBeenCalledTimes(1);
   });
 

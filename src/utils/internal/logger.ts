@@ -33,14 +33,7 @@ import {
  * all eight levels, never on that pino level, so two levels sharing one stay distinct.
  */
 export type McpLogLevel =
-  | 'debug'
-  | 'info'
-  | 'notice'
-  | 'warning'
-  | 'error'
-  | 'crit'
-  | 'alert'
-  | 'emerg';
+  'debug' | 'info' | 'notice' | 'warning' | 'error' | 'crit' | 'alert' | 'emerg';
 
 const mcpToPinoLevel: Record<McpLogLevel, LevelWithSilent> = {
   emerg: 'fatal',
@@ -524,7 +517,7 @@ export function setOtelLogSink(sink: OtelLogSink | undefined): void {
  */
 export class Logger {
   private static readonly instance: Logger = new Logger();
-  private pinoLogger?: PinoLogger;
+  private pinoLogger?: PinoLogger | undefined;
   private interactionLogger?: PinoLogger | undefined;
   private initialized = false;
   private currentMcpLevel: McpLogLevel = 'info';
@@ -771,6 +764,43 @@ export class Logger {
   }
 
   /**
+   * Ends Pino's `thread-stream` transport worker so it does not outlive
+   * `logger.close()`. Only worker-backed streams are ended, never a
+   * process-owned output stream. An `'error'` listener is attached first so
+   * a teardown failure reports through {@link reportFlushProblem} rather than
+   * turning into an uncaught stream error during shutdown.
+   */
+  private endWorkerStream(pinoInstance: PinoLogger, label: string): void {
+    const key = pino.symbols?.streamSym;
+    const stream: unknown = key && Reflect.get(pinoInstance, key);
+    if (
+      !stream ||
+      typeof stream !== 'object' ||
+      !('worker' in stream) ||
+      !('end' in stream) ||
+      typeof stream.end !== 'function'
+    ) {
+      return;
+    }
+    if ('on' in stream && typeof stream.on === 'function') {
+      const hasErrorListener =
+        'listenerCount' in stream &&
+        typeof stream.listenerCount === 'function' &&
+        (stream.listenerCount('error') as number) > 0;
+      if (!hasErrorListener) {
+        stream.on('error', (err: unknown) => {
+          this.reportFlushProblem(`Error closing ${label}:`, err);
+        });
+      }
+    }
+    try {
+      stream.end();
+    } catch (err: unknown) {
+      this.reportFlushProblem(`Error closing ${label}:`, err);
+    }
+  }
+
+  /**
    * Flushes all pending log entries and shuts down transports gracefully.
    *
    * Flushes any outstanding suppressed message counts,
@@ -800,16 +830,24 @@ export class Logger {
     const flushPino = (pinoInstance: PinoLogger | undefined, label: string) => {
       const { promise, resolve } = Promise.withResolvers<void>();
       if (pinoInstance != null) {
+        let finished = false;
+        const finish = () => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(drainTimeout);
+          this.endWorkerStream(pinoInstance, label);
+          resolve();
+        };
         const drainTimeout = setTimeout(() => {
           this.reportFlushProblem(
             `Timed out flushing ${label} after ${FLUSH_DRAIN_TIMEOUT_MS}ms; continuing shutdown.`,
           );
-          resolve();
+          finish();
         }, FLUSH_DRAIN_TIMEOUT_MS);
         pinoInstance.flush((err) => {
-          clearTimeout(drainTimeout);
+          if (finished) return;
           if (err) this.reportFlushProblem(`Error flushing ${label}:`, err);
-          resolve();
+          finish();
         });
       } else {
         resolve();
@@ -822,6 +860,8 @@ export class Logger {
       flushPino(this.interactionLogger, 'interaction logger'),
     ]);
 
+    this.pinoLogger = undefined;
+    this.interactionLogger = undefined;
     this.initialized = false;
   }
 

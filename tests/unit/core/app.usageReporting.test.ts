@@ -65,6 +65,7 @@ vi.mock('@/mcp-server/transports/stdio/stdioTransport.js', () => ({
 
 vi.mock('@/utils/telemetry/instrumentation.js', () => ({
   initializeOpenTelemetry: async () => {},
+  sdk: null,
   shutdownOpenTelemetry: async () => {},
 }));
 

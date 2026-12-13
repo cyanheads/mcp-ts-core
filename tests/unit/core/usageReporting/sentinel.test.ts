@@ -55,8 +55,12 @@ function expectFailuresReported(report: { failures: unknown[]; tools: unknown[] 
 }
 
 describe('usage report sentinels', () => {
-  it('the token is one no report field could hold by chance', () => {
-    expect(SENTINEL).toMatch(/^[a-z]+$/);
+  it('detects leaked caller text in both keys and values regardless of casing', () => {
+    const contaminated = JSON.stringify({
+      [`${SENTINEL.toUpperCase()}_key`]: `prefix-${SENTINEL}-suffix`,
+      clean: 'query',
+    });
+    expect(sentinelsIn(contaminated)).toEqual(['zqxsentinel_key', 'prefix-zqxsentinel-suffix']);
   });
 
   it('reach no recorder window', () => {

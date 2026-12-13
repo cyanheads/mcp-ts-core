@@ -113,6 +113,8 @@ describe('Logger', () => {
     if (logger.isInitialized()) {
       await logger.close();
     }
+    // The singleton keeps its rate-limit window across close and reinitialization.
+    for (const key of ['messageCounts', 'suppressedMessages'] as const) logger[key].clear();
   });
 
   afterEach(async () => {
@@ -189,9 +191,22 @@ describe('Logger', () => {
       );
     });
 
-    it('should not throw when not initialized', () => {
-      // Just logs to console.error if TTY, but should not throw
-      expect(() => logger.setLevel('debug')).not.toThrow();
+    it('reports an early level change only to an interactive terminal', () => {
+      const tty = Object.getOwnPropertyDescriptor(process.stderr, 'isTTY');
+      const report = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        Object.defineProperty(process.stderr, 'isTTY', { configurable: true, value: false });
+        logger.setLevel('debug');
+        expect(report).not.toHaveBeenCalled();
+        Object.defineProperty(process.stderr, 'isTTY', { configurable: true, value: true });
+        logger.setLevel('debug');
+        expect(report).toHaveBeenCalledExactlyOnceWith('Cannot set level: Logger not initialized.');
+        expect(logger.isInitialized()).toBe(false);
+      } finally {
+        if (tty) Object.defineProperty(process.stderr, 'isTTY', tty);
+        else Reflect.deleteProperty(process.stderr, 'isTTY');
+        report.mockRestore();
+      }
     });
   });
 
@@ -204,8 +219,15 @@ describe('Logger', () => {
       expect(logger.isInitialized()).toBe(false);
     });
 
-    it('should be safe to call close when not initialized', async () => {
+    it('flushes once across async disposal and a repeated close', async () => {
+      const sink = await getMockPinoLogger();
       await expect(logger.close()).resolves.toBeUndefined();
+      expect(sink.flush).not.toHaveBeenCalled();
+      await logger.initialize('info');
+      await logger[Symbol.asyncDispose]();
+      expect(logger.isInitialized()).toBe(false);
+      await expect(logger.close()).resolves.toBeUndefined();
+      expect(sink.flush).toHaveBeenCalledOnce();
     });
 
     it('resolves only after a completing flush callback fires', async () => {
@@ -296,12 +318,6 @@ describe('Logger', () => {
 
       const counts = (logger as any).messageCounts as Map<string, { firstSeen: number }>;
       expect(counts.size).toBeGreaterThanOrEqual(5);
-
-      // Hold the premise: earlier cases in this file share the singleton's
-      // counters, and a suppression carried in from one of them would make the
-      // sweep emit its "suppressed N occurrences" notice — a real entry, but
-      // not the case under test.
-      ((logger as any).suppressedMessages as Map<string, number>).clear();
 
       // Backdate the entries and the last sweep past the rate-limit window.
       const window = (logger as any).rateLimitWindow as number;

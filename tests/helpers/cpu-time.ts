@@ -10,6 +10,14 @@ import { expect } from 'vitest';
 /** Thread CPU each sample accumulates: one 4 ms tick of rounding stays within 20% of it. */
 const SAMPLE_FLOOR_MS = 20;
 
+/**
+ * Wall-clock timeout for every test that asserts on thread-CPU cost. Its CPU bounds are what it
+ * checks; machine load stretches wall-clock time and leaves thread CPU alone, so Vitest's 5 s
+ * default failed tests of a few hundred milliseconds of CPU on a host running several times its
+ * cores in other work. Finite, so a run that never returns still fails.
+ */
+export const CPU_COST_TIMEOUT_MS = 120_000;
+
 /** Thread-CPU milliseconds since `start`. */
 function elapsedMs(start: NodeJS.CpuUsage): number {
   const { user, system } = process.threadCpuUsage(start);
@@ -42,10 +50,20 @@ async function sampleCpuMsAsync(run: () => Promise<unknown>): Promise<number> {
   return ms / runs;
 }
 
-/** The fastest per-run thread-CPU milliseconds of `run` over `samples` samples. */
-export function cpuMs(run: () => void, samples = 3): number {
+/**
+ * The fastest per-run thread-CPU milliseconds of `run` over `samples` samples. Given `within`, an
+ * upper bound the caller asserts, sampling stops at the first cost the bound accepts: a run within
+ * it costs one sample, and one beyond it is judged on the fastest of every sample, as without it.
+ */
+export function cpuMs(
+  run: () => void,
+  samples = 3,
+  within: (ms: number) => boolean = () => false,
+): number {
   let best = Number.POSITIVE_INFINITY;
-  for (let sample = 0; sample < samples; sample++) best = Math.min(best, sampleCpuMs(run));
+  for (let sample = 0; sample < samples && !within(best); sample++) {
+    best = Math.min(best, sampleCpuMs(run));
+  }
   return best;
 }
 

@@ -308,6 +308,8 @@ export class WhisperProvider implements ISpeechProvider {
         },
       });
 
+      // The status is enough. Release the body and its fetch deadline.
+      await response.body?.cancel();
       return response.ok;
     } catch (error: unknown) {
       const context = requestContextService.createRequestContext({

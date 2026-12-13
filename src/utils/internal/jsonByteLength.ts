@@ -43,6 +43,8 @@ const numberValueOf = Number.prototype.valueOf;
 const stringValueOf = String.prototype.valueOf;
 const booleanValueOf = Boolean.prototype.valueOf;
 const bigintValueOf = BigInt.prototype.valueOf;
+const isRawJSON =
+  'isRawJSON' in JSON && typeof JSON.isRawJSON === 'function' ? JSON.isRawJSON : undefined;
 
 /**
  * The UTF-8 byte length of `JSON.stringify(value)`, without building the
@@ -54,7 +56,7 @@ const bigintValueOf = BigInt.prototype.valueOf;
  *
  * @returns The byte count, or `undefined` when the walk declines: a value
  *   `JSON.stringify` throws on (a `BigInt`, a cycle, a `toJSON`, getter, or
- *   proxy trap that throws), a root it serializes to nothing, nesting past 64
+ *   proxy trap that throws), raw JSON, a root it serializes to nothing, nesting past 64
  *   containers, or a result longer than every supported runtime can build.
  */
 export function jsonByteLength(value: unknown): number | undefined {
@@ -75,6 +77,8 @@ function propertyBytes(key: string | number, read: unknown, ancestors: object[])
   const value = afterToJSON(key, read);
   if (typeof value !== 'object' || value === null) return primitiveBytes(value);
   if (Array.isArray(value)) return arrayBytes(value, ancestors);
+  // The runtime writes raw JSON verbatim. Walking its enumerable rawJSON field would quote it again.
+  if (isRawJSON?.(value)) throw DECLINED;
   const unwrapped = unwrapBoxed(value);
   return unwrapped === value ? objectBytes(value, ancestors) : primitiveBytes(unwrapped);
 }

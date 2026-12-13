@@ -35,6 +35,14 @@ beforeEach(() => {
 });
 
 describe('PdfParser.extractText document lifecycle', () => {
+  it('rejects empty input before starting a pdf.js worker', async () => {
+    await expect(parser.extractText(new Uint8Array())).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { reason: 'pdf_text_extract_failed' },
+    });
+    expect(getDocumentProxyMock).not.toHaveBeenCalled();
+  });
+
   it('destroys the document once after a successful extraction, after the text pass', async () => {
     await expect(parser.extractText(bytes, { mergePages: true })).resolves.toEqual({
       totalPages: 1,

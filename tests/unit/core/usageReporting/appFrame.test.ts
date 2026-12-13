@@ -14,7 +14,7 @@ import { pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createAppFrameLocator } from '@/core/usageReporting/appFrame.js';
-import { expectLinearCost } from '../../../helpers/cpu-time.js';
+import { CPU_COST_TIMEOUT_MS, expectLinearCost } from '../../../helpers/cpu-time.js';
 
 /** A resolver over a fixed table: a path it does not hold does not exist. */
 function resolverOf(table: Record<string, string>) {
@@ -271,19 +271,23 @@ describe('createAppFrameLocator — the message is never read as frames', () => 
     expect(locate(error)).toBeNull();
   });
 
-  it('stays linear in the message length', () => {
-    const live = createAppFrameLocator(process.cwd());
-    for (const unit of ['§1 x', '  \r\n']) {
-      expectLinearCost((size) => {
-        const body = unit.repeat(size / unit.length);
-        const error = new Error(unit === '§1 x' ? `${body}\ny` : body);
-        expect(error.stack?.length).toBeGreaterThan(size);
-        return () => {
-          live(error);
-        };
-      });
-    }
-  }, 0);
+  it(
+    'stays linear in the message length',
+    () => {
+      const live = createAppFrameLocator(process.cwd());
+      for (const unit of ['§1 x', '  \r\n']) {
+        expectLinearCost((size) => {
+          const body = unit.repeat(size / unit.length);
+          const error = new Error(unit === '§1 x' ? `${body}\ny` : body);
+          expect(error.stack?.length).toBeGreaterThan(size);
+          return () => {
+            live(error);
+          };
+        });
+      }
+    },
+    CPU_COST_TIMEOUT_MS,
+  );
 });
 
 describe('createAppFrameLocator — stacks the running runtime prints', () => {
