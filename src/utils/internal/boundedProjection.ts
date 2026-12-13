@@ -3,8 +3,9 @@
  * envelope carrying them is held to, whatever the caller sent: the tool
  * argument rejection's `data.issues` and `data.input`, on the wire (#648) and
  * in its log record (#631), and the `data.issues` of every other `ZodError` the
- * framework classifies (#710) — a resource `params` rejection, and one a tool
- * or resource handler throws, `ctx.state.get(key, schema)` included.
+ * framework classifies (#710, #927) — a resource `params` rejection, and one a
+ * tool handler, resource handler, or prompt `generate()` throws,
+ * `ctx.state.get(key, schema)` included.
  * @module src/utils/internal/boundedProjection
  */
 

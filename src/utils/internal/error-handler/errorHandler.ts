@@ -518,7 +518,8 @@ export class ErrorHandler {
    * classification but the caller handles logging/rethrowing: the resource
    * handler factory, which builds a read's JSON-RPC error from it and writes
    * the failure record through {@link ErrorHandler.handleError} itself; the tool
-   * error-result builder; and the HTTP transport's error handler.
+   * error-result builder; prompt registration; and the HTTP transport's error
+   * handler.
    *
    * A `ZodError`'s `data` is `{ issues }` so clients can render field-level
    * errors, bounded as the tool argument rejection's is (#710): within the caps
@@ -528,7 +529,8 @@ export class ErrorHandler {
    * object, and two levels of lists and objects below each issue, with the uncut
    * count or length beside each cut (`issuesCount` beside `issues`). Every
    * envelope built from this `data` — a resource read's error, a tool's
-   * `structuredContent.error`, `runToolContract` — carries that bound.
+   * `structuredContent.error`, a prompt's error (#927), `runToolContract` —
+   * carries that bound.
    *
    * @param error - The error instance or value to classify.
    * @returns `{ code, message, data? }` — the classified error code, a human-readable

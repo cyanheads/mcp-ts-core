@@ -172,24 +172,25 @@ export class PromptRegistry {
                * stack-free `info` "Cancelled" record; the completion record
                * stays at `info` (#582). The client gets the classified code
                * and message, plus only the `data` a thrown `McpError` declared
-               * and the call's `requestId` (#576) — the same wire shape as
-               * tools and resources. That `data` is a copy, left out when it
-               * cannot be read (#697), with every field one the wire carries.
-               * A URL elicitation goes back to the SDK as a protocol error,
-               * whose era rule decides what the client receives.
+               * or a `ZodError`'s bounded `issues` (#927), and the call's
+               * `requestId` (#576) — the same wire shape as tools and
+               * resources. That `data` is a copy, left out when it cannot be
+               * read (#697), with every field one the wire carries. A URL
+               * elicitation goes back to the SDK as a protocol error, whose
+               * era rule decides what the client receives.
                */
-              const handled = ErrorHandler.handleError(error, {
+              ErrorHandler.handleError(error, {
                 operation: `prompt:${promptDef.name}`,
                 context: requestContext,
               });
-              throw (
-                urlElicitationHandback(error, requestContext.requestId) ??
-                new McpError(
-                  handled instanceof McpError ? handled.code : JsonRpcErrorCode.InternalError,
-                  handled.message,
-                  { ...readWireErrorData(error), requestId: requestContext.requestId },
-                  { cause: error },
-                )
+              const handback = urlElicitationHandback(error, requestContext.requestId);
+              if (handback) throw handback;
+              const { code, message, data } = ErrorHandler.classifyOnly(error);
+              throw new McpError(
+                code,
+                message,
+                { ...(readWireErrorData(error) ?? data), requestId: requestContext.requestId },
+                { cause: error },
               );
             }
           },

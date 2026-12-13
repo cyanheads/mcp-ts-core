@@ -160,6 +160,61 @@ describe('PromptRegistry', () => {
       expect(rejection.data?.requestId).not.toBe('upstream-7');
     });
 
+    it('answers a generator-thrown ZodError within caps with -32007, data.issues, and request id (#927)', async () => {
+      const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+      const schema = z.object({ count: z.number() });
+      const expectedIssues = schema.safeParse({ count: 'nope' }).error?.issues;
+      const handler = await callbackFor(() => {
+        schema.parse({ count: 'nope' });
+        throw new Error('unreachable');
+      });
+
+      const rejection = (await handler({}).catch((e: unknown) => e)) as McpError;
+
+      expect(rejection).toBeInstanceOf(McpError);
+      expect(rejection.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(rejection.message).toBe('count: Invalid input: expected number, received string');
+      expect(rejection.data).toEqual({
+        issues: expectedIssues,
+        requestId: loggedRequestId(errorSpy),
+      });
+      const logged = errorSpy.mock.calls.findLast(([msg]) =>
+        String(msg).startsWith('Error in prompt:failing_prompt'),
+      )?.[1] as Record<string, any> | undefined;
+      expect(logged?.extra.errorData).not.toHaveProperty('issues');
+    });
+
+    it('answers a generator-thrown ZodError past 10 issues with the first 10, issuesCount, and no uncut issues in logs (#927)', async () => {
+      const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+      const schema = z.object({ ids: z.array(z.string().regex(/^\d+$/)) });
+      const badIds = Array.from({ length: 15 }, (_, i) => `x${i}`);
+      const expectedIssues = schema.safeParse({ ids: badIds }).error?.issues.slice(0, 10);
+      const handler = await callbackFor(() => {
+        schema.parse({ ids: badIds });
+        throw new Error('unreachable');
+      });
+
+      const rejection = (await handler({}).catch((e: unknown) => e)) as McpError;
+
+      expect(rejection).toBeInstanceOf(McpError);
+      expect(rejection.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(rejection.message).toBe(
+        'ids.0: Invalid string: must match pattern /^\\d+$/ (+14 more)',
+      );
+      expect(rejection.data).toEqual({
+        issues: expectedIssues,
+        issuesCount: 15,
+        requestId: loggedRequestId(errorSpy),
+      });
+      const loggedCall = errorSpy.mock.calls.findLast(([msg]) =>
+        String(msg).startsWith('Error in prompt:failing_prompt'),
+      );
+      expect(
+        (loggedCall?.[1] as Record<string, any> | undefined)?.extra.errorData,
+      ).not.toHaveProperty('issues');
+      expect(JSON.stringify(loggedCall)).not.toContain('invalid_format');
+    });
+
     describe('a thrown McpError or value the prompt cannot read (#697)', () => {
       /** The prompt's `McpError(NotFound, 'gone', { id: 7 })`. */
       const gone = () => new McpError(JsonRpcErrorCode.NotFound, 'gone', { id: 7 });
@@ -520,12 +575,29 @@ describe('PromptRegistry', () => {
       expect(result.rejection).toMatchObject({
         code: JsonRpcErrorCode.RequestCancelled,
         message: 'upstream gave up',
-        data: { requestId: expect.any(String) },
       });
+      expect((result.rejection as McpError).data).toEqual({ requestId: expect.any(String) });
       expect(result.metrics).toMatchObject({
         isSuccess: false,
         errorCode: String(JsonRpcErrorCode.RequestCancelled),
       });
+      expect(result.cancelledRecords).toHaveLength(1);
+      expect(result.errorRecords).toEqual([]);
+    });
+
+    it('settles a generate() ZodError after the abort as RequestCancelled with requestId only (#927)', async () => {
+      const schema = z.object({ count: z.number() });
+      const result = await callWith(() => {
+        schema.parse({ count: 'nope' });
+        return messages;
+      }, AbortSignal.abort('client disconnected'));
+
+      expect(result.rejection).toBeInstanceOf(McpError);
+      expect(result.rejection).toMatchObject({
+        code: JsonRpcErrorCode.RequestCancelled,
+        message: 'count: Invalid input: expected number, received string',
+      });
+      expect((result.rejection as McpError).data).toEqual({ requestId: expect.any(String) });
       expect(result.cancelledRecords).toHaveLength(1);
       expect(result.errorRecords).toEqual([]);
     });
