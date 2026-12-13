@@ -125,6 +125,7 @@ export class HeartbeatMonitor {
 
     try {
       await this.opts.sendPing();
+      if (this.stopped) return;
 
       if (this.consecutiveFailures > 0) {
         logger.debug(
@@ -134,6 +135,7 @@ export class HeartbeatMonitor {
       }
       this.consecutiveFailures = 0;
     } catch (err) {
+      if (this.stopped) return;
       this.consecutiveFailures++;
       getMetrics().heartbeatFailures.add(1, this.attrs);
 
@@ -148,8 +150,8 @@ export class HeartbeatMonitor {
           new Error(`${this.opts.missThreshold} consecutive heartbeat failures`),
           this.context,
         );
-        this.opts.onDead();
         this.stop();
+        this.opts.onDead();
         return;
       }
     }

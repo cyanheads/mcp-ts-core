@@ -374,6 +374,66 @@ describe('HTTP Transport lifecycle', () => {
     );
   });
 
+  test('closes the HTTP app and clears SessionStore interval when port retries are exhausted (#926)', async () => {
+    vi.useFakeTimers();
+    probeOutcomes.push('inUse', 'inUse', 'inUse');
+
+    const { SessionStore } = await import('@/mcp-server/transports/http/sessionStore.js');
+    const destroySpy = vi.spyOn(SessionStore.prototype, 'destroy');
+    const { startHttpTransport } = await import('@/mcp-server/transports/http/httpServer.js');
+
+    const handlePromise = startHttpTransport(
+      () => Promise.resolve({} as McpServer),
+      mockContext,
+      defaultMeta,
+    );
+
+    const rejection = expect(handlePromise).rejects.toThrow(
+      'Failed to bind to any port after 2 retries.',
+    );
+    await vi.advanceTimersByTimeAsync(15);
+    await rejection;
+
+    expect(destroySpy).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  test('propagates the original bind error and logs the close failure when close() rejects (#926)', async () => {
+    vi.useFakeTimers();
+    probeOutcomes.push('free');
+    const attempts = deferServeAttempts(1);
+
+    const closeError = new Error('session store destroy failed');
+    const { SessionStore } = await import('@/mcp-server/transports/http/sessionStore.js');
+    const destroySpy = vi
+      .spyOn(SessionStore.prototype, 'destroy')
+      .mockRejectedValueOnce(closeError);
+    const { logger } = await import('@/utils/internal/logger.js');
+    const errorSpy = vi.spyOn(logger, 'error');
+    const { startHttpTransport } = await import('@/mcp-server/transports/http/httpServer.js');
+
+    const settled = startHttpTransport(
+      () => Promise.resolve({} as McpServer),
+      mockContext,
+      defaultMeta,
+    ).catch((err: unknown) => err);
+
+    await vi.advanceTimersByTimeAsync(1);
+    const permissionDenied = bindError('EACCES');
+    attempts[0]?.server.emit('error', permissionDenied);
+    await vi.advanceTimersByTimeAsync(20);
+
+    const error = await settled;
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).cause).toBe(permissionDenied);
+    expect(destroySpy).toHaveBeenCalledTimes(1);
+    expect(errorSpy).toHaveBeenCalledWith(
+      'Failed to close HTTP app after server bind failure.',
+      closeError,
+      expect.anything(),
+    );
+  });
+
   test('ignores bind events that arrive after an attempt has settled', async () => {
     vi.useFakeTimers();
     probeOutcomes.push('free', 'free');

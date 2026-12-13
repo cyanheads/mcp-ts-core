@@ -231,6 +231,29 @@ describe('TransportManager', () => {
       await vi.waitFor(() => expect(stopStdioTransport).toHaveBeenCalledTimes(1));
       expect(heartbeats[0]?.stop).toHaveBeenCalledTimes(1);
     });
+
+    it('invokes the caller-provided onHeartbeatDead callback instead of stopping only stdio (#925)', async () => {
+      const onHeartbeatDead = vi.fn();
+      const manager = new TransportManager(
+        fakeConfig('stdio'),
+        logger,
+        mockCreateMcpServer,
+        defaultMeta,
+        undefined,
+        onHeartbeatDead,
+      );
+      await manager.start();
+      const factory = await capturedStdioFactory();
+      await factory({ era: 'legacy' });
+      const { stopStdioTransport } = await import(
+        '@/mcp-server/transports/stdio/stdioTransport.js'
+      );
+
+      heartbeats[0]?.options.onDead();
+
+      expect(onHeartbeatDead).toHaveBeenCalledTimes(1);
+      expect(stopStdioTransport).not.toHaveBeenCalled();
+    });
   });
 
   describe('stop', () => {

@@ -174,6 +174,64 @@ describe('HeartbeatMonitor', () => {
     expect(sendPing).toHaveBeenCalledTimes(1);
   });
 
+  it('ignores an in-flight ping that rejects after stop() — records no failure and does not invoke onDead (#925)', async () => {
+    const { HeartbeatMonitor } = await import('@/mcp-server/transports/heartbeat.js');
+    const inFlight = Promise.withResolvers<void>();
+    const onDead = vi.fn();
+    const sendPing = vi.fn(() => inFlight.promise);
+
+    const monitor = new HeartbeatMonitor({
+      intervalMs: 10,
+      missThreshold: 1,
+      onDead,
+      sendPing,
+      transport: 'stdio',
+    });
+
+    monitor.start();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(sendPing).toHaveBeenCalledTimes(1);
+
+    monitor.stop();
+    inFlight.reject(new Error('transport closed during shutdown'));
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(onDead).not.toHaveBeenCalled();
+    expect(mockCounterAdd).not.toHaveBeenCalled();
+    expect(mockLogger.warning).not.toHaveBeenCalled();
+    expect(mockLogger.error).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not log recovery when an in-flight ping resolves after stop()', async () => {
+    const { HeartbeatMonitor } = await import('@/mcp-server/transports/heartbeat.js');
+    const inFlight = Promise.withResolvers<void>();
+    const sendPing = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('blip'))
+      .mockImplementationOnce(() => inFlight.promise);
+
+    const monitor = new HeartbeatMonitor({
+      intervalMs: 10,
+      missThreshold: 3,
+      onDead: vi.fn(),
+      sendPing,
+      transport: 'stdio',
+    });
+
+    monitor.start();
+    await vi.advanceTimersByTimeAsync(10);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(sendPing).toHaveBeenCalledTimes(2);
+
+    monitor.stop();
+    inFlight.resolve();
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(mockLogger.debug).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('counts only consecutive failures toward the threshold: a successful ping resets the run', async () => {
     const { HeartbeatMonitor } = await import('@/mcp-server/transports/heartbeat.js');
     const onDead = vi.fn();

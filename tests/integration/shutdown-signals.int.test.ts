@@ -75,7 +75,10 @@ describe('signal shutdown on a real process', () => {
   });
 
   /** Starts the fixture over piped stdio (stdin held open) and waits for the ready line. */
-  async function start(teardown: 'settles' | 'hangs'): Promise<Run> {
+  async function start(
+    teardown: 'settles' | 'hangs',
+    extraEnv?: Record<string, string>,
+  ): Promise<Run> {
     const child = spawn(process.execPath, [fixturePath], {
       cwd: fixtureDir,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -87,6 +90,7 @@ describe('signal shutdown on a real process', () => {
         // where the shutdown trace this suite reads has to appear.
         NODE_ENV: 'development',
         SHUTDOWN_SIGNALS_TEARDOWN: teardown,
+        ...extraEnv,
       },
     });
     children.push(child);
@@ -136,6 +140,31 @@ describe('signal shutdown on a real process', () => {
     const run = await start('settles');
 
     run.child.kill('SIGTERM');
+
+    expect(await exitWithin(run, EXIT_TIMEOUT_MS)).toEqual({ code: 0, signal: null });
+    expect(run.stderr().split(TEARDOWN_LINE)).toHaveLength(2);
+    expect(run.stderr()).toContain('Graceful shutdown completed successfully.');
+    expect(run.stderr()).not.toContain('did not settle');
+  });
+
+  it('exits 0 on dead stdio heartbeat once the shutdown settles, running teardown() once (#925)', async () => {
+    const run = await start('settles', {
+      MCP_HEARTBEAT_INTERVAL_MS: '60',
+      MCP_HEARTBEAT_MISS_THRESHOLD: '2',
+    });
+
+    const init = JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2025-06-18',
+        capabilities: {},
+        clientInfo: { name: 'heartbeat-probe', version: '0.0.0' },
+      },
+    });
+    const initialized = JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    run.child.stdin?.write(`${init}\n${initialized}\n`);
 
     expect(await exitWithin(run, EXIT_TIMEOUT_MS)).toEqual({ code: 0, signal: null });
     expect(run.stderr().split(TEARDOWN_LINE)).toHaveLength(2);

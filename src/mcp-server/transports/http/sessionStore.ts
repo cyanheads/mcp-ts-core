@@ -78,14 +78,22 @@ export interface SessionConnection {
 
 /** A stateful MCP session with identity binding and its live connection. */
 interface Session {
-  clientId?: string;
   connection: SessionConnection;
   createdAt: Date;
-  /** Whether identity fields have been bound (atomic snapshot on first write). */
-  identityBound: boolean;
+  identity: SessionIdentity | undefined;
   lastAccessedAt: Date;
-  subject?: string;
-  tenantId?: string;
+}
+
+/** Copy only the binding fields. The caller may pass a full auth record with a token. */
+function snapshotIdentity(identity?: SessionIdentity): SessionIdentity | undefined {
+  if (!identity) return;
+  const { tenantId, clientId, subject } = identity;
+  if (!tenantId && !clientId && !subject) return;
+  return {
+    ...(tenantId && { tenantId }),
+    ...(clientId && { clientId }),
+    ...(subject && { subject }),
+  };
 }
 
 /** Default maximum number of concurrent sessions before new ones are rejected. */
@@ -93,6 +101,7 @@ const DEFAULT_MAX_SESSIONS = 10_000;
 
 export class SessionStore {
   private sessions: Map<string, Session> = new Map();
+  private pendingCloses: Set<Promise<void>> = new Set();
   private staleTimeout: number;
   private maxSessions: number;
   private cleanupInterval: ReturnType<typeof setInterval>;
@@ -106,14 +115,32 @@ export class SessionStore {
   }
 
   /**
-   * Stops the cleanup interval and closes every live connection.
-   * Call this during transport shutdown to prevent resource leaks.
+   * Closes a session connection while tracking its promise so {@link destroy}
+   * waits for closes started by stale lookups, the cleanup sweep, or
+   * concurrent `terminate()` calls to settle before shutdown continues.
+   */
+  private trackClose(connection: SessionConnection): Promise<void> {
+    const closing = closeConnection(connection).finally(() => {
+      this.pendingCloses.delete(closing);
+    });
+    this.pendingCloses.add(closing);
+    return closing;
+  }
+
+  /**
+   * Stops the cleanup interval, closes every live connection, and awaits any
+   * in-flight closes. Call this during transport shutdown to prevent resource leaks.
    */
   async destroy(): Promise<void> {
     clearInterval(this.cleanupInterval);
     const connections = [...this.sessions.values()].map((session) => session.connection);
     this.sessions.clear();
-    await Promise.allSettled(connections.map((connection) => closeConnection(connection)));
+    for (const connection of connections) {
+      void this.trackClose(connection);
+    }
+    while (this.pendingCloses.size > 0) {
+      await Promise.allSettled([...this.pendingCloses]);
+    }
   }
 
   /**
@@ -158,20 +185,13 @@ export class SessionStore {
     }
     this.assertCapacity();
 
-    // Identity is bound atomically as a snapshot on creation.
-    const hasIdentity = !!(identity?.tenantId || identity?.clientId || identity?.subject);
     const now = new Date();
-    const session: Session = {
+    this.sessions.set(sessionId, {
       connection,
       createdAt: now,
       lastAccessedAt: now,
-      identityBound: hasIdentity,
-    };
-    if (identity?.tenantId) session.tenantId = identity.tenantId;
-    if (identity?.clientId) session.clientId = identity.clientId;
-    if (identity?.subject) session.subject = identity.subject;
-
-    this.sessions.set(sessionId, session);
+      identity: snapshotIdentity(identity),
+    });
     getSessionMetrics().sessionEventCounter.add(1, { [ATTR_MCP_SESSION_EVENT]: 'created' });
     logger.debug(
       'Session created with identity binding',
@@ -183,124 +203,84 @@ export class SessionStore {
     );
   }
 
-  /**
-   * The live connection for a session, touching its access time.
-   * Call {@link isValidForIdentity} first — this performs no ownership check.
-   */
-  getConnection(sessionId: string): SessionConnection | undefined {
-    const session = this.sessions.get(sessionId);
+  /** Only a successful owner lookup refreshes the idle timeout. */
+  getConnection(sessionId: string, identity?: SessionIdentity): SessionConnection | undefined {
+    const session = this.sessionFor(sessionId, identity);
     if (!session) return;
     session.lastAccessedAt = new Date();
     return session.connection;
   }
 
-  /**
-   * Validates a session with identity binding checks.
-   * Prevents session hijacking by verifying the session belongs to the requesting identity.
-   *
-   * Security checks:
-   * 1. Session existence
-   * 2. Staleness timeout
-   * 3. Tenant ID match
-   * 4. Client ID match
-   * 5. Subject match
-   *
-   * Once a session is identity-bound, the request's tenant ID, client ID, and
-   * subject must each equal the session's: a request that adds, drops, or
-   * changes any of them is refused. An absent field and `""` are the same value.
-   *
-   * Binds the identity atomically on the first authenticated request when the
-   * session was created unauthenticated.
-   *
-   * @param sessionId - The session identifier
-   * @param identity - The identity to validate against (from auth)
-   * @returns True if session is valid and matches identity
-   */
+  /** Checks ownership without refreshing the idle timeout. */
   isValidForIdentity(sessionId: string, identity?: SessionIdentity): boolean {
-    const session = this.sessions.get(sessionId);
-    if (!session) {
-      return false;
-    }
+    return this.sessionFor(sessionId, identity) !== undefined;
+  }
 
-    // Check staleness
+  /**
+   * An anonymous session binds to the first authenticated caller. From then
+   * on all three fields must match, with empty strings treated as absent.
+   */
+  private sessionFor(sessionId: string, identity?: SessionIdentity): Session | undefined {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+
     if (Date.now() - session.lastAccessedAt.getTime() > this.staleTimeout) {
       void this.terminate(sessionId);
-      return false;
+      return;
     }
 
-    // If session has no identity bound, allow (backwards compatibility / no-auth mode)
-    if (!session.tenantId && !session.clientId && !session.subject) {
-      // Bind atomically on the first authenticated request after an
-      // unauthenticated creation. All fields are snapshotted together to
-      // prevent chimeric identities from per-field races.
-      if (identity && !session.identityBound) {
-        const hasIdentity = !!(identity.tenantId || identity.clientId || identity.subject);
-        if (hasIdentity) {
-          if (identity.tenantId) session.tenantId = identity.tenantId;
-          if (identity.clientId) session.clientId = identity.clientId;
-          if (identity.subject) session.subject = identity.subject;
-          session.identityBound = true;
-          logger.debug(
-            'Session identity bound atomically on authenticated request',
-            requestContextService.createRequestContext({
-              operation: 'SessionStore.bindIdentity',
-              parentContext: { sessionId },
-              ...(identity.tenantId && { tenantId: identity.tenantId }),
-            }),
-          );
-        }
+    const bound = session.identity;
+    if (!bound) {
+      session.identity = snapshotIdentity(identity);
+      if (session.identity) {
+        logger.debug(
+          'Session identity bound atomically on authenticated request',
+          requestContextService.createRequestContext({
+            operation: 'SessionStore.bindIdentity',
+            parentContext: { sessionId },
+            ...(session.identity.tenantId && { tenantId: session.identity.tenantId }),
+          }),
+        );
       }
-      return true;
+      return session;
     }
 
     // Lazy-create context only when a warning is likely
-    const warn = (message: string, extra?: Record<string, unknown>) => {
+    const reject = (message: string, extra?: Record<string, unknown>): undefined => {
       const context = requestContextService.createRequestContext({
         operation: 'SessionStore.isValidForIdentity',
         parentContext: { sessionId },
       });
       logger.warning(message, extra ? withExtra(context, extra) : context);
+      getSessionMetrics().sessionEventCounter.add(1, { [ATTR_MCP_SESSION_EVENT]: 'rejected' });
     };
 
-    // If request has no identity but session does, reject (security: session was authenticated)
     if (!identity) {
-      warn('Session requires authentication but request has no identity');
-      getSessionMetrics().sessionEventCounter.add(1, { [ATTR_MCP_SESSION_EVENT]: 'rejected' });
-      return false;
+      return reject('Session requires authentication but request has no identity');
     }
 
-    /**
-     * Each field must match exactly, an absent field included. `""` compares as
-     * absent because the session never stores one (`register` drops it).
-     */
-    if ((session.tenantId ?? '') !== (identity.tenantId ?? '')) {
-      warn('Session tenant mismatch - possible hijacking attempt', {
-        sessionTenant: session.tenantId,
+    if ((bound.tenantId ?? '') !== (identity.tenantId ?? '')) {
+      return reject('Session tenant mismatch - possible hijacking attempt', {
+        sessionTenant: bound.tenantId,
         requestTenant: identity.tenantId,
       });
-      getSessionMetrics().sessionEventCounter.add(1, { [ATTR_MCP_SESSION_EVENT]: 'rejected' });
-      return false;
     }
 
-    if ((session.clientId ?? '') !== (identity.clientId ?? '')) {
-      warn('Session client mismatch - possible hijacking attempt', {
-        sessionClient: session.clientId,
+    if ((bound.clientId ?? '') !== (identity.clientId ?? '')) {
+      return reject('Session client mismatch - possible hijacking attempt', {
+        sessionClient: bound.clientId,
         requestClient: identity.clientId,
       });
-      getSessionMetrics().sessionEventCounter.add(1, { [ATTR_MCP_SESSION_EVENT]: 'rejected' });
-      return false;
     }
 
-    if ((session.subject ?? '') !== (identity.subject ?? '')) {
-      warn('Session subject mismatch - possible hijacking attempt', {
-        sessionSubject: session.subject,
+    if ((bound.subject ?? '') !== (identity.subject ?? '')) {
+      return reject('Session subject mismatch - possible hijacking attempt', {
+        sessionSubject: bound.subject,
         requestSubject: identity.subject,
       });
-      getSessionMetrics().sessionEventCounter.add(1, { [ATTR_MCP_SESSION_EVENT]: 'rejected' });
-      return false;
     }
 
-    return true;
+    return session;
   }
 
   /**
@@ -323,7 +303,7 @@ export class SessionStore {
         parentContext: { sessionId },
       }),
     );
-    await closeConnection(session.connection);
+    await this.trackClose(session.connection);
   }
 
   /** Cleans up stale sessions that haven't been accessed recently. */
@@ -352,7 +332,7 @@ export class SessionStore {
         additionalContext: { count: stale.length },
       }),
     );
-    await Promise.allSettled(stale.map((session) => closeConnection(session.connection)));
+    await Promise.allSettled(stale.map((session) => this.trackClose(session.connection)));
   }
 
   /**

@@ -60,10 +60,6 @@ vi.mock('@/mcp-server/transports/auth/lib/authContext.js', () => {
   };
 });
 
-vi.mock('@/mcp-server/transports/http/httpErrorHandler.js', () => ({
-  httpErrorHandler: vi.fn(async (err, c) => c.json({ error: err.message }, 500)),
-}));
-
 /** Helper to temporarily override config properties within a test. */
 async function withConfigOverrides<T>(
   overrides: Record<string, unknown>,
@@ -235,7 +231,7 @@ describe('HTTP Transport', () => {
 
     mockContext = {
       requestId: 'test-request-123',
-      timestamp: Date.now() as unknown as string,
+      timestamp: '2026-01-01T00:00:00.000Z',
       operation: 'test-http-transport',
     };
   });
@@ -281,6 +277,32 @@ describe('HTTP Transport', () => {
         sessionMode: 'stateless',
       });
     });
+
+    test.each(['/', '/.well-known/mcp.json'])(
+      'serves MCP at %s even when a discovery route would collide',
+      async (path) => {
+        await withConfigOverrides({ mcpHttpEndpointPath: path }, async () => {
+          const { app } = await buildApp();
+          const response = await app.request(path);
+          expect(response.status).toBe(200);
+          expect(await response.json()).toMatchObject({
+            status: 'ok',
+            server: { name: 'test-mcp-server' },
+          });
+
+          const init = await app.request(path, {
+            method: 'POST',
+            headers: legacyHeaders(),
+            body: initializeBody(42),
+          });
+          expect(init.status).toBe(200);
+          expect(await readJsonRpc(init)).toMatchObject({
+            id: 42,
+            result: { serverInfo: { name: 'test-mcp-server' } },
+          });
+        });
+      },
+    );
 
     test('should serve SEP-1649 Server Card at /.well-known/mcp.json', async () => {
       const { app } = await buildApp();
@@ -1025,13 +1047,86 @@ describe('HTTP Transport', () => {
           headers: legacyHeaders(),
           body: initializeBody(2),
         });
-        const body = (await response.json()) as { error: string };
-
-        expect(response.ok).toBe(false);
-        expect(body.error).toContain('Maximum session capacity reached');
+        expect(response.status).toBe(503);
+        expect(await response.json()).toMatchObject({
+          id: 2,
+          error: {
+            code: -32000,
+            message: expect.stringContaining('Maximum session capacity reached'),
+          },
+        });
         // No second instance was allocated only to be thrown away.
         expect(factory).toHaveBeenCalledTimes(1);
         expect((sessionStore as SessionStore).getSessionCount()).toBe(1);
+      });
+    });
+
+    test.each(['capacity', 'shutdown'] as const)(
+      'closes a pending handshake if it loses admission to %s',
+      async (cause) => {
+        await withStatefulMode(async () => {
+          const { app, close, sessionStore } = await buildApp();
+          const entered = Promise.withResolvers<void>();
+          const release = Promise.withResolvers<void>();
+          const pendingServer = new McpServer({ name: 'pending', version: '1.0.0' });
+          const connected = vi.spyOn(pendingServer, 'connect');
+          const closed = vi.spyOn(pendingServer, 'close');
+          let factorySignal: AbortSignal | undefined;
+          factory.mockImplementationOnce(async (ctx) => {
+            factorySignal = ctx.requestInfo?.signal;
+            entered.resolve();
+            await release.promise;
+            return pendingServer;
+          });
+          const pending = app.request(ENDPOINT, {
+            method: 'POST',
+            headers: legacyHeaders(),
+            body: initializeBody(9),
+          });
+          await entered.promise;
+          if (cause === 'capacity') {
+            (sessionStore as unknown as { maxSessions: number }).maxSessions = 1;
+            await initialize(app);
+          } else {
+            await close();
+            expect(factorySignal?.aborted).toBe(true);
+          }
+          release.resolve();
+          const response = await pending;
+          expect(pendingServer.isConnected()).toBe(false);
+          expect(closed).toHaveBeenCalledTimes(1);
+          expect(sessionStore?.getSessionCount()).toBe(cause === 'capacity' ? 1 : 0);
+          expect(response.status).toBe(503);
+          expect(response.headers.has('mcp-session-id')).toBe(false);
+          expect(await response.json()).toMatchObject({ id: 9, error: { code: -32000 } });
+          if (cause === 'shutdown') {
+            expect(connected).not.toHaveBeenCalled();
+            expect(response.headers.get('retry-after')).toBe('1');
+          } else {
+            expect(servers[0]?.isConnected()).toBe(true);
+          }
+        });
+      },
+    );
+
+    test('disconnects a server whose connect fails after attaching the transport', async () => {
+      await withStatefulMode(async () => {
+        const { app, sessionStore } = await buildApp();
+        const server = new McpServer({ name: 'partial', version: '1.0.0' });
+        const connect = server.connect.bind(server);
+        vi.spyOn(server, 'connect').mockImplementationOnce(async (transport) => {
+          await connect(transport);
+          throw new Error('setup failed');
+        });
+        factory.mockResolvedValueOnce(server);
+        const response = await app.request(ENDPOINT, {
+          method: 'POST',
+          headers: legacyHeaders(),
+          body: initializeBody(),
+        });
+        expect(response.status).toBe(500);
+        expect(server.isConnected()).toBe(false);
+        expect(sessionStore?.getSessionCount()).toBe(0);
       });
     });
 
@@ -1419,6 +1514,20 @@ describe('HTTP Transport', () => {
       method: 'ping',
       id: 1,
       params: { padding: 'x'.repeat(2000) },
+    });
+
+    test('returns the JSON-RPC parse error for a missing POST body under the size limit', async () => {
+      await withConfigOverrides({ mcpHttpMaxBodyBytes: 200 }, async () => {
+        const { app } = await buildApp();
+        const response = await app.request(ENDPOINT, { method: 'POST', headers: legacyHeaders() });
+        expect(response.status).toBe(400);
+        expect(await response.json()).toEqual({
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32700, message: 'Parse error' },
+        });
+        expect(factory).not.toHaveBeenCalled();
+      });
     });
 
     test('rejects an over-limit POST body with 413', async () => {
@@ -1825,6 +1934,33 @@ describe('HTTP Transport', () => {
         expect((sessionStore as SessionStore).getSessionCount()).toBe(0);
       });
     });
+
+    test('still destroys the session store when handler.close() rejects', async () => {
+      await withStatefulMode(async () => {
+        const { app, close, handler, sessionStore } = await createHttpApp(
+          factory,
+          mockContext,
+          defaultMeta,
+        );
+        const store = sessionStore as SessionStore;
+
+        const response = await app.request(ENDPOINT, {
+          method: 'POST',
+          headers: legacyHeaders(),
+          body: initializeBody(1),
+        });
+        await response.text();
+        expect(store.getSessionCount()).toBe(1);
+
+        const destroySpy = vi.spyOn(store, 'destroy');
+        const handlerError = new Error('handler close failed');
+        vi.spyOn(handler, 'close').mockRejectedValueOnce(handlerError);
+
+        await expect(close()).rejects.toBe(handlerError);
+        expect(destroySpy).toHaveBeenCalledTimes(1);
+        expect(store.getSessionCount()).toBe(0);
+      });
+    });
   });
 
   // -------------------------------------------------------------------------
@@ -1961,15 +2097,69 @@ describe('HTTP Transport', () => {
       });
     });
 
+    test('shutdown aborts only open exchanges after cancellation, stream errors and dispatch failures', async () => {
+      const { app, handler, close } = await createHttpApp(factory, mockContext, defaultMeta);
+      const cancel = vi.fn();
+      const streamError = new Error('stream interrupted');
+      const dispatch = vi
+        .spyOn(handler, 'fetch')
+        .mockResolvedValueOnce(new Response(new ReadableStream({ cancel })))
+        .mockResolvedValueOnce(
+          new Response(
+            new ReadableStream({
+              pull(controller) {
+                controller.error(streamError);
+              },
+            }),
+          ),
+        )
+        .mockRejectedValueOnce(new Error('dispatch failed'))
+        .mockResolvedValueOnce(new Response(new ReadableStream()));
+      const call = (id: number) =>
+        app.request(ENDPOINT, {
+          method: 'POST',
+          headers: legacyHeaders(),
+          body: legacyToolCall('echo', id),
+        });
+
+      const cancelled = await call(1);
+      await cancelled.body?.cancel('client gone');
+      expect(cancel).toHaveBeenCalledExactlyOnceWith('client gone');
+      await expect((await call(2)).text()).rejects.toBe(streamError);
+      const failed = await call(3);
+      expect(failed.status).toBe(500);
+      expect(await failed.json()).toMatchObject({
+        id: 3,
+        error: { code: -32603, message: 'dispatch failed' },
+      });
+      const open = await call(4);
+      const signals = dispatch.mock.calls.map(([request]) => request.signal);
+      expect(signals.map((signal) => signal.aborted)).toEqual([false, false, false, false]);
+      await close();
+      expect(signals.map((signal) => signal.aborted)).toEqual([false, false, false, true]);
+      await open.body?.cancel();
+    });
+
     // A request can clear the gate before shutdown and still be in auth (or in
     // its body read) when draining starts. Dispatch checks again, so it never
     // reaches the closed handler or opens a session on a draining instance.
     test.each([
-      ['stateless', '2025-era tools/call', legacyToolCall('echo', 9), 9],
-      ['stateful', 'initialize', initializeBody(9), 9],
+      ['stateless', '2025-era tools/call', { method: 'POST', body: legacyToolCall('echo', 9) }, 9],
+      ['stateful', 'initialize', { method: 'POST', body: initializeBody(9) }, 9],
+      [
+        'stateless',
+        'non-JSON POST',
+        {
+          method: 'POST',
+          body: 'not JSON',
+          headers: legacyHeaders({ 'content-type': 'text/plain' }),
+        },
+        null,
+      ],
+      ['stateful', 'DELETE', { method: 'DELETE' }, null],
     ])(
       'refuses a %s %s that passed the gate before draining and reaches dispatch after',
-      async (mode, _label, body, id) => {
+      async (mode, _label, init, id) => {
         await withConfigOverrides({ mcpSessionMode: mode }, async () => {
           const inAuth = Promise.withResolvers<void>();
           const release = Promise.withResolvers<void>();
@@ -1986,7 +2176,7 @@ describe('HTTP Transport', () => {
             defaultMeta,
           );
 
-          const pending = app.request(ENDPOINT, { method: 'POST', headers: legacyHeaders(), body });
+          const pending = app.request(ENDPOINT, { headers: legacyHeaders(), ...init });
           await inAuth.promise;
           await close();
           release.resolve();
@@ -2071,43 +2261,31 @@ describe('HTTP Transport', () => {
   // requestId + timestamp (and live trace/span IDs when OTel is enabled).
   // -------------------------------------------------------------------------
   describe('Per-request log context (issue #194)', () => {
-    test('per-request handler logs carry a fresh context, not the frozen boot context', async () => {
+    test('logs the time and unique request ID of each DELETE independently of boot', async () => {
       await withStatefulMode(async () => {
         const warnSpy = vi.spyOn(logger, 'warning').mockImplementation(() => {});
-        const { app } = await buildApp();
-
-        // DELETE without a session ID hits a per-request handler log.
-        await app.request(ENDPOINT, { method: 'DELETE', headers: { origin: ORIGIN } });
-
-        const call = warnSpy.mock.calls.find(
-          ([msg]) => msg === 'DELETE request without session ID',
-        );
-        expect(call).toBeDefined();
-        const ctx = call?.[1] as RequestContext;
-
-        // Fresh per-request requestId — not the boot context's id.
-        expect(ctx.requestId).toBeTruthy();
-        expect(ctx.requestId).not.toBe(mockContext.requestId);
-        // Fresh ISO 8601 timestamp — not the boot context's (numeric) stamp.
-        expect(typeof ctx.timestamp).toBe('string');
-        expect(ctx.timestamp).not.toBe(mockContext.timestamp);
-        expect(Number.isNaN(Date.parse(ctx.timestamp as string))).toBe(false);
-      });
-    });
-
-    test('distinct requests get distinct per-request contexts (not frozen at boot)', async () => {
-      await withStatefulMode(async () => {
-        const warnSpy = vi.spyOn(logger, 'warning').mockImplementation(() => {});
-        const { app } = await buildApp();
-
-        await app.request(ENDPOINT, { method: 'DELETE', headers: { origin: ORIGIN } });
-        await app.request(ENDPOINT, { method: 'DELETE', headers: { origin: ORIGIN } });
-
-        const ids = warnSpy.mock.calls
+        const times = ['2026-01-01T01:00:00.000Z', '2026-01-01T02:00:00.000Z'];
+        vi.useFakeTimers({ toFake: ['Date'], now: new Date(mockContext.timestamp) });
+        try {
+          const { app } = await buildApp();
+          for (const time of times) {
+            vi.setSystemTime(new Date(time));
+            const response = await app.request(ENDPOINT, {
+              method: 'DELETE',
+              headers: { origin: ORIGIN },
+            });
+            expect(response.status).toBe(400);
+          }
+        } finally {
+          vi.useRealTimers();
+        }
+        const contexts = warnSpy.mock.calls
           .filter(([msg]) => msg === 'DELETE request without session ID')
-          .map(([, ctx]) => (ctx as RequestContext).requestId);
-
-        expect(ids).toHaveLength(2);
+          .map(([, ctx]) => ctx);
+        expect(contexts.map((ctx) => ctx?.timestamp)).toEqual(times);
+        const ids = contexts.map((ctx) => ctx?.requestId);
+        expect(ids).toEqual([expect.stringMatching(/.+/), expect.stringMatching(/.+/)]);
+        expect(ids).not.toContain(mockContext.requestId);
         expect(ids[0]).not.toBe(ids[1]);
       });
     });

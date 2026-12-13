@@ -28,6 +28,11 @@ export class TransportManager {
     private manifest: ServerManifest,
     /** The `subscriptions/listen` bus the HTTP handler is built over (#193). */
     private bus?: ServerEventBus,
+    /**
+     * Called when the stdio heartbeat declares the client dead (#925).
+     * Defaults to stopping only this transport for standalone callers.
+     */
+    private onHeartbeatDead?: () => void,
   ) {}
 
   async start(): Promise<void> {
@@ -86,7 +91,13 @@ export class TransportManager {
         intervalMs: this.config.mcpHeartbeatIntervalMs,
         missThreshold: this.config.mcpHeartbeatMissThreshold,
         sendPing: () => mcpServer.server.request({ method: 'ping' }, { timeout: timeoutMs }),
-        onDead: () => void this.stop('heartbeat_timeout'),
+        onDead: () => {
+          if (this.onHeartbeatDead) {
+            this.onHeartbeatDead();
+          } else {
+            void this.stop('heartbeat_timeout');
+          }
+        },
         transport: 'stdio',
       },
       context,

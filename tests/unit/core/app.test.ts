@@ -147,7 +147,7 @@ const {
       stop: vi.fn(async () => {}),
     },
   };
-  const MockTransportManager = vi.fn(function MockTransportManager() {
+  const MockTransportManager = vi.fn(function MockTransportManager(..._args: unknown[]) {
     return mockTransportManager.instance;
   });
 
@@ -309,8 +309,15 @@ vi.mock('@/utils/security/rateLimiter.js', () => ({
   RateLimiter: MockRateLimiter,
 }));
 
+/** The running OpenTelemetry SDK `instrumentation.js` exports: `null` until a test starts one. */
+const openTelemetry = vi.hoisted(() => ({ sdk: null as object | null }));
+
 vi.mock('@/utils/telemetry/instrumentation.js', () => ({
   initializeOpenTelemetry: mockInitializeOpenTelemetry,
+  // A getter, as the real export is a live binding the server factory reads per call.
+  get sdk() {
+    return openTelemetry.sdk;
+  },
   shutdownOpenTelemetry: mockShutdownOpenTelemetry,
 }));
 
@@ -528,6 +535,25 @@ describe('core/app', () => {
     expect(composed.manifest.server.icons).toEqual(icons);
   });
 
+  it('turns on SDK instrumentation for instances created while the OpenTelemetry SDK runs', async () => {
+    // Composed before the SDK starts, as `createApp` does.
+    const composed = await composeServices();
+    try {
+      await composed.createServer({ era: 'modern' });
+      expect(mockCreateMcpServerInstance).toHaveBeenLastCalledWith(
+        expect.not.objectContaining({ openTelemetry: expect.anything() }),
+      );
+
+      openTelemetry.sdk = {};
+      await composed.createServer({ era: 'modern' });
+      expect(mockCreateMcpServerInstance).toHaveBeenLastCalledWith(
+        expect.objectContaining({ openTelemetry: true }),
+      );
+    } finally {
+      openTelemetry.sdk = null;
+    }
+  });
+
   it('hands the stateless session-id opt-in to both registries, off unless set', async () => {
     await composeServices({ context: { exposeStatelessSessionId: true } });
 
@@ -574,6 +600,7 @@ describe('core/app', () => {
       // The `subscriptions/listen` bus, so the HTTP handler's listen streams
       // subscribe to the same one background emitters publish on (#193).
       expect.objectContaining({ publish: expect.any(Function), subscribe: expect.any(Function) }),
+      expect.any(Function),
     );
     expect(mockTransportManager.instance.start).toHaveBeenCalledTimes(1);
     expect(mockCreateObservableGauge.mock.calls.map((call) => call[0])).toEqual(
@@ -995,6 +1022,7 @@ describe('core/app', () => {
         expect.any(Function),
         expect.objectContaining({ definitionCounts: { prompts: 0, resources: 0, tools: 3 } }),
         expect.anything(),
+        expect.any(Function),
       );
       expect(spanAttributes.get('mcp.server.tools_count')).toBe(3);
       await handle.shutdown();
@@ -1724,6 +1752,106 @@ describe('core/app', () => {
       backstop.restore();
       stuck.resolve();
       await flushAsyncWork();
+    });
+  });
+
+  describe('stdio heartbeat timeout (#925)', () => {
+    let processExitSpy: ReturnType<typeof vi.spyOn>;
+
+    beforeEach(() => {
+      mockObserveStdinEof.mockReturnValue(mockStopWatchingStdin);
+      processExitSpy = vi
+        .spyOn(process, 'exit')
+        .mockImplementation(((_: number) => undefined as never) as typeof process.exit);
+    });
+
+    afterEach(() => {
+      processExitSpy.mockRestore();
+    });
+
+    const getHeartbeatDeadHandler = (): (() => void) => {
+      const handler = MockTransportManager.mock.calls.at(-1)?.[5];
+      expect(typeof handler).toBe('function');
+      return handler as () => void;
+    };
+
+    it('runs bounded shutdown (including teardown and service disposal) and exits 0', async () => {
+      const teardown = vi.fn();
+      const handle = await createApp({ teardown });
+
+      getHeartbeatDeadHandler()();
+      await flushAsyncWork();
+
+      expect(mockTransportManager.instance.stop).toHaveBeenCalledTimes(1);
+      expect(mockTransportManager.instance.stop).toHaveBeenCalledWith('heartbeat_timeout');
+      expect(teardown).toHaveBeenCalledTimes(1);
+      expect(teardown).toHaveBeenCalledWith(handle.services);
+      expect(mockRateLimiter.instance.dispose).toHaveBeenCalledTimes(1);
+      expect(mockSchedulerService.destroyAll).toHaveBeenCalledTimes(1);
+      expect(mockShutdownOpenTelemetry).toHaveBeenCalledTimes(1);
+      expect(mockLogger.close).toHaveBeenCalledTimes(1);
+      expect(mockStopWatchingStdin).toHaveBeenCalledTimes(1);
+      expect(processExitSpy).toHaveBeenCalledWith(0);
+      expect(processExitSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it("arms a ref'd backstop that exits 1 naming activeShutdownStep when shutdown stalls", async () => {
+      const stuck = Promise.withResolvers<void>();
+      const backstop = captureBackstops();
+
+      await createApp({ teardown: () => stuck.promise });
+      getHeartbeatDeadHandler()();
+      await flushAsyncWork();
+
+      expect(backstop.handles).toHaveLength(1);
+      expect(backstop.handles[0]?.unref).not.toHaveBeenCalled();
+      expect(processExitSpy).not.toHaveBeenCalled();
+
+      backstop.callbacks[0]?.();
+
+      expect(mockLogger.warning).toHaveBeenCalledWith(
+        expect.stringContaining('did not settle'),
+        expect.objectContaining({
+          extra: expect.objectContaining({
+            cleanupStep: 'teardown',
+            triggerEvent: 'heartbeat_timeout',
+          }),
+        }),
+      );
+      expect(processExitSpy).toHaveBeenCalledWith(1);
+
+      backstop.restore();
+      stuck.resolve();
+      await flushAsyncWork();
+    });
+
+    it('is a no-op when shutdown is already in progress, without arming a second exit', async () => {
+      const inFlightStop = Promise.withResolvers<void>();
+      mockTransportManager.instance.stop.mockReturnValueOnce(inFlightStop.promise);
+      const backstop = captureBackstops();
+
+      await createApp();
+      (getProcessHandler('SIGTERM') as () => void)();
+      await flushAsyncWork();
+
+      expect(backstop.handles).toHaveLength(1);
+      expect(processExitSpy).not.toHaveBeenCalled();
+
+      // Heartbeat firing mid-shutdown must neither arm a second backstop nor exit prematurely.
+      getHeartbeatDeadHandler()();
+      await flushAsyncWork();
+
+      expect(backstop.handles).toHaveLength(1);
+      expect(processExitSpy).not.toHaveBeenCalled();
+
+      inFlightStop.resolve();
+      await flushAsyncWork();
+
+      expect(mockLogger.close).toHaveBeenCalledTimes(1);
+      expect(processExitSpy).toHaveBeenCalledTimes(1);
+      expect(processExitSpy).toHaveBeenCalledWith(0);
+
+      backstop.restore();
     });
   });
 

@@ -131,12 +131,11 @@ export const httpErrorHandler = async <TBindings extends object = HonoNodeBindin
       /**
        * The MCP authorization spec requires a 401 to name the Protected Resource
        * Metadata URL in `WWW-Authenticate` (RFC 9728 §5.1). That route is mounted
-       * only when MCP_AUTH_MODE is not `none`.
+       * only when MCP_AUTH_MODE is not `none`; in `none` mode, emit a plain
+       * `Bearer` challenge (RFC 9110 §15.5.2) rather than advertising a 404 URL.
        * https://datatracker.ietf.org/doc/html/rfc9728#section-5.1
        */
       {
-        const origin = resolvePublicOrigin(config.mcpPublicUrl, c.req.url);
-        const resourceMetadataUrl = `${origin}/.well-known/oauth-protected-resource`;
         /**
          * The realm is an RFC 9110 §5.6.4 quoted-string of printable ASCII:
          * `"` and `\` become quoted-pairs and every other code point becomes
@@ -145,14 +144,21 @@ export const httpErrorHandler = async <TBindings extends object = HonoNodeBindin
          * Latin-1 reaches a UTF-8 reader as a stray byte.
          */
         const realm = config.mcpServerName.replace(/[^\x20-\x7E]/gu, '?').replace(/["\\]/g, '\\$&');
-        c.header(
-          'WWW-Authenticate',
-          `Bearer realm="${realm}", resource_metadata="${resourceMetadataUrl}"`,
-        );
-        logger.debug(
-          'Added WWW-Authenticate header for 401 response.',
-          withExtra(context, { resourceMetadataUrl }),
-        );
+        if (config.mcpAuthMode !== 'none') {
+          const origin = resolvePublicOrigin(config.mcpPublicUrl, c.req.url);
+          const resourceMetadataUrl = `${origin}/.well-known/oauth-protected-resource`;
+          c.header(
+            'WWW-Authenticate',
+            `Bearer realm="${realm}", resource_metadata="${resourceMetadataUrl}"`,
+          );
+          logger.debug(
+            'Added WWW-Authenticate header for 401 response.',
+            withExtra(context, { resourceMetadataUrl }),
+          );
+        } else {
+          c.header('WWW-Authenticate', `Bearer realm="${realm}"`);
+          logger.debug('Added WWW-Authenticate header for 401 response.', context);
+        }
       }
       break;
     case JsonRpcErrorCode.Forbidden:

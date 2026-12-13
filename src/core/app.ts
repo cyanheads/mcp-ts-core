@@ -80,6 +80,7 @@ import { schedulerService } from '@/utils/scheduling/scheduler.js';
 import { RateLimiter } from '@/utils/security/rateLimiter.js';
 import {
   initializeOpenTelemetry,
+  sdk as openTelemetrySdk,
   shutdownOpenTelemetry,
 } from '@/utils/telemetry/instrumentation.js';
 import { createObservableGauge } from '@/utils/telemetry/metrics.js';
@@ -130,11 +131,12 @@ export type SupabaseClientHandle = object;
  * Ceiling on a graceful shutdown that has to end in `process.exit`. A cleanup
  * step that never settles must not leave the process resident forever.
  *
- * Shared by every exit-bearing path — `SIGTERM`, `SIGINT`, stdin EOF, and the
- * fatal-error handlers. It bounds the shutdown as a whole, not any single
- * await, so a step that settles inside it is never truncated and only one that
- * stops settling is cut. The exit code belongs to the path that armed the
- * timer, not to the timer: 1 on a signal or a fatal error, 0 on stdin EOF.
+ * Shared by every exit-bearing path — `SIGTERM`, `SIGINT`, stdio heartbeat
+ * timeout, stdin EOF, and the fatal-error handlers. It bounds the shutdown as
+ * a whole, not any single await, so a step that settles inside it is never
+ * truncated and only one that stops settling is cut. The exit code belongs to
+ * the path that armed the timer, not to the timer: 1 on a signal, heartbeat
+ * timeout, or fatal error, 0 on stdin EOF.
  */
 const SHUTDOWN_BACKSTOP_MS = 10_000;
 
@@ -347,12 +349,12 @@ export interface CreateAppOptions<TSupabaseClient extends object = SupabaseClien
    * closes, so the hook can still log and still reach `core.storage`,
    * `core.canvas`, and the rest.
    *
-   * Runs exactly once per shutdown, on every path: a signal, stdin EOF, and a
-   * direct {@link ServerHandle.shutdown} call alike. An error it raises is
-   * logged and never blocks the rest of the shutdown or the exit. On the
-   * signal and EOF paths it is bounded by the same ceiling as every other
-   * step — a hook that never settles is cut and the process exits, 1 on a
-   * signal and 0 on EOF.
+   * Runs exactly once per shutdown, on every path: a signal, a stdio heartbeat
+   * timeout, stdin EOF, and a direct {@link ServerHandle.shutdown} call alike.
+   * An error it raises is logged and never blocks the rest of the shutdown or
+   * the exit. On the signal, heartbeat-timeout, and EOF paths it is bounded by
+   * the same ceiling as every other step — a hook that never settles is cut
+   * and the process exits, 1 on a signal or heartbeat timeout and 0 on EOF.
    *
    * Register anything the framework cannot see: a `fs.watch`, an open socket,
    * a `setInterval` that is not `unref()`'d. A ref'd handle left behind no
@@ -465,7 +467,7 @@ export interface ServerHandle<TSupabaseClient extends object = SupabaseClientHan
    *
    * Exit-free by contract. It also serves the startup-failure rollback and
    * direct calls from embedders and tests, so ending the process is the
-   * signal and EOF handlers' business, never this method's. Nothing bounds it
+   * signal, heartbeat-timeout, and EOF handlers' business, never this method's. Nothing bounds it
    * either: a `teardown` hook that never settles leaves this promise pending,
    * where on a signal the shutdown ceiling would have cut it.
    */
@@ -763,11 +765,16 @@ export async function composeServices<TSupabaseClient extends object = SupabaseC
    */
   const serverDescription = description || config.mcpServerDescription;
 
+  /**
+   * Built before `createApp` starts OpenTelemetry and run per instance after,
+   * so whether the framework's OpenTelemetry SDK runs is read on each call.
+   */
   const createServer: FrameworkServerFactory = (ctx) =>
     createMcpServerInstance({
       config,
       era: ctx.era,
       notifier: notify,
+      ...(openTelemetrySdk && { openTelemetry: true }),
       ...(requestState && { requestState }),
       ...(cacheHints && { cacheHints }),
       ...(serverDescription && { description: serverDescription }),
@@ -1131,7 +1138,9 @@ export async function createApp<TSupabaseClient extends object = SupabaseClientH
   );
 
   // --- Transport ---
-  const transportManager = new TransportManager(config, logger, createServer, manifest, bus);
+  const transportManager = new TransportManager(config, logger, createServer, manifest, bus, () =>
+    onHeartbeatDead(),
+  );
 
   // --- Startup context ---
   const startupContext = requestContextService.createRequestContext({
@@ -1311,7 +1320,10 @@ export async function createApp<TSupabaseClient extends object = SupabaseClientH
   const fatalShutdown = (signal: string) => {
     const backstop = setTimeout(() => process.exit(1), SHUTDOWN_BACKSTOP_MS);
     backstop.unref();
-    void shutdown(signal).finally(() => process.exit(1));
+    void shutdown(signal).finally(() => {
+      clearTimeout(backstop);
+      process.exit(1);
+    });
   };
 
   /**
@@ -1372,7 +1384,9 @@ export async function createApp<TSupabaseClient extends object = SupabaseClientH
    * disposition so the process terminates (143 / 130). That is the operator's
    * force-kill escape hatch.
    */
-  const onSignal = (signal: 'SIGINT' | 'SIGTERM') => {
+  const onSignal = (signal: 'SIGINT' | 'SIGTERM' | 'heartbeat_timeout') => {
+    if (isShuttingDown) return;
+
     const backstop = setTimeout(() => {
       logger.warning(
         `Shutdown did not settle within ${SHUTDOWN_BACKSTOP_MS}ms — exiting.`,
@@ -1396,6 +1410,7 @@ export async function createApp<TSupabaseClient extends object = SupabaseClientH
 
   const onSigterm = () => onSignal('SIGTERM');
   const onSigint = () => onSignal('SIGINT');
+  const onHeartbeatDead = () => onSignal('heartbeat_timeout');
 
   // --- Register error/signal handlers (before transport start so a SIGTERM
   //     during HTTP bind still triggers graceful shutdown) ---

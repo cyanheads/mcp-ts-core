@@ -27,6 +27,7 @@ import {
   isJsonContentType,
   isLegacyRequest,
   type McpHttpHandler,
+  type McpServer,
   type RequestId,
   type ServerEventBus,
   WebStandardStreamableHTTPServerTransport,
@@ -35,6 +36,7 @@ import { type Context, Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { config } from '@/config/index.js';
 import type { ServerManifest } from '@/core/serverManifest.js';
+import { sdkLogger } from '@/mcp-server/sdkLogger.js';
 import { createAuthStrategy } from '@/mcp-server/transports/auth/authFactory.js';
 import { createAuthMiddleware } from '@/mcp-server/transports/auth/authMiddleware.js';
 import { authContext } from '@/mcp-server/transports/auth/lib/authContext.js';
@@ -47,11 +49,7 @@ import { protectedResourceMetadataHandler } from '@/mcp-server/transports/http/p
 import { createRobotsTxtHandler } from '@/mcp-server/transports/http/robotsTxt.js';
 import { createServerCardHandler } from '@/mcp-server/transports/http/serverCard.js';
 import { generateSecureSessionId } from '@/mcp-server/transports/http/sessionIdUtils.js';
-import {
-  closeConnection,
-  type SessionIdentity,
-  SessionStore,
-} from '@/mcp-server/transports/http/sessionStore.js';
+import { closeConnection, SessionStore } from '@/mcp-server/transports/http/sessionStore.js';
 import { type FrameworkServerFactory, resolveSessionMode } from '@/mcp-server/types.js';
 import { JsonRpcErrorCode } from '@/types-global/errors.js';
 import { logger } from '@/utils/internal/logger.js';
@@ -114,8 +112,7 @@ function mcpParamHeaders(manifest: ServerManifest): string[] {
 }
 
 type BoundedBodyRead =
-  | { exceeded: false; body: ArrayBuffer }
-  | { exceeded: true; bytesRead: number };
+  { exceeded: false; body: ArrayBuffer } | { exceeded: true; bytesRead: number };
 
 /** Reads at most one stream chunk beyond `maxBytes`, cancelling as soon as the
  * limit is crossed. Fetch body chunks are not size-bounded by the consumer, so
@@ -275,8 +272,9 @@ export async function createHttpApp<TBindings extends object = HonoNodeBindings>
    */
   let draining = false;
   /**
-   * One controller per JSON request handed to `handler.fetch`, joined to that
-   * request's signal and held until its response stream ends; `close()` aborts
+   * One controller per in-flight JSON exchange handed to `handler.fetch` or
+   * legacy `initialize` handshake, joined to that request's signal and held
+   * until the handshake finishes or the response stream ends; `close()` aborts
    * every one. The SDK's stateless legacy serving tears an exchange down only on
    * its request's signal, and `handler.close()` leaves that serving untouched. A
    * non-JSON POST keeps its own request, body included, since the SDK answers
@@ -668,20 +666,9 @@ export async function createHttpApp<TBindings extends object = HonoNodeBindings>
     logger.info('Authentication is disabled; MCP endpoint is unprotected.', transportContext);
   }
 
-  /** Extract session identity from the current auth context (ALS). */
-  function extractSessionIdentity(): SessionIdentity | undefined {
-    const authInfo = authContext.getStore()?.authInfo;
-    if (!authInfo) return;
-    return Object.fromEntries(
-      Object.entries({
-        tenantId: authInfo.tenantId,
-        clientId: authInfo.clientId,
-        subject: authInfo.subject,
-      }).filter(([, v]) => v != null),
-    ) as SessionIdentity;
-  }
+  const currentAuthInfo = (): AuthInfo | undefined => authContext.getStore()?.authInfo;
 
-  // DELETE terminates a session. Ownership is validated here, before the SDK
+  // DELETE terminates a session. The store checks ownership before the SDK
   // transport is allowed to tear the session down; the transport itself owns
   // the spec-shaped response and fires `onsessionclosed`.
   // https://modelcontextprotocol.io/specification/2026-07-28/basic/transports
@@ -704,22 +691,13 @@ export async function createHttpApp<TBindings extends object = HonoNodeBindings>
 
     logger.info('Session termination requested', { ...requestContext, sessionId });
 
-    // SECURITY: validate session ownership before termination.
-    if (!sessionStore.isValidForIdentity(sessionId, extractSessionIdentity())) {
+    const connection = sessionStore.getConnection(sessionId, currentAuthInfo());
+    if (!connection) {
       logger.warning('Session termination rejected - ownership validation failed', {
         ...requestContext,
         sessionId,
       });
       return c.json({ error: 'Session not found or access denied' }, 404);
-    }
-
-    const connection = sessionStore.getConnection(sessionId);
-    if (!connection) {
-      // Identity-valid but no live connection (already torn down). Drop the
-      // record and answer exactly as the transport does below — one status and
-      // one body shape for one operation.
-      await sessionStore.terminate(sessionId);
-      return c.body(null, 200);
     }
 
     return await connection.transport.handleRequest(c.req.raw);
@@ -729,15 +707,13 @@ export async function createHttpApp<TBindings extends object = HonoNodeBindings>
   // JSON-RPC over HTTP (Streamable)
   // -------------------------------------------------------------------------
 
-  /** Validated auth info for pass-through to the SDK's `ctx.http.authInfo`. */
-  const currentAuthInfo = (): AuthInfo | undefined => authContext.getStore()?.authInfo;
-
   // The modern (2026-07-28) leg. In stateless mode the same handler also serves
   // 2025-era traffic per request (`legacy: 'stateless'`, the default); in
   // stateful mode it is strict and the sessionful arm below owns 2025.
   const handler = createMcpHandler(serverFactory, {
     ...(bus && { bus }),
     ...(isStateful && { legacy: 'reject' as const }),
+    logger: sdkLogger,
     onerror: (error) => {
       logger.debug(`MCP handler reported: ${error.message}`, transportContext);
     },
@@ -746,12 +722,12 @@ export async function createHttpApp<TBindings extends object = HonoNodeBindings>
   /** Serves one 2025-era request on the sessionful arm. */
   const handleLegacySessionful = async (
     store: SessionStore,
-    request: Request,
+    c: Context,
     parsedBody: unknown,
     requestContext: RequestContext,
   ): Promise<Response> => {
+    const request = c.req.raw;
     const authInfo = currentAuthInfo();
-    const identity = extractSessionIdentity();
     const providedSessionId = request.headers.get('mcp-session-id') ?? undefined;
     const options = {
       ...(parsedBody !== undefined && { parsedBody }),
@@ -759,17 +735,12 @@ export async function createHttpApp<TBindings extends object = HonoNodeBindings>
     };
 
     if (providedSessionId) {
-      // SECURITY: identity binding is checked before the session is reachable,
-      // so a stolen session ID alone cannot resume someone else's session.
-      if (!store.isValidForIdentity(providedSessionId, identity)) {
+      const connection = store.getConnection(providedSessionId, authInfo);
+      if (!connection) {
         logger.warning('Session validation failed - invalid or hijacked session', {
           ...requestContext,
           sessionId: providedSessionId,
         });
-        return Response.json({ error: 'Session not found or expired' }, { status: 404 });
-      }
-      const connection = store.getConnection(providedSessionId);
-      if (!connection) {
         return Response.json({ error: 'Session not found or expired' }, { status: 404 });
       }
       const response = await connection.transport.handleRequest(request, options);
@@ -796,47 +767,75 @@ export async function createHttpApp<TBindings extends object = HonoNodeBindings>
     // instance is built so a saturated server never allocates one.
     store.assertCapacity();
 
-    const server = await serverFactory({
-      era: 'legacy',
-      ...(authInfo && { authInfo }),
-      requestInfo: request,
-    });
-    // One bounded event store per session, so a `Last-Event-ID` reconnect
-    // replays what the dropped stream missed and the buffer is released with
-    // the session that owns it (#215). Stateless serving and the 2026-07-28
-    // era have no session to resume, so neither reaches this path.
-    const eventStore = config.mcpHttpResumability
-      ? createBoundedEventStore({
-          maxEvents: config.mcpHttpResumabilityMaxEvents,
-          ttlMs: config.mcpHttpResumabilityTtlMs,
-        })
-      : undefined;
+    const exchange = inFlight ? new AbortController() : undefined;
+    if (exchange) inFlight?.add(exchange);
+    const handshakeRequest = exchange ? withAddedSignal(request, exchange.signal) : request;
 
-    const transport = new WebStandardStreamableHTTPServerTransport({
-      sessionIdGenerator: generateSecureSessionId,
-      ...(eventStore && { eventStore }),
-      onsessioninitialized: (sessionId) => {
-        store.register(sessionId, { server, singleRequestIds: new Set(), transport }, identity);
-        logger.debug('Session initialized', { ...requestContext, sessionId });
-      },
-      onsessionclosed: (sessionId) => {
-        // Release the replay buffer at the DELETE itself. Every other way a
-        // session ends drops the store along with the transport holding it.
-        eventStore?.clear();
-        return store.terminate(sessionId);
-      },
-    });
-
-    await server.connect(transport);
+    /**
+     * The SDK mints the ID before the handshake completes and translates
+     * errors in onsessioninitialized into parse errors (#932). Transfer ownership
+     * only after success, with no await between the drain check and register.
+     */
+    let server: McpServer | undefined;
+    let transport: WebStandardStreamableHTTPServerTransport | undefined;
+    let registered = false;
     try {
-      const response = await transport.handleRequest(request, options);
-      // A handshake the transport refused never mints a session, so the
-      // instance pair it would have owned has no owner — close it here.
-      if (!transport.sessionId) await closeConnection({ server, transport });
+      server = await serverFactory({
+        era: 'legacy',
+        ...(authInfo && { authInfo }),
+        requestInfo: handshakeRequest,
+      });
+      if (draining) return refuseWhileDraining(c, singleRequestId(parsedBody));
+
+      // One bounded event store per session, so a `Last-Event-ID` reconnect
+      // replays what the dropped stream missed and the buffer is released with
+      // the session that owns it (#215). Stateless serving and the 2026-07-28
+      // era have no session to resume, so neither reaches this path.
+      const eventStore = config.mcpHttpResumability
+        ? createBoundedEventStore({
+            maxEvents: config.mcpHttpResumabilityMaxEvents,
+            ttlMs: config.mcpHttpResumabilityTtlMs,
+          })
+        : undefined;
+
+      transport = new WebStandardStreamableHTTPServerTransport({
+        sessionIdGenerator: generateSecureSessionId,
+        ...(eventStore && { eventStore }),
+        onsessionclosed: (sessionId) => {
+          // Release the replay buffer at the DELETE itself. Every other way a
+          // session ends drops the store along with the transport holding it.
+          eventStore?.clear();
+          return store.terminate(sessionId);
+        },
+      });
+
+      await server.connect(transport);
+      if (draining) return refuseWhileDraining(c, singleRequestId(parsedBody));
+      const response = await transport.handleRequest(handshakeRequest, options);
+      if (draining) return refuseWhileDraining(c, singleRequestId(parsedBody));
+      const { sessionId } = transport;
+      if (!response.ok || !sessionId) return response;
+      store.register(sessionId, { server, singleRequestIds: new Set(), transport }, authInfo);
+      registered = true;
+      logger.debug('Session initialized', { ...requestContext, sessionId });
       return response;
-    } catch (error) {
-      await closeConnection({ server, transport });
-      throw error;
+    } finally {
+      if (exchange) inFlight?.delete(exchange);
+      if (!registered) {
+        if (server && transport) {
+          await closeConnection({ server, transport });
+        } else if (server) {
+          try {
+            await server.close();
+          } catch (error: unknown) {
+            logger.warning(
+              `Failed to close a session surface: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            );
+          }
+        }
+      }
     }
   };
 
@@ -888,7 +887,7 @@ export async function createHttpApp<TBindings extends object = HonoNodeBindings>
     if (draining) return refuseWhileDraining(c, singleRequestId(parsedBody));
 
     if (legacySessionful) {
-      return await handleLegacySessionful(sessionStore, c.req.raw, parsedBody, requestContext);
+      return await handleLegacySessionful(sessionStore, c, parsedBody, requestContext);
     }
 
     const authInfo = currentAuthInfo();
@@ -918,8 +917,11 @@ export async function createHttpApp<TBindings extends object = HonoNodeBindings>
     close: async () => {
       draining = true;
       for (const exchange of inFlight ?? []) exchange.abort();
-      await handler.close();
-      await sessionStore?.destroy();
+      try {
+        await handler.close();
+      } finally {
+        await sessionStore?.destroy();
+      }
     },
   };
 }

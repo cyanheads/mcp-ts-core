@@ -194,6 +194,26 @@ describe('SessionStore - Security & Tenant Isolation', () => {
   });
 
   describe('Identity Binding', () => {
+    it.each(['registration', 'first lookup'])(
+      'snapshots the owner at %s and only refreshes on a match',
+      (when) => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        const owner = { clientId: 'original', tenantId: 'tenant-a' };
+        const connection = register(SESSION_1, when === 'registration' ? owner : undefined);
+        expect(store.getConnection(SESSION_1, owner)).toBe(connection);
+        owner.clientId = 'changed';
+        vi.advanceTimersByTime(STALE_TIMEOUT - 1);
+        expect(store.getConnection(SESSION_1, owner)).toBeUndefined();
+        expect(store.getConnection(SESSION_1)).toBeUndefined();
+        expect(store.getSessionCount()).toBe(1);
+        vi.advanceTimersByTime(2);
+        expect(
+          store.getConnection(SESSION_1, { clientId: 'original', tenantId: 'tenant-a' }),
+        ).toBeUndefined();
+        expect(store.getSessionCount()).toBe(0);
+      },
+    );
+
     it('binds identity at registration', () => {
       register(SESSION_1, { tenantId: 'tenant-a', clientId: 'client-1', subject: 'user-1' });
 
@@ -394,6 +414,117 @@ describe('SessionStore - Security & Tenant Isolation', () => {
       expect(scheduled.getSessionCount()).toBe(0);
       expect(connection.closes).toEqual({ server: 1, transport: 1 });
       await scheduled.destroy();
+    });
+  });
+
+  describe('In-flight close tracking on destroy() (#928)', () => {
+    /** Connection whose transport close stays pending until released. */
+    function createDeferredConnection() {
+      const gate = Promise.withResolvers<void>();
+      const closes = { server: 0, transport: 0 };
+      const connection: SessionConnection = {
+        server: {
+          close: vi.fn(async () => {
+            closes.server++;
+          }),
+        } as unknown as SessionConnection['server'],
+        singleRequestIds: new Set(),
+        transport: {
+          close: vi.fn(async () => {
+            await gate.promise;
+            closes.transport++;
+          }),
+        } as unknown as SessionConnection['transport'],
+      };
+      return { closes, connection, release: gate.resolve };
+    }
+
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 4; i++) await Promise.resolve();
+    };
+
+    it.each(['isValidForIdentity', 'getConnection'] as const)(
+      'waits for a stale-lookup close triggered by %s before destroy() resolves',
+      async (method) => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        const { closes, connection, release } = createDeferredConnection();
+        store.register(SESSION_1, connection);
+
+        vi.advanceTimersByTime(STALE_TIMEOUT + 1);
+        const result =
+          method === 'isValidForIdentity'
+            ? store.isValidForIdentity(SESSION_1)
+            : store.getConnection(SESSION_1);
+        expect(result).toBe(method === 'isValidForIdentity' ? false : undefined);
+        expect(store.getSessionCount()).toBe(0);
+
+        let destroySettled = false;
+        const destroying = store.destroy().then(() => {
+          destroySettled = true;
+        });
+
+        await flushMicrotasks();
+        expect(destroySettled).toBe(false);
+
+        release();
+        await destroying;
+
+        expect(destroySettled).toBe(true);
+        expect(closes).toEqual({ server: 1, transport: 1 });
+      },
+    );
+
+    it('waits for an in-flight 60s cleanup sweep close before destroy() resolves', async () => {
+      vi.useFakeTimers();
+      const scheduled = new SessionStore(STALE_TIMEOUT);
+      const { closes, connection, release } = createDeferredConnection();
+      scheduled.register(SESSION_1, connection);
+
+      vi.advanceTimersByTime(STALE_TIMEOUT + 60_001);
+      expect(scheduled.getSessionCount()).toBe(0);
+
+      let destroySettled = false;
+      const destroying = scheduled.destroy().then(() => {
+        destroySettled = true;
+      });
+
+      await flushMicrotasks();
+      expect(destroySettled).toBe(false);
+
+      release();
+      await destroying;
+
+      expect(destroySettled).toBe(true);
+      expect(closes).toEqual({ server: 1, transport: 1 });
+    });
+
+    it('waits for a concurrent terminate() and keeps terminate() idempotent', async () => {
+      const { closes, connection, release } = createDeferredConnection();
+      store.register(SESSION_1, connection);
+
+      const firstTerminate = store.terminate(SESSION_1);
+      const secondTerminate = store.terminate(SESSION_1);
+
+      let destroySettled = false;
+      const destroying = store.destroy().then(() => {
+        destroySettled = true;
+      });
+      let secondDestroySettled = false;
+      const secondDestroying = store.destroy().then(() => {
+        secondDestroySettled = true;
+      });
+
+      await secondTerminate;
+      await flushMicrotasks();
+      expect(destroySettled).toBe(false);
+      expect(secondDestroySettled).toBe(false);
+
+      release();
+      await Promise.all([firstTerminate, destroying, secondDestroying]);
+
+      expect(destroySettled).toBe(true);
+      expect(secondDestroySettled).toBe(true);
+      expect(closes).toEqual({ server: 1, transport: 1 });
     });
   });
 });

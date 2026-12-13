@@ -206,13 +206,27 @@ export async function startHttpTransport(
 
   const { app, close } = await createHttpApp(serverFactory, transportContext, manifest, bus);
 
-  const server = await startHttpServerWithRetry(
-    app,
-    config.mcpHttpPort,
-    config.mcpHttpHost,
-    config.mcpHttpMaxPortRetries,
-    transportContext,
-  );
+  let server: ServerType;
+  try {
+    server = await startHttpServerWithRetry(
+      app,
+      config.mcpHttpPort,
+      config.mcpHttpHost,
+      config.mcpHttpMaxPortRetries,
+      transportContext,
+    );
+  } catch (bindError: unknown) {
+    try {
+      await close();
+    } catch (closeError: unknown) {
+      logger.error(
+        'Failed to close HTTP app after server bind failure.',
+        closeError instanceof Error ? closeError : new Error(String(closeError)),
+        transportContext,
+      );
+    }
+    throw bindError;
+  }
 
   logger.info('HTTP transport started successfully.', transportContext);
 

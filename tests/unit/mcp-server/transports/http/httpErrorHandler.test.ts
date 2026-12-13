@@ -93,6 +93,7 @@ describe('HTTP Error Handler', () => {
   let jsonResponseData: unknown;
 
   beforeEach(() => {
+    mockConfig.mcpAuthMode = 'none';
     mockConfig.mcpPublicUrl = undefined;
     statusValue = 200;
     headers = new Map();
@@ -363,9 +364,62 @@ describe('HTTP Error Handler', () => {
   });
 
   describe('WWW-Authenticate header for 401', () => {
+    test('omits resource_metadata and its debug log field when MCP_AUTH_MODE is none (#929)', async () => {
+      vi.mocked(logger.debug).mockClear();
+      mockConfig.mcpAuthMode = 'none';
+      mockConfig.mcpPublicUrl = 'https://public.example.com/';
+
+      await httpErrorHandler(
+        new Error('upstream rejected the request: invalid token'),
+        mockContext as Context<{ Bindings: HonoNodeBindings }>,
+      );
+
+      expect(statusValue).toBe(401);
+      expect(headers.get('www-authenticate')).toBe('Bearer realm="test-server"');
+      const debugCall = vi
+        .mocked(logger.debug)
+        .mock.calls.find(
+          ([message]) => message === 'Added WWW-Authenticate header for 401 response.',
+        );
+      expect(debugCall).toBeDefined();
+      expect(
+        (debugCall?.[1] as { extra?: Record<string, unknown> } | undefined)?.extra
+          ?.resourceMetadataUrl,
+      ).toBeUndefined();
+    });
+
+    test.each(['jwt', 'oauth'] as const)(
+      'includes resource_metadata and logs resourceMetadataUrl in %s auth mode (#929)',
+      async (authMode) => {
+        vi.mocked(logger.debug).mockClear();
+        mockConfig.mcpAuthMode = authMode;
+        mockContext = {
+          ...mockContext,
+          req: { ...mockContext.req, url: 'https://trusted.example:8443/mcp' } as any,
+        };
+
+        await httpErrorHandler(
+          new McpError(JsonRpcErrorCode.Unauthorized, 'Unauthorized'),
+          mockContext as Context<{ Bindings: HonoNodeBindings }>,
+        );
+
+        const expectedUrl = 'https://trusted.example:8443/.well-known/oauth-protected-resource';
+        expect(headers.get('www-authenticate')).toBe(
+          `Bearer realm="test-server", resource_metadata="${expectedUrl}"`,
+        );
+        expect(logger.debug).toHaveBeenCalledWith(
+          'Added WWW-Authenticate header for 401 response.',
+          expect.objectContaining({
+            extra: expect.objectContaining({ resourceMetadataUrl: expectedUrl }),
+          }),
+        );
+      },
+    );
+
     test.each(['http://internal.container:8080/mcp', 'https://malicious-host.example/mcp'])(
       'prefers MCP_PUBLIC_URL over the inbound origin for %s',
       async (requestUrl) => {
+        mockConfig.mcpAuthMode = 'oauth';
         mockConfig.mcpPublicUrl = 'https://public.example.com/';
         mockContext = {
           ...mockContext,
@@ -382,6 +436,7 @@ describe('HTTP Error Handler', () => {
     );
 
     test('falls back to the inbound origin when MCP_PUBLIC_URL is unset', async () => {
+      mockConfig.mcpAuthMode = 'jwt';
       mockContext = {
         ...mockContext,
         req: { ...mockContext.req, url: 'https://trusted.example:8443/mcp' } as any,
@@ -396,6 +451,7 @@ describe('HTTP Error Handler', () => {
     });
 
     test('should not add WWW-Authenticate header for non-401 errors', async () => {
+      mockConfig.mcpAuthMode = 'oauth';
       const error = new McpError(JsonRpcErrorCode.Forbidden, 'Forbidden');
 
       await httpErrorHandler(error, mockContext as Context<{ Bindings: HonoNodeBindings }>);
@@ -409,6 +465,10 @@ describe('HTTP Error Handler', () => {
       const CHALLENGE =
         /^Bearer realm="(?:[ !#-[\]-~]|\\["\\])*", resource_metadata="[!#-[\]-~]+"$/;
       const RESOURCE_METADATA = 'http://localhost/.well-known/oauth-protected-resource';
+
+      beforeEach(() => {
+        mockConfig.mcpAuthMode = 'oauth';
+      });
 
       /**
        * Answers an unauthenticated POST through a real Hono app, so the challenge
