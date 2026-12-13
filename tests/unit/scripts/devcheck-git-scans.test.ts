@@ -136,6 +136,83 @@ describe('devcheck TODOs/FIXMEs step (#588, #885)', { timeout: 20_000 }, () => {
     expect(out).toContain('src/index.ts:1:');
   });
 
+  it('reads the staged marker even after a working-tree edit, including a quoted path', () => {
+    const file = 'src/café [draft].ts';
+    track(dir, { [file]: '// TODO: in the index\n' });
+    write(dir, { [file]: 'export const x = 1;\n' });
+    const { code, out } = runStep(dir, STEP, '--husky-hook');
+    expect(code).toBe(1);
+    expect(out).toContain('TODO: in the index');
+  });
+
+  it('ignores an unstaged marker in an otherwise staged file', () => {
+    track(dir, { 'src/index.ts': 'export const x = 1;\n' });
+    write(dir, { 'src/index.ts': '// FIXME: unstaged\n' });
+    const { code, out } = runStep(dir, STEP, '--husky-hook');
+    expect(code).toBe(0);
+    expect(summaryRow(out, STEP)).toContain('PASSED');
+  });
+
+  it('does not stage unrelated edits when the selected step has no fixer', () => {
+    track(dir, { 'src/index.ts': 'export const x = 1;\n' });
+    write(dir, { 'src/index.ts': 'export const x = 2;\n' });
+    const result = spawnSync(
+      'bun',
+      ['run', 'scripts/devcheck.ts', '--only', STEP, '--husky-hook'],
+      {
+        cwd: dir,
+        env: CHILD_ENV,
+        encoding: 'utf8',
+      },
+    );
+    expect(result.status).toBe(0);
+    const staged = spawnSync('git', ['show', ':src/index.ts'], {
+      cwd: dir,
+      env: CHILD_ENV,
+      encoding: 'utf8',
+    });
+    expect(staged.stdout).toBe('export const x = 1;\n');
+  });
+
+  it('stops before auto-fixing partially staged files', () => {
+    track(dir, { 'src/index.ts': 'export const x = 1;\n' });
+    write(dir, { 'src/index.ts': 'export const x = 2;\n' });
+    const result = spawnSync(
+      'bun',
+      ['run', 'scripts/devcheck.ts', '--only', 'Biome', '--husky-hook'],
+      {
+        cwd: dir,
+        env: CHILD_ENV,
+        encoding: 'utf8',
+      },
+    );
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain('unstaged edits');
+  });
+
+  it('restages a successful fix to a literal path without staging other files', () => {
+    const file = 'src/[test].ts';
+    track(dir, { [file]: 'export const x=1;\n' });
+    write(dir, { 'src/t.ts': 'export const y=2;\n' });
+    mkdirSync(resolve(dir, 'node_modules/.bin'), { recursive: true });
+    writeFileSync(
+      resolve(dir, 'node_modules/.bin/biome'),
+      `#!/bin/sh
+echo 'export const x = 1;' > './src/[test].ts'
+`,
+      { mode: 0o755 },
+    );
+    const opts = { cwd: dir, env: CHILD_ENV, encoding: 'utf8' } as const;
+    const result = spawnSync(
+      'bun',
+      ['run', 'scripts/devcheck.ts', '--only', 'Biome', '--husky-hook'],
+      opts,
+    );
+    expect(result.status, result.stdout).toBe(0);
+    expect(spawnSync('git', ['show', `:${file}`], opts).stdout).toBe('export const x = 1;\n');
+    expect(spawnSync('git', ['ls-files', 'src/t.ts'], opts).stdout).toBe('');
+  });
+
   it('fails an untracked marker in full mode, before the file is ever added (#885)', () => {
     write(dir, { 'src/new.ts': '// TODO: wire this up\n' });
     const { code, out } = runStep(dir, STEP);

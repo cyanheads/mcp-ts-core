@@ -223,6 +223,154 @@ describe('check-skill-versions · one step per release', () => {
 
     expect(runCheck(dir).code).toBe(0);
   });
+
+  it('flags a committed-but-unbumped edit since the last release tag', () => {
+    seedRelease('@cyanheads/mcp-ts-core');
+    writeSkill(dir, 'kept', '1.0', 'Committed edit without a bump.');
+    git(dir, ['commit', '-am', 'docs: forgot to bump skill version']);
+
+    const { code, stdout } = runCheck(dir);
+
+    expect(code).toBe(1);
+    expect(stdout).toContain('framework-skills/kept/SKILL.md');
+    expect(stdout).toContain('metadata.version is still "1.0"');
+  });
+
+  it('requires a bump when a sibling file under framework-skills/<name>/ changes', () => {
+    writeFileSync(resolve(dir, 'package.json'), JSON.stringify({ name: '@cyanheads/mcp-ts-core' }));
+    writeSkill(dir, 'kept', '1.0', 'Released body.');
+    mkdirSync(resolve(dir, 'framework-skills', 'kept', 'references'), { recursive: true });
+    writeFileSync(
+      resolve(dir, 'framework-skills', 'kept', 'references', 'patterns.md'),
+      '# Original patterns\n',
+    );
+    git(dir, ['add', '-A']);
+    git(dir, ['commit', '-m', 'release']);
+    git(dir, ['tag', '--no-sign', '-a', 'v0.1.0', '-m', 'release']);
+
+    writeFileSync(
+      resolve(dir, 'framework-skills', 'kept', 'references', 'patterns.md'),
+      '# Updated patterns with new rule\n',
+    );
+
+    const unbumped = runCheck(dir);
+    expect(unbumped.code).toBe(1);
+    expect(unbumped.stdout).toContain('framework-skills/kept/SKILL.md');
+    expect(unbumped.stdout).toContain('metadata.version is still "1.0"');
+
+    writeSkill(dir, 'kept', '1.1', 'Released body.');
+    expect(runCheck(dir).code).toBe(0);
+  });
+
+  it('rejects a 3-part version like 1.5.9 as an overshoot instead of ignoring the patch segment', () => {
+    writeFileSync(resolve(dir, 'package.json'), JSON.stringify({ name: '@cyanheads/mcp-ts-core' }));
+    writeSkill(dir, 'kept', '1.4', 'Released body.');
+    git(dir, ['add', '-A']);
+    git(dir, ['commit', '-m', 'release']);
+    git(dir, ['tag', '--no-sign', '-a', 'v0.1.0', '-m', 'release']);
+
+    writeSkill(dir, 'kept', '1.5.9', 'Edited body with 3-part version.');
+
+    const { code, stdout } = runCheck(dir);
+
+    expect(code).toBe(1);
+    expect(stdout).toContain('is "1.5.9", more than one step past "1.4" at v0.1.0');
+  });
+});
+
+describe('check-skill-versions · frontmatter parsing and deletion', () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(resolve(tmpdir(), 'check-skill-versions-'));
+    git(dir, ['init', '-b', 'main']);
+    git(dir, ['config', 'user.email', 'test@example.com']);
+    git(dir, ['config', 'user.name', 'Test']);
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('handles CRLF frontmatter, inline comments, and ignores top-level version keys', () => {
+    mkdirSync(resolve(dir, 'framework-skills', 'kept'), { recursive: true });
+    writeFileSync(
+      resolve(dir, 'framework-skills', 'kept', 'SKILL.md'),
+      '---\r\nname: kept\r\nversion: "9.9"\r\nmetadata:\r\n  version: "1.0" # released\r\n---\r\n\r\nOriginal body.\r\n',
+    );
+    git(dir, ['add', '-A']);
+    git(dir, ['commit', '-m', 'seed']);
+
+    // Changing only top-level version while leaving metadata.version at 1.0 must still flag.
+    writeFileSync(
+      resolve(dir, 'framework-skills', 'kept', 'SKILL.md'),
+      '---\r\nname: kept\r\nversion: "10.0"\r\nmetadata:\r\n  version: "1.0" # still 1.0\r\n---\r\n\r\nChanged body.\r\n',
+    );
+    const unbumped = runCheck(dir);
+    expect(unbumped.code).toBe(1);
+    expect(unbumped.stdout).toContain('metadata.version is still "1.0"');
+
+    // Bumping metadata.version (unquoted with trailing comment) passes.
+    writeFileSync(
+      resolve(dir, 'framework-skills', 'kept', 'SKILL.md'),
+      '---\r\nname: kept\r\nversion: "10.0"\r\nmetadata:\r\n  version: 1.1 # bumped\r\n---\r\n\r\nChanged body.\r\n',
+    );
+    expect(runCheck(dir).code).toBe(0);
+  });
+
+  it('flags deleting metadata.version as a violation instead of silently passing', () => {
+    writeSkill(dir, 'kept', '1.0', 'Original body.');
+    git(dir, ['add', '-A']);
+    git(dir, ['commit', '-m', 'seed']);
+
+    writeFileSync(
+      resolve(dir, 'framework-skills', 'kept', 'SKILL.md'),
+      '---\nname: kept\nmetadata:\n  audience: external\n---\n\nChanged body without version.\n',
+    );
+
+    const { code, stdout } = runCheck(dir);
+
+    expect(code).toBe(1);
+    expect(stdout).toContain('framework-skills/kept/SKILL.md');
+    expect(stdout).toContain('had metadata.version "1.0" removed');
+  });
+
+  it('treats a file-vs-directory collision on a tracked sibling as changed without crashing on EISDIR', () => {
+    writeSkill(dir, 'kept', '1.0', 'Original body.');
+    mkdirSync(resolve(dir, 'framework-skills', 'kept', 'references'), { recursive: true });
+    writeFileSync(
+      resolve(dir, 'framework-skills', 'kept', 'references', 'patterns.md'),
+      '# Original patterns\n',
+    );
+    git(dir, ['add', '-A']);
+    git(dir, ['commit', '-m', 'seed']);
+
+    rmSync(resolve(dir, 'framework-skills', 'kept', 'references', 'patterns.md'));
+    mkdirSync(resolve(dir, 'framework-skills', 'kept', 'references', 'patterns.md'), {
+      recursive: true,
+    });
+
+    const { code, stdout } = runCheck(dir);
+
+    expect(code).toBe(1);
+    expect(stdout).not.toContain('EISDIR');
+    expect(stdout).toContain('framework-skills/kept/SKILL.md');
+    expect(stdout).toContain('metadata.version is still "1.0"');
+  });
+
+  it('skips cleanly without EISDIR when SKILL.md is replaced by a directory', () => {
+    writeSkill(dir, 'kept', '1.0', 'Original body.');
+    git(dir, ['add', '-A']);
+    git(dir, ['commit', '-m', 'seed']);
+
+    rmSync(resolve(dir, 'framework-skills', 'kept', 'SKILL.md'));
+    mkdirSync(resolve(dir, 'framework-skills', 'kept', 'SKILL.md'), { recursive: true });
+
+    const { code, stdout } = runCheck(dir);
+
+    expect(code).toBe(0);
+    expect(stdout).not.toContain('EISDIR');
+  });
 });
 
 describe('check-skill-versions · typo and whitespace carve-outs', () => {

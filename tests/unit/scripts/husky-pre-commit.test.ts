@@ -38,8 +38,26 @@ const CLEAN = 'export const x = 1;\n';
 function git(cwd: string, args: string[]): { code: number; out: string } {
   const result = spawnSync(
     'git',
-    ['-c', 'user.name=hook-test', '-c', 'user.email=hook-test@example.com', ...args],
-    { cwd, encoding: 'utf-8', env: { ...process.env, HUSKY: undefined, GIT_PARAMS: undefined } },
+    [
+      '-c',
+      'user.name=hook-test',
+      '-c',
+      'user.email=hook-test@example.com',
+      '-c',
+      'commit.gpgsign=false',
+      ...args,
+    ],
+    {
+      cwd,
+      encoding: 'utf-8',
+      env: {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_CONFIG_NOSYSTEM: '1',
+        HUSKY: undefined,
+        GIT_PARAMS: undefined,
+      },
+    },
   );
   return { code: result.status ?? -1, out: `${result.stdout}${result.stderr}` };
 }
@@ -131,5 +149,69 @@ describe('.husky/pre-commit (#543)', { timeout: 30_000 }, () => {
     expect(commit.out).not.toContain('Unknown option');
     expect(biomeResult(commit.out)).toContain('PASSED');
     expect(readFileSync(resolve(dir, 'src/index.ts'), 'utf-8')).toBe(CLEAN);
+  });
+
+  it('passes Biome when only files excluded by biome.json are staged (--no-errors-on-unmatched)', () => {
+    expect(git(dir, ['add', '--', 'package.json']).code).toBe(0);
+
+    const run = spawnSync(
+      'bun',
+      ['run', 'scripts/devcheck.ts', '--husky-hook', '--no-fix', '--only', 'Biome'],
+      { cwd: dir, encoding: 'utf-8', env: { ...process.env, NO_COLOR: '1' } },
+    );
+    const out = `${run.stdout}${run.stderr}`;
+    expect(run.status, out).toBe(0);
+    expect(biomeResult(out)).toContain('PASSED');
+  });
+
+  it('runs TypeScript while skipping Biome and TODOs/FIXMEs on a delete-only commit', () => {
+    writeFileSync(
+      resolve(dir, 'tsconfig.json'),
+      `${JSON.stringify({ compilerOptions: { noEmit: true, strict: true }, include: ['src/**'] })}\n`,
+    );
+    writeFileSync(resolve(dir, 'src/helper.ts'), 'export const value = 1;\n');
+    writeFileSync(
+      resolve(dir, 'src/index.ts'),
+      "import { value } from './helper.js';\nexport const out = value;\n",
+    );
+    expect(
+      git(dir, [
+        'add',
+        '--',
+        'tsconfig.json',
+        'package.json',
+        'biome.json',
+        'src/helper.ts',
+        'src/index.ts',
+      ]).code,
+    ).toBe(0);
+    expect(git(dir, ['commit', '--no-verify', '-m', 'baseline']).code).toBe(0);
+
+    // Stage a delete-only removal of a module still imported by src/index.ts.
+    expect(git(dir, ['rm', '-q', 'src/helper.ts']).code).toBe(0);
+
+    const run = spawnSync(
+      'bun',
+      [
+        'run',
+        'scripts/devcheck.ts',
+        '--husky-hook',
+        '--no-fix',
+        '--fast',
+        '--no-mcp-lint',
+        '--no-packaging',
+        '--no-framework-antipatterns',
+        '--no-dep-specifiers',
+        '--no-docs-sync',
+        '--no-secrets',
+      ],
+      { cwd: dir, encoding: 'utf-8', env: { ...process.env, NO_COLOR: '1' } },
+    );
+    const out = `${run.stdout}${run.stderr}`;
+    expect(out).not.toContain('No files staged. Skipping pre-commit checks.');
+    expect(biomeResult(out)).toContain('SKIPPED');
+    expect(out.split('\n').find((l) => l.startsWith('TODOs/FIXMEs'))).toContain('SKIPPED');
+    expect(out.split('\n').find((l) => l.startsWith('TypeScript '))).toContain('FAILED');
+    expect(run.status).toBe(1);
   });
 });

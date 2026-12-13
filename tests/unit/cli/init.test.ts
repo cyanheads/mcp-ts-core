@@ -257,9 +257,25 @@ describe('CLI init command', () => {
     expect(existsSync(join(dest, 'skills'))).toBe(false);
     expect(existsSync(join(dest, 'tsconfig.json'))).toBe(true);
     expect(existsSync(join(dest, 'tsconfig.build.json'))).toBe(true);
+    expect(existsSync(join(dest, 'tsconfig.scripts.json'))).toBe(true);
+    expect(JSON.parse(readFileSync(join(dest, 'tsconfig.scripts.json'), 'utf-8'))).toEqual({
+      extends: './tsconfig.json',
+      compilerOptions: {
+        noEmit: true,
+        tsBuildInfoFile: '.tsbuildinfo.scripts',
+      },
+      include: ['scripts/**/*.ts'],
+      exclude: ['node_modules', 'dist'],
+    });
     expect(existsSync(join(dest, 'biome.json'))).toBe(true);
     expect(existsSync(join(dest, '.gitignore'))).toBe(true);
     expect(existsSync(join(dest, '.dockerignore'))).toBe(true);
+    expect(readFileSync(join(dest, '.dockerignore'), 'utf-8').split(/\r?\n/)).toContain(
+      '.tsbuildinfo.*',
+    );
+    expect(readFileSync(join(dest, '.mcpbignore'), 'utf-8').split(/\r?\n/)).toContain(
+      '/.tsbuildinfo*',
+    );
     expect(existsSync(join(dest, 'bunfig.toml'))).toBe(true);
     expect(existsSync(join(dest, 'tests', 'smoke', 'definitions.smoke.test.ts'))).toBe(true);
     expect(existsSync(join(dest, 'tests', 'integration', 'echo-contract.int.test.ts'))).toBe(true);
@@ -639,9 +655,10 @@ describe('repository ignore rules for env files', () => {
   });
 
   it.each(['.dockerignore', 'templates/_.dockerignore'])(
-    '%s keeps every env file out of the build context',
+    '%s keeps every env file and lane buildinfo out of the build context',
     (file) => {
       expect(dockerignoreEnvLines(join(ROOT, file))).toEqual(['.env*']);
+      expect(readFileSync(join(ROOT, file), 'utf8').split(/\r?\n/)).toContain('.tsbuildinfo.*');
     },
   );
 });

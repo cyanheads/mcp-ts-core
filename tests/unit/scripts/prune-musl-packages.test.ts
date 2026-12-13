@@ -12,7 +12,7 @@
 import { spawnSync } from 'node:child_process';
 import { lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative } from 'node:path';
+import { dirname, isAbsolute, join, relative } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { pruneMuslPackages } from '../../../scripts/prune-musl-packages.js';
 
@@ -193,6 +193,76 @@ describe('pruneMuslPackages', () => {
     ]) {
       expect(present(root, kept), kept).toBe(true);
     }
+  });
+
+  it('normalizes a relative nodeModules path so removed dirs are absolute and symlinks unlink', () => {
+    const root = project();
+    const musl = 'node_modules/.bun/musl-pkg@1/node_modules/musl-pkg';
+    pkg(root, musl, { name: 'musl-pkg', version: '1', ...MUSL });
+    link(root, 'node_modules/musl-pkg', musl);
+
+    const relNodeModules = relative(process.cwd(), join(root, 'node_modules'));
+    const result = pruneMuslPackages(relNodeModules);
+
+    expect(result.removed).toHaveLength(1);
+    expect(isAbsolute(result.removed[0]?.dir ?? '')).toBe(true);
+    expect(removedOf(root, result)).toEqual([['musl-pkg@1', musl]]);
+    expect(result.unlinked.map((path) => relative(root, path))).toEqual(['node_modules/musl-pkg']);
+    expect(present(root, musl)).toBe(false);
+    expect(present(root, 'node_modules/musl-pkg')).toBe(false);
+  });
+
+  it('does not follow a symlinked node_modules cycle', () => {
+    const root = project();
+    pkg(root, 'node_modules/outer', { name: 'outer', version: '1' });
+    // Cycle back to the top-level node_modules.
+    link(root, 'node_modules/outer/node_modules', 'node_modules');
+    pkg(root, 'node_modules/musl-pkg', { name: 'musl-pkg', version: '1', ...MUSL });
+
+    const result = pruneMuslPackages(join(root, 'node_modules'));
+
+    expect(removedOf(root, result)).toEqual([['musl-pkg@1', 'node_modules/musl-pkg']]);
+    expect(present(root, 'node_modules/outer/node_modules')).toBe(true);
+  });
+
+  it('skips a non-directory node_modules file and malformed package.json without crashing', () => {
+    const root = project();
+    pkg(root, 'node_modules/has-file-nm', { name: 'has-file-nm', version: '1' });
+    writeFileSync(join(root, 'node_modules/has-file-nm/node_modules'), 'not a dir');
+
+    mkdirSync(join(root, 'node_modules/broken-json'), { recursive: true });
+    writeFileSync(join(root, 'node_modules/broken-json/package.json'), '{ malformed');
+
+    mkdirSync(join(root, 'node_modules/dir-manifest/package.json'), { recursive: true });
+
+    pkg(root, 'node_modules/musl-pkg', { name: 'musl-pkg', version: '1', ...MUSL });
+
+    const result = pruneMuslPackages(join(root, 'node_modules'));
+
+    expect(removedOf(root, result)).toEqual([['musl-pkg@1', 'node_modules/musl-pkg']]);
+    expect(present(root, 'node_modules/has-file-nm/node_modules')).toBe(true);
+    expect(present(root, 'node_modules/broken-json/package.json')).toBe(true);
+    expect(present(root, 'node_modules/dir-manifest/package.json')).toBe(true);
+  });
+
+  it('removes dangling .bin/ symlinks pointing into pruned musl-only packages', () => {
+    const root = project();
+    pkg(root, 'node_modules/musl-cli', { name: 'musl-cli', version: '1', ...MUSL });
+    writeFileSync(join(root, 'node_modules/musl-cli/cli.js'), '#!/usr/bin/env node\n');
+    pkg(root, 'node_modules/glibc-cli', { name: 'glibc-cli', version: '1', ...GLIBC });
+    writeFileSync(join(root, 'node_modules/glibc-cli/cli.js'), '#!/usr/bin/env node\n');
+
+    link(root, 'node_modules/.bin/musl-cli', 'node_modules/musl-cli/cli.js');
+    link(root, 'node_modules/.bin/glibc-cli', 'node_modules/glibc-cli/cli.js');
+
+    const result = pruneMuslPackages(join(root, 'node_modules'));
+
+    expect(removedOf(root, result)).toEqual([['musl-cli@1', 'node_modules/musl-cli']]);
+    expect(result.unlinked.map((path) => relative(root, path))).toEqual([
+      'node_modules/.bin/musl-cli',
+    ]);
+    expect(present(root, 'node_modules/.bin/musl-cli')).toBe(false);
+    expect(present(root, 'node_modules/.bin/glibc-cli')).toBe(true);
   });
 });
 

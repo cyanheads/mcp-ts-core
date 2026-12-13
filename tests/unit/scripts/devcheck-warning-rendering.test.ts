@@ -1,44 +1,28 @@
 /**
  * @fileoverview Tests devcheck's per-step running-log rendering (issue #344).
- * `UI.formatCheckResult` read `exitCode` alone, so a step whose `isSuccess`
- * demoted a non-zero exit to a warning printed `✅ … finished successfully`
- * while the summary printed `⚠️  WARNING` for the same result — two surfaces
- * disagreeing about one outcome. Three steps can demote (Skills Sync, Skill
- * Versions, and both of Security Audit's paths), so the rendering is keyed on
- * `printSummary`'s own guard rather than on any one step.
+ * Both the running-log renderer (`formatCheckResult`) and the summary table
+ * (`printSummary`) key off the same explicit check `status` (`pass` / `warn` /
+ * `fail` / `skip`), so the two surfaces cannot disagree about one outcome.
  *
- * `devcheck.ts` resolves its project root from the SCRIPT location, so the
- * scaffold is a temp project carrying the copied script plus stubs for the
- * checkers it shells out to — a real drift condition cannot be conjured on
- * demand. `Skill Versions` demotes every non-zero exit, so the undemoted
- * failure is asserted through `MCP Definitions`, which declares no `isSuccess`.
+ * Subprocess tests exercise the full CLI path against temp scaffolds for
+ * warning-demoted, passing, and hard-failing steps; the failed-with-warning
+ * renderer contract is tested directly via the exported `formatCheckResult` and
+ * `evaluateOutcome` helpers.
  *
  * @module tests/unit/scripts/devcheck-warning-rendering.test
  */
 
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { createColors, evaluateOutcome, formatCheckResult } from '../../../scripts/devcheck.js';
 
 const SCRIPTS_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../../../scripts');
 
 const WARNING_MESSAGE = 'demo: SKILL.md body changed without a metadata.version bump';
-
-/**
- * `Skill Versions`' demotion, anchored on its own default message so the
- * identically-shaped return in `Skills Sync` is not the one rewritten.
- */
-const SKILL_VERSIONS_DEMOTION =
-  "'Skill versions are out of step with the policy.';\n      return { success: true, warning: firstLine };";
-
-/** The `isSuccess` shape no shipped step produces today, but the renderer must handle. */
-const SKILL_VERSIONS_FAILURE_WITH_WARNING = SKILL_VERSIONS_DEMOTION.replace(
-  'success: true',
-  'success: false',
-);
 
 /** A stub for one checker devcheck shells out to: print `message`, exit `code`. */
 interface Stub {
@@ -46,23 +30,14 @@ interface Stub {
   message: string;
 }
 
-let dir: string;
+let dir: string | undefined;
 
-function makeScaffold(options: {
-  devcheckPatch?: readonly [from: string, to: string] | undefined;
-  stubs: Record<string, Stub>;
-}): string {
+function makeScaffold(options: { stubs: Record<string, Stub> }): string {
   const root = mkdtempSync(resolve(tmpdir(), 'devcheck-warning-rendering-'));
   mkdirSync(resolve(root, 'scripts'));
   mkdirSync(resolve(root, 'framework-skills', 'demo'), { recursive: true });
 
-  let devcheck = readFileSync(resolve(SCRIPTS_DIR, 'devcheck.ts'), 'utf-8');
-  if (options.devcheckPatch) {
-    const [from, to] = options.devcheckPatch;
-    if (!devcheck.includes(from)) throw new Error(`devcheck.ts no longer contains: ${from}`);
-    devcheck = devcheck.replace(from, to);
-  }
-  writeFileSync(resolve(root, 'scripts', 'devcheck.ts'), devcheck);
+  copyFileSync(resolve(SCRIPTS_DIR, 'devcheck.ts'), resolve(root, 'scripts', 'devcheck.ts'));
   writeFileSync(resolve(root, 'package.json'), '{"name":"scaffold","version":"0.0.0"}\n');
   writeFileSync(resolve(root, 'framework-skills', 'demo', 'SKILL.md'), '# demo\n');
   for (const [script, { code, message }] of Object.entries(options.stubs)) {
@@ -74,9 +49,9 @@ function makeScaffold(options: {
   return root;
 }
 
-/** A warning-demoted `Skill Versions` run: the stub exits non-zero, `isSuccess` demotes it. */
-function skillVersionsScaffold(stub: Stub, devcheckPatch?: readonly [string, string]): string {
-  return makeScaffold({ devcheckPatch, stubs: { 'check-skill-versions.ts': stub } });
+/** A warning-demoted `Skill Versions` run: the stub exits 1 with clean stdout, demoted to warn. */
+function skillVersionsScaffold(stub: Stub): string {
+  return makeScaffold({ stubs: { 'check-skill-versions.ts': stub } });
 }
 
 function runCheck(only: string): { code: number; lines: string[]; out: string } {
@@ -84,7 +59,7 @@ function runCheck(only: string): { code: number; lines: string[]; out: string } 
     cwd: dir,
     encoding: 'utf-8',
   });
-  const out = `${result.stdout}${result.stderr}`.replace(/\[[0-9;]*m/g, '');
+  const out = `${result.stdout}${result.stderr}`.replace(/\u001b\[[0-9;]*m/g, '');
   return { code: result.status ?? -1, lines: out.split('\n'), out };
 }
 
@@ -104,7 +79,8 @@ function runningLog(out: string): string {
 }
 
 afterEach(() => {
-  rmSync(dir, { recursive: true, force: true });
+  if (dir) rmSync(dir, { recursive: true, force: true });
+  dir = undefined;
 });
 
 describe('devcheck running-log rendering of a warning-demoted step (#344)', () => {
@@ -145,16 +121,21 @@ describe('devcheck running-log rendering of undemoted results (#344)', () => {
     expect(code).toBe(1);
   });
 
-  it('renders a { success: false, warning } result as a failure, matching the summary', () => {
-    dir = skillVersionsScaffold({ code: 1, message: WARNING_MESSAGE }, [
-      SKILL_VERSIONS_DEMOTION,
-      SKILL_VERSIONS_FAILURE_WITH_WARNING,
-    ]);
-    const { code, lines } = runCheck('Skill Versions');
-    const line = runningLogLine(lines, 'Skill Versions');
-    expect(line.startsWith('❌')).toBe(true);
-    expect(line).toContain('failed');
-    expect(summaryRow(lines, 'Skill Versions')).toContain('FAILED');
-    expect(code).toBe(1);
+  it('renders a failed outcome carrying a warning as a failure, matching the summary', () => {
+    const plain = createColors(false);
+    const evaluated = evaluateOutcome({ status: 'fail', warning: WARNING_MESSAGE }, 1);
+    expect(evaluated).toEqual({ exitCode: 1, status: 'fail', warning: WARNING_MESSAGE });
+
+    const line = formatCheckResult(
+      {
+        checkName: 'Skill Versions',
+        duration: 12,
+        ...evaluated,
+      },
+      plain,
+    );
+    expect(line).toBe('❌ Skill Versions failed (Code 1) in 12ms.');
+    expect(line).not.toContain('⚠');
+    expect(line).not.toContain('finished successfully');
   });
 });

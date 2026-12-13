@@ -207,6 +207,18 @@ describe('devcheck gate semantics', () => {
     expect(out).toContain('Found issues.');
   });
 
+  it('does not mistake the trailing zero of a double-digit total for a clean audit', () => {
+    servePackageManager(
+      'audit',
+      'lodash@4.17.20\n  (direct dependency)\n  high: example (<4.17.21)\n\n10 vulnerabilities found',
+      1,
+    );
+
+    const { code, out } = runDevcheck('--only', 'Audit');
+    expect(row(out, 'Security Audit')).toContain('FAILED');
+    expect(code).toBe(1);
+  });
+
   it('fails a high/critical audit report it cannot attribute to any package', () => {
     servePackageManager('audit', 'bun audit v1.4.0 (fixture)\n\n1 vulnerability (1 high)', 1);
 
@@ -214,6 +226,43 @@ describe('devcheck gate semantics', () => {
 
     expect(row(out, 'Security Audit')).toContain('FAILED');
     expect(code).toBe(1);
+  });
+
+  it('fails a checker terminated by a signal even when normal drift is a warning', () => {
+    writeFileSync(
+      resolve(dir, 'scripts/check-skills-sync.ts'),
+      "process.kill(process.pid, 'SIGTERM');\n",
+    );
+    const { code, out } = runDevcheck('--only', 'Skills Sync');
+    expect(code).toBe(1);
+    expect(row(out, 'Skills Sync')).toContain('FAILED');
+    expect(out).toContain('SIGTERM');
+  });
+
+  it('fails Skills Sync and Skill Versions hard on missing scripts or runtime crashes', () => {
+    // Missing script writes a loader error to stderr — must fail, not warn.
+    rmSync(resolve(dir, 'scripts/check-skills-sync.ts'));
+    const missing = runDevcheck('--only', 'Skills Sync');
+    expect(missing.code).toBe(1);
+    expect(row(missing.out, 'Skills Sync')).toContain('FAILED');
+
+    // Runtime crash with stderr output — must fail, not warn.
+    writeFileSync(
+      resolve(dir, 'scripts/check-skill-versions.ts'),
+      'console.error("unexpected crash");\nprocess.exit(1);\n',
+    );
+    const crashed = runDevcheck('--only', 'Skill Versions');
+    expect(crashed.code).toBe(1);
+    expect(row(crashed.out, 'Skill Versions')).toContain('FAILED');
+
+    // Non-1 exit code (even with stdout and empty stderr) — must fail, not warn.
+    writeFileSync(
+      resolve(dir, 'scripts/check-skill-versions.ts'),
+      'console.log("internal error");\nprocess.exit(2);\n',
+    );
+    const badExit = runDevcheck('--only', 'Skill Versions');
+    expect(badExit.code).toBe(1);
+    expect(row(badExit.out, 'Skill Versions')).toContain('FAILED');
   });
 
   describe('a high advisory on a direct dependency that a dev tool also pins', () => {

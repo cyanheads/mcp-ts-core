@@ -61,6 +61,7 @@ import {
   checkPublishedSkills,
   checkReadmeVersionBadge,
   checkServerJsonLaunch,
+  checkSkillsIncludedInFiles,
   checkSkillsKeptInBundle,
   filterNodeGypBuildEntries,
   KNOWN_DEV_DIRS,
@@ -207,6 +208,41 @@ describe('lint-packaging · manifest and server.json alignment (checks 1–4, st
     expect(out).toContain('manifest.json is unreadable or malformed.');
   });
 
+  it.each([
+    ['package.json', { 'package.json': '{ "name": ' }],
+    ['server.json', { 'server.json': '{ "packages": ' }],
+    ['.claude-plugin/plugin.json', { '.claude-plugin/plugin.json': '{ "name": ' }],
+    ['.codex-plugin/plugin.json', { '.codex-plugin/plugin.json': '{ "name": ' }],
+    ['.codex-plugin/mcp.json', { '.codex-plugin/mcp.json': '{ "probe": ' }],
+    ['devcheck.config.json', { 'devcheck.config.json': '{ "packaging": ' }],
+  ])('fails invalid JSON in %s instead of silently skipping', (file, overrides) => {
+    const { code, out } = lint(overrides);
+    expect(code).toBe(1);
+    expect(out).toContain(`${file} is invalid JSON`);
+  });
+
+  it('detects embedded user_config references in manifest env values (check 3)', () => {
+    const { manifest, serverJson } = alignedPair();
+    manifest.server.mcp_config.env.PROBE_AUTH = `Bearer \${user_config.api_key}`;
+    const { code, lines } = lint({ 'manifest.json': manifest, 'server.json': serverJson });
+    expect(code).toBe(1);
+    expect(lines).toContain(
+      '  ✗ manifest.json references user_config env var(s) not advertised in server.json stdio environmentVariables[]: PROBE_AUTH',
+    );
+  });
+
+  it('handles non-array server.json packages without crashing when manifest.json exists', () => {
+    const { manifest } = alignedPair();
+    const { code, out } = lint({
+      'manifest.json': manifest,
+      'server.json': { packages: 'not-an-array' },
+    });
+    expect(code).toBe(1);
+    expect(out).toContain(
+      'manifest.json references user_config env var(s) not advertised in server.json stdio environmentVariables[]: PROBE_API_KEY, PROBE_REGION',
+    );
+  });
+
   it('skips the plugin manifest checks when devcheck.config.json turns them off', () => {
     const stalePlugin = {
       '.claude-plugin/plugin.json': {
@@ -309,6 +345,16 @@ describe('lint-packaging · bundle-content guard (checks 5–7)', () => {
     it('never requires excluding root skills/, which ships the skills a server publishes', () => {
       expect(KNOWN_DEV_DIRS).not.toContain('skills/');
     });
+
+    it('does not let a wildcard *.md satisfy all root dev directory exclusions', async () => {
+      const errors = await checkBundleContent('*.md\n');
+      expect(missingLines(errors)).toContain('/src/');
+      expect(missingLines(errors)).toContain('/tests/');
+      expect(missingLines(errors)).toContain('/framework-skills/');
+      expect(errors.filter((e) => e.includes('root dev directory'))).toHaveLength(
+        KNOWN_DEV_DIRS.length,
+      );
+    });
   });
 
   describe('unanchored pattern strips runtime paths (check 6)', () => {
@@ -386,6 +432,20 @@ describe('lint-packaging · bundle-content guard (checks 5–7)', () => {
       expect(errors).toEqual([
         '.mcpbignore pattern(s) [build/] would strip critical runtime path ' +
           '"node_modules/@opentelemetry/semantic-conventions/build/src/" — add a leading "/" to anchor to root (e.g. "/build/").',
+      ]);
+    });
+
+    it('flags file-level patterns like *.js and **/dist/* that strip runtime files inside critical dirs', async () => {
+      const jsErrors = await checkBundleContent(`${template}*.js\n`);
+      expect(strippedPaths(jsErrors)).toEqual(CRITICAL_RUNTIME_PATHS);
+
+      const distGlobErrors = await checkBundleContent(`${template}**/dist/*\n`);
+      expect(strippedPaths(distGlobErrors)).toEqual([
+        'node_modules/@opentelemetry/api/dist/',
+        'node_modules/@opentelemetry/semantic-conventions/dist/',
+        'node_modules/@modelcontextprotocol/server/dist/',
+        'node_modules/@cyanheads/mcp-ts-core/dist/',
+        'dist/index.js',
       ]);
     });
 
@@ -473,10 +533,13 @@ describe('lint-packaging · post-bundle content check (check 8)', () => {
       'dist/index.js',
       'node_modules/@duckdb/node-bindings-darwin-arm64/duckdb.node',
       'node_modules/@duckdb/node-bindings-darwin-arm64/libduckdb.dylib',
+      'node_modules/.bun/@duckdb+node-bindings-linux-x64@1.5.6/node_modules/@duckdb/node-bindings-linux-x64/duckdb.node',
+      'node_modules/.pnpm/@duckdb+node-bindings-win32-x64@1.5.6/node_modules/@duckdb/node-bindings-win32-x64/duckdb.node',
+      'node_modules/a/node_modules/@duckdb/node-bindings-linux-arm64/duckdb.node',
     ];
     const errors = checkBundleEntries(entries, 'dist/test.mcpb');
     expect(errors).toHaveLength(1);
-    expect(errors[0]).toContain('2 platform-specific native binding entries');
+    expect(errors[0]).toContain('5 platform-specific native binding entries');
     expect(errors[0]).toContain('clean-mcpb.ts');
   });
 
@@ -1216,6 +1279,43 @@ describe('lint-packaging · plugin marketplace manifests (check 10, #240)', () =
     expect(errors[0]).toContain('"userConfig.ncbi_api_key" is not declared');
   });
 
+  it('flags embedded user_config interpolations with no matching userConfig option', () => {
+    const claude = {
+      ...validClaude,
+      userConfig: {
+        host: { type: 'string', title: 'Host', description: 'API host.' },
+      },
+      mcpServers: {
+        [UNSCOPED]: {
+          command: 'npx',
+          args: ['-y', FULL],
+          env: {
+            AUTH: `Bearer ${userConfigRef('api_token')}`,
+            ENDPOINT: `https://${userConfigRef('host')}/${userConfigRef('tenant_id')}`,
+          },
+        },
+      },
+    };
+    const errors = checkPluginManifests({ claudePlugin: claude }, UNSCOPED, FULL, VERSION);
+    expect(errors).toHaveLength(2);
+    expect(errors[0]).toContain('"userConfig.api_token" is not declared');
+    expect(errors[1]).toContain('"userConfig.tenant_id" is not declared');
+  });
+
+  it('rejects arrays where a plugin manifest object is expected', () => {
+    const errors = checkPluginManifests(
+      { claudePlugin: [], codexPlugin: [], codexMcp: [] },
+      UNSCOPED,
+      FULL,
+      VERSION,
+    );
+    expect(errors).toEqual([
+      '.claude-plugin/plugin.json is not a JSON object',
+      '.codex-plugin/plugin.json is not a JSON object',
+      '.codex-plugin/mcp.json is not a JSON object',
+    ]);
+  });
+
   it('accepts a declared userConfig option referenced from env', () => {
     const claude = {
       ...validClaude,
@@ -1716,6 +1816,35 @@ describe('lint-packaging · Agent Plugins root pair (check 10, #426)', () => {
     });
   });
 
+  describe('package.json files includes skills/', () => {
+    it.each([
+      ['skills/'],
+      ['skills'],
+      ['./skills/'],
+      ['skills/**'],
+      ['skills/**/*'],
+      ['!skills/', 'skills/'],
+      ['skills/', '!skills/internal/**'],
+    ])('passes %j', (...files) => {
+      expect(checkSkillsIncludedInFiles(['dist/', ...files])).toEqual([]);
+    });
+
+    it('skips when files is omitted', () => {
+      expect(checkSkillsIncludedInFiles(undefined)).toEqual([]);
+    });
+
+    it.each([
+      [['dist/', 'README.md']],
+      [['dist/', 'skills/', '!skills/']],
+      [['dist/', 'skills/', '!skills']],
+      [['dist/', 'skills/', '!skills/**']],
+    ])('fails %j when skills/ is omitted or negated at the end', (files) => {
+      const errors = checkSkillsIncludedInFiles(files);
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toContain('package.json "files" does not include "skills/"');
+    });
+  });
+
   describe('standalone run', () => {
     const SCRIPT = join(REPO_ROOT, 'scripts/lint-packaging.ts');
     let dir: string | undefined;
@@ -1875,6 +2004,16 @@ describe('lint-packaging · npm files exclude the built bundle (check 13, #469)'
     expect(checkBundleExcludedFromFiles(['dist/', '!dist/**/*.mcpb'])).toEqual([]);
   });
 
+  it('fails when the bundle exclusion appears before the dist/ include', () => {
+    const before = checkBundleExcludedFromFiles(['!dist/*.mcpb', 'dist/']);
+    expect(before).toHaveLength(1);
+    expect(before[0]).toContain('before "dist/"');
+
+    const overridden = checkBundleExcludedFromFiles(['dist/', '!dist/*.mcpb', 'dist/']);
+    expect(overridden).toHaveLength(1);
+    expect(overridden[0]).toContain('before "dist/"');
+  });
+
   it('skips a files allowlist that does not cover dist/ wholesale', () => {
     expect(checkBundleExcludedFromFiles(['dist/**/*.js', 'README.md'])).toEqual([]);
     expect(checkBundleExcludedFromFiles(['distribution/'])).toEqual([]);
@@ -1882,6 +2021,35 @@ describe('lint-packaging · npm files exclude the built bundle (check 13, #469)'
 
   it('skips a package.json without a files allowlist', () => {
     expect(checkBundleExcludedFromFiles(undefined)).toEqual([]);
+  });
+
+  describe('package.json files includes skills/', () => {
+    it.each([
+      ['skills/'],
+      ['skills'],
+      ['./skills/'],
+      ['skills/**'],
+      ['skills/**/*'],
+      ['!skills/', 'skills/'],
+      ['skills/', '!skills/internal/**'],
+    ])('passes %j', (...files) => {
+      expect(checkSkillsIncludedInFiles(['dist/', ...files])).toEqual([]);
+    });
+
+    it('skips when files is omitted', () => {
+      expect(checkSkillsIncludedInFiles(undefined)).toEqual([]);
+    });
+
+    it.each([
+      [['dist/', 'README.md']],
+      [['dist/', 'skills/', '!skills/']],
+      [['dist/', 'skills/', '!skills']],
+      [['dist/', 'skills/', '!skills/**']],
+    ])('fails %j when skills/ is omitted or negated at the end', (files) => {
+      const errors = checkSkillsIncludedInFiles(files);
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toContain('package.json "files" does not include "skills/"');
+    });
   });
 
   describe('standalone run', () => {
@@ -2374,6 +2542,35 @@ describe('lint-packaging · server.json npm launch shape (check 16, #622)', () =
     expect(checkServerJsonLaunch({ packages: [null, 'npm', 7] })).toEqual([]);
   });
 
+  describe('package.json files includes skills/', () => {
+    it.each([
+      ['skills/'],
+      ['skills'],
+      ['./skills/'],
+      ['skills/**'],
+      ['skills/**/*'],
+      ['!skills/', 'skills/'],
+      ['skills/', '!skills/internal/**'],
+    ])('passes %j', (...files) => {
+      expect(checkSkillsIncludedInFiles(['dist/', ...files])).toEqual([]);
+    });
+
+    it('skips when files is omitted', () => {
+      expect(checkSkillsIncludedInFiles(undefined)).toEqual([]);
+    });
+
+    it.each([
+      [['dist/', 'README.md']],
+      [['dist/', 'skills/', '!skills/']],
+      [['dist/', 'skills/', '!skills']],
+      [['dist/', 'skills/', '!skills/**']],
+    ])('fails %j when skills/ is omitted or negated at the end', (files) => {
+      const errors = checkSkillsIncludedInFiles(files);
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toContain('package.json "files" does not include "skills/"');
+    });
+  });
+
   describe('standalone run', () => {
     const SCRIPT = join(REPO_ROOT, 'scripts/lint-packaging.ts');
     let dir: string | undefined;
@@ -2768,6 +2965,35 @@ describe('lint-packaging · published skills (check 17, #429)', () => {
     );
   });
 
+  describe('package.json files includes skills/', () => {
+    it.each([
+      ['skills/'],
+      ['skills'],
+      ['./skills/'],
+      ['skills/**'],
+      ['skills/**/*'],
+      ['!skills/', 'skills/'],
+      ['skills/', '!skills/internal/**'],
+    ])('passes %j', (...files) => {
+      expect(checkSkillsIncludedInFiles(['dist/', ...files])).toEqual([]);
+    });
+
+    it('skips when files is omitted', () => {
+      expect(checkSkillsIncludedInFiles(undefined)).toEqual([]);
+    });
+
+    it.each([
+      [['dist/', 'README.md']],
+      [['dist/', 'skills/', '!skills/']],
+      [['dist/', 'skills/', '!skills']],
+      [['dist/', 'skills/', '!skills/**']],
+    ])('fails %j when skills/ is omitted or negated at the end', (files) => {
+      const errors = checkSkillsIncludedInFiles(files);
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toContain('package.json "files" does not include "skills/"');
+    });
+  });
+
   describe('standalone run', () => {
     const SCRIPT = join(REPO_ROOT, 'scripts/lint-packaging.ts');
     const PRE_013 = `${template}/skills/\n`;
@@ -2796,6 +3022,47 @@ describe('lint-packaging · published skills (check 17, #429)', () => {
 
     it('passes a conformant tree beside the template .mcpbignore', () => {
       const { code, out } = lint({ ...TREE, '.mcpbignore': template });
+      expect(out).toContain('Packaging alignment OK.');
+      expect(code).toBe(0);
+    });
+
+    it('fails when root skills/ exists and package.json files omits skills/', () => {
+      const { code, out } = lint({
+        ...TREE,
+        'package.json': JSON.stringify({
+          name: 'probe-mcp-server',
+          version: '0.1.0',
+          author: 'Probe',
+          files: ['dist/', 'README.md'],
+        }),
+      });
+      expect(out).toContain('package.json "files" does not include "skills/"');
+      expect(code).toBe(1);
+    });
+
+    it('passes when root skills/ exists and package.json files includes skills/', () => {
+      const { code, out } = lint({
+        ...TREE,
+        'package.json': JSON.stringify({
+          name: 'probe-mcp-server',
+          version: '0.1.0',
+          author: 'Probe',
+          files: ['dist/', 'skills/'],
+        }),
+      });
+      expect(out).toContain('Packaging alignment OK.');
+      expect(code).toBe(0);
+    });
+
+    it('does not require skills/ in package.json files when root skills/ is absent', () => {
+      const { code, out } = lint({
+        'package.json': JSON.stringify({
+          name: 'probe-mcp-server',
+          version: '0.1.0',
+          author: 'Probe',
+          files: ['dist/'],
+        }),
+      });
       expect(out).toContain('Packaging alignment OK.');
       expect(code).toBe(0);
     });

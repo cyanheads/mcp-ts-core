@@ -20,6 +20,7 @@ import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { classifyAuditVulns, rangeAdmits } from '../../../scripts/devcheck.js';
 
 const SCRIPTS_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../../../scripts');
 
@@ -77,7 +78,13 @@ function makeScaffold(dependencies: Record<string, string>, audit: string): Scaf
       '#!/bin/sh',
       'case "$1" in',
       '  --version) echo "1.4.0" ;;',
-      `  audit) cat "${resolve(dir, 'audit.txt')}"; exit 1 ;;`,
+      '  audit)',
+      '    if [ "$FORCE_COLOR" = "1" ] && [ "$NO_COLOR" != "1" ]; then',
+      `      sed 's/critical:/\\x1b[31mcritical\\x1b[0m:/g; s/high:/\\x1b[31mhigh\\x1b[0m:/g' "${resolve(dir, 'audit.txt')}"`,
+      '    else',
+      `      cat "${resolve(dir, 'audit.txt')}"`,
+      '    fi',
+      '    exit 1 ;;',
       `  *) exec "${REAL_BUN}" "$@" ;;`,
       'esac',
       '',
@@ -87,19 +94,28 @@ function makeScaffold(dependencies: Record<string, string>, audit: string): Scaf
   return { dir, shimDir };
 }
 
-function runAuditCheck({ dir, shimDir }: Scaffold): { code: number; out: string } {
+function runAuditCheck(
+  { dir, shimDir }: Scaffold,
+  extraEnv: Record<string, string> = {},
+): { code: number; out: string } {
+  const env: NodeJS.ProcessEnv = { ...process.env, PATH: `${shimDir}:${process.env.PATH ?? ''}` };
+  delete env.NO_COLOR;
+  delete env.FORCE_COLOR;
+  delete env.HUSKY;
+  delete env.GIT_PARAMS;
+  Object.assign(env, extraEnv);
   const result = spawnSync(
     REAL_BUN,
     ['run', 'scripts/devcheck.ts', '--only', 'Audit', '--no-fix'],
     {
       cwd: dir,
       encoding: 'utf-8',
-      env: { ...process.env, PATH: `${shimDir}:${process.env.PATH ?? ''}` },
+      env,
     },
   );
   return {
     code: result.status ?? -1,
-    out: `${result.stdout}${result.stderr}`.replace(/\[[0-9;]*m/g, ''),
+    out: `${result.stdout}${result.stderr}`.replace(/\u001b\[[0-9;]*m/g, ''),
   };
 }
 
@@ -135,7 +151,7 @@ describe('devcheck Security Audit classification of bun audit output (#390)', ()
 
     expect(summaryLine(out)).toContain('WARNING');
     expect(code).toBe(0);
-    expect(out).toContain('in transitive deps (upstream, no direct fix available)');
+    expect(out).toContain('1 transitive package with high/critical advisories:');
     expect(out).toContain('form-data 2.3.3 (via request)');
   });
 
@@ -180,5 +196,153 @@ describe('devcheck Security Audit classification of bun audit output (#390)', ()
       report('1.3.0', [BUN_13_TRANSITIVE, BUN_13_DIRECT], '3 vulnerabilities (1 critical, 2 high)'),
     );
     expect(summaryLine(runAuditCheck(direct).out)).toContain('FAILED');
+  });
+
+  it('isolates child env from FORCE_COLOR=1 so ANSI escapes never break classification', () => {
+    const made = scaffold(
+      { request: '^2.88.2' },
+      report('1.4.0 (34cbb9a40)', [BUN_14_TRANSITIVE], '2 vulnerabilities (1 critical, 1 high)'),
+    );
+    const { code, out } = runAuditCheck(made, { FORCE_COLOR: '1' });
+
+    expect(summaryLine(out)).toContain('WARNING');
+    expect(code).toBe(0);
+    expect(out).toContain('form-data 2.3.3 (via request)');
+  });
+
+  it('passes moderate/low advisories whose description prose mentions "high" or "critical"', () => {
+    const proseBlock = [
+      'example-pkg@1.0.0',
+      '  (direct dependency)',
+      '  moderate: high memory consumption on critical path (<1.0.1) - https://github.com/advisories/GHSA-0000-0000-0000',
+    ];
+    const { code, out } = runAuditCheck(
+      scaffold(
+        { 'example-pkg': '^1.0.0' },
+        report('1.4.0 (34cbb9a40)', [proseBlock], '1 vulnerability (1 moderate)'),
+      ),
+    );
+
+    expect(summaryLine(out)).toContain('PASSED');
+    expect(code).toBe(0);
+  });
+});
+
+describe('rangeAdmits semver range matching', () => {
+  it('handles operator spaces, hyphen ranges, x-ranges, and partial bounds', () => {
+    // Operator spaces
+    expect(rangeAdmits('>= 2.0.0 < 2.4.0', '2.1.0')).toBe(true);
+    expect(rangeAdmits('>= 2.0.0 < 2.4.0', '2.4.0')).toBe(false);
+    expect(rangeAdmits('>= 2.0.0 < 2.4.0', '1.9.9')).toBe(false);
+    expect(rangeAdmits('^ 1.2.0', '1.9.0')).toBe(true);
+    expect(rangeAdmits('^ 1.2.0', '2.0.0')).toBe(false);
+
+    // Hyphen ranges (full and partial upper bounds)
+    expect(rangeAdmits('1.0.0 - 2.3.4', '1.0.0')).toBe(true);
+    expect(rangeAdmits('1.0.0 - 2.3.4', '2.3.4')).toBe(true);
+    expect(rangeAdmits('1.0.0 - 2.3.4', '2.3.5')).toBe(false);
+    expect(rangeAdmits('1.0.0 - 2.3', '2.3.9')).toBe(true);
+    expect(rangeAdmits('1.0.0 - 2.3', '2.4.0')).toBe(false);
+    expect(rangeAdmits('1.0.0 - 2', '2.9.9')).toBe(true);
+    expect(rangeAdmits('1.0.0 - 2', '3.0.0')).toBe(false);
+
+    // X-ranges
+    expect(rangeAdmits('1.x', '1.5.2')).toBe(true);
+    expect(rangeAdmits('1.x', '2.0.0')).toBe(false);
+    expect(rangeAdmits('1.*', '1.0.0')).toBe(true);
+    expect(rangeAdmits('1.*', '0.9.9')).toBe(false);
+    expect(rangeAdmits('1.2.x', '1.2.9')).toBe(true);
+    expect(rangeAdmits('1.2.x', '1.3.0')).toBe(false);
+
+    // Partial exact and inequality bounds
+    expect(rangeAdmits('1.2', '1.2.5')).toBe(true);
+    expect(rangeAdmits('1.2', '1.3.0')).toBe(false);
+    expect(rangeAdmits('<=1.2', '1.2.9')).toBe(true);
+    expect(rangeAdmits('<=1.2', '1.3.0')).toBe(false);
+    expect(rangeAdmits('>1.2', '1.2.9')).toBe(false);
+    expect(rangeAdmits('>1.2', '1.3.0')).toBe(true);
+  });
+
+  it('evaluates SemVer 2.0.0 prerelease precedence, build metadata, and synthetic ceilings', () => {
+    // Prerelease inequalities
+    expect(rangeAdmits('<2.0.1-r.2', '2.0.1-r.1')).toBe(true);
+    expect(rangeAdmits('<2.0.1-r.2', '2.0.1-r.2')).toBe(false);
+    expect(rangeAdmits('<2.0.1-r.2', '2.0.1')).toBe(false);
+    expect(rangeAdmits('<=2.0.1-r.1', '2.0.1-r.1')).toBe(true);
+    expect(rangeAdmits('<=2.0.1-r.1', '2.0.1-r.2')).toBe(false);
+    expect(rangeAdmits('<=2.0.1-r.1', '2.0.1')).toBe(false);
+    expect(rangeAdmits('<4.17.21', '4.17.21-rc.1')).toBe(true);
+    expect(rangeAdmits('<4.17.21', '4.17.21')).toBe(false);
+
+    // Caret, tilde, x-range, and partial/hyphen ceilings exclude prereleases of the upper bound
+    expect(rangeAdmits('^2.0.0', '2.0.0-alpha.1')).toBe(false);
+    expect(rangeAdmits('^2.0.0', '2.0.0')).toBe(true);
+    expect(rangeAdmits('^1.2.3', '2.0.0-alpha.1')).toBe(false);
+    expect(rangeAdmits('~1.2.3', '1.3.0-alpha.1')).toBe(false);
+    expect(rangeAdmits('1.x', '2.0.0-alpha.1')).toBe(false);
+    expect(rangeAdmits('1.0.0 - 2.3', '2.4.0-alpha.1')).toBe(false);
+
+    // Numeric prerelease ordering (`beta.2` < `beta.10`, numeric < alphanumeric)
+    expect(rangeAdmits('<1.0.0-beta.10', '1.0.0-beta.2')).toBe(true);
+    expect(rangeAdmits('>=1.0.0-beta.10', '1.0.0-beta.2')).toBe(false);
+    expect(rangeAdmits('>=1.0.0-beta.10', '1.0.0-beta.10')).toBe(true);
+    expect(rangeAdmits('<1.0.0-alpha', '1.0.0-1')).toBe(true);
+
+    // Build metadata (including hyphens) is ignored for precedence
+    expect(rangeAdmits('^1.2.3', '1.2.3+build-1')).toBe(true);
+    expect(rangeAdmits('<1.2.3', '1.2.3+build-1')).toBe(false);
+  });
+});
+
+describe('classifyAuditVulns aliased root dependency inspection', () => {
+  const SHARED_BLOCK = [
+    'lodash@4.17.21, 4.17.15',
+    '  (direct dependency)',
+    '  some-tool > lodash',
+    LODASH_ADVISORY,
+  ].join('\n');
+
+  it('keeps a shared block direct when an aliased direct dep copy is vulnerable', () => {
+    const installed: Record<string, string> = {
+      lodash: '4.17.21',
+      'lodash-v4': '4.17.15',
+    };
+    const result = classifyAuditVulns(SHARED_BLOCK, {
+      declaredDeps: [
+        { group: 'prod', key: 'lodash', range: '^4.17.21', target: 'lodash' },
+        { group: 'dev', key: 'lodash-v4', range: '^4.17.15', target: 'lodash' },
+      ],
+      readInstalledVersion: (key) => installed[key] ?? null,
+    });
+
+    expect(result).toEqual({ direct: ['lodash 4.17.21, 4.17.15'], upstream: [] });
+  });
+
+  it('demotes a shared block to upstream when the aliased direct dep copy is patched', () => {
+    const result = classifyAuditVulns(SHARED_BLOCK, {
+      declaredDeps: [{ group: 'dev', key: 'lodash-v4', range: '^4.17.21', target: 'lodash' }],
+      readInstalledVersion: (key) => (key === 'lodash-v4' ? '4.17.21' : null),
+    });
+
+    expect(result).toEqual({
+      direct: [],
+      upstream: ['lodash 4.17.21, 4.17.15 (via some-tool)'],
+    });
+  });
+
+  it('treats an unreadable aliased root copy conservatively as direct', () => {
+    const result = classifyAuditVulns(SHARED_BLOCK, {
+      declaredDeps: [{ group: 'dev', key: 'lodash-v4', range: '^4.17.21', target: 'lodash' }],
+      readInstalledVersion: () => null,
+    });
+
+    expect(result).toEqual({ direct: ['lodash 4.17.21, 4.17.15'], upstream: [] });
+  });
+
+  it('classifies a pathless high/critical block conservatively as direct', () => {
+    const pathlessBlock = ['lodash@4.17.15', LODASH_ADVISORY].join('\n');
+    const result = classifyAuditVulns(pathlessBlock);
+
+    expect(result).toEqual({ direct: ['lodash 4.17.15'], upstream: [] });
   });
 });

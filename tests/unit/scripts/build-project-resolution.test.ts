@@ -40,7 +40,15 @@ let dir: string;
  * `-p` path does not exist, so a wrong default is a loud failure, not a silent
  * fallback.
  */
-function makeScaffold(): string {
+function makeScaffold(
+  options: {
+    emitDist?: boolean;
+    emitDir?: string;
+    showConfigOutDir?: string;
+    signalOnTsc?: string;
+  } = {},
+): string {
+  const { emitDist = true, emitDir = 'dist', showConfigOutDir, signalOnTsc } = options;
   const root = mkdtempSync(resolve(tmpdir(), 'build-project-resolution-'));
   mkdirSync(resolve(root, 'scripts'));
   mkdirSync(resolve(root, 'node_modules', '.bin'), { recursive: true });
@@ -49,6 +57,29 @@ function makeScaffold(): string {
 
   const log = resolve(root, 'invocations.log');
   for (const tool of ['tsc', 'tsc-alias']) {
+    const showConfigBlock =
+      tool === 'tsc'
+        ? showConfigOutDir !== undefined
+          ? [
+              'if [ "$3" = "--showConfig" ]; then',
+              `  printf '%s\\n' '${JSON.stringify({ compilerOptions: { outDir: showConfigOutDir } })}'`,
+              '  exit 0',
+              'fi',
+            ]
+          : ['if [ "$3" = "--showConfig" ]; then', '  exit 1', 'fi']
+        : [];
+    const signalBlock =
+      tool === 'tsc' && signalOnTsc
+        ? [
+            'printf "partial tsc stdout\\n"',
+            'printf "partial tsc stderr\\n" >&2',
+            `kill -${signalOnTsc} $$`,
+          ]
+        : [];
+    const emitLine =
+      tool === 'tsc' && emitDist
+        ? [`mkdir -p "${emitDir}"`, `printf 'export {};\\n' > "${emitDir}/index.js"`]
+        : [];
     writeFileSync(
       resolve(root, 'node_modules', '.bin', tool),
       [
@@ -58,6 +89,9 @@ function makeScaffold(): string {
         `  echo "error TS5058: The specified path does not exist: '$2'." >&2`,
         '  exit 2',
         'fi',
+        ...showConfigBlock,
+        ...signalBlock,
+        ...emitLine,
         'exit 0',
         '',
       ].join('\n'),
@@ -101,7 +135,11 @@ describe('build.ts tsconfig resolution (#440)', () => {
     writeTsconfig('tsconfig.build.json');
     const { code, invocations, out } = runBuild();
     expect(out).toContain('tsconfig: tsconfig.build.json');
-    expect(invocations).toEqual(['tsc -p tsconfig.build.json', 'tsc-alias -p tsconfig.build.json']);
+    expect(invocations).toEqual([
+      'tsc -p tsconfig.build.json',
+      'tsc-alias -p tsconfig.build.json',
+      'tsc -p tsconfig.build.json --showConfig',
+    ]);
     expect(code).toBe(0);
   });
 
@@ -111,6 +149,7 @@ describe('build.ts tsconfig resolution (#440)', () => {
     expect(invocations).toEqual([
       'tsc -p config/tsconfig.build.json',
       'tsc-alias -p config/tsconfig.build.json',
+      'tsc -p config/tsconfig.build.json --showConfig',
     ]);
     expect(code).toBe(0);
   });
@@ -137,6 +176,7 @@ describe('build.ts tsconfig resolution (#440)', () => {
     expect(invocations).toEqual([
       'tsc -p custom/tsconfig.release.json',
       'tsc-alias -p custom/tsconfig.release.json',
+      'tsc -p custom/tsconfig.release.json --showConfig',
     ]);
     expect(code).toBe(0);
   });
@@ -147,5 +187,87 @@ describe('build.ts tsconfig resolution (#440)', () => {
     expect(invocations).toEqual(['tsc -p nope.json']);
     expect(out).toContain('nope.json');
     expect(code).not.toBe(0);
+  });
+
+  it.each([
+    ['--project=<path>', ['--project=custom/tsconfig.release.json']],
+    ['-p <path>', ['-p', 'custom/tsconfig.release.json']],
+    ['-p=<path>', ['-p=custom/tsconfig.release.json']],
+  ])('accepts %s flag syntax', (_label, args) => {
+    writeTsconfig('config/tsconfig.build.json');
+    writeTsconfig('custom/tsconfig.release.json');
+    const { code, invocations, out } = runBuild(args);
+    expect(out).toContain('tsconfig: custom/tsconfig.release.json');
+    expect(invocations).toEqual([
+      'tsc -p custom/tsconfig.release.json',
+      'tsc-alias -p custom/tsconfig.release.json',
+      'tsc -p custom/tsconfig.release.json --showConfig',
+    ]);
+    expect(code).toBe(0);
+  });
+
+  it.each([
+    ['bare --project', ['--project']],
+    ['bare -p', ['-p']],
+    ['empty --project=', ['--project=']],
+    ['empty -p=', ['-p=']],
+    ['dash-prefixed --project=', ['--project=-other']],
+    ['dash-prefixed -p=', ['-p=--other']],
+  ])('fails with a clear error when %s has no value', (_label, args) => {
+    writeTsconfig('config/tsconfig.build.json');
+    const { code, invocations, out } = runBuild(args);
+    expect(code).toBe(1);
+    expect(invocations).toEqual([]);
+    expect(out).toContain('Missing tsconfig path');
+  });
+
+  it('fails when tsc succeeds without emitting any files in dist/', () => {
+    rmSync(dir, { recursive: true, force: true });
+    dir = makeScaffold({ emitDist: false });
+    writeTsconfig('tsconfig.build.json');
+
+    const { code, out } = runBuild();
+
+    expect(code).toBe(1);
+    expect(out).toContain('no output files emitted');
+    expect(out).not.toContain('Build complete');
+  });
+
+  it('checks the resolved custom outDir from tsc --showConfig rather than hardcoding dist/', () => {
+    rmSync(dir, { recursive: true, force: true });
+    dir = makeScaffold({
+      emitDist: true,
+      emitDir: 'custom-out',
+      showConfigOutDir: '../custom-out',
+    });
+    writeTsconfig('custom/tsconfig.release.json');
+
+    const ok = runBuild(['--project', 'custom/tsconfig.release.json']);
+    expect(ok.code).toBe(0);
+    expect(ok.out).toContain('Build complete');
+
+    // Empty custom outDir fails even when a stale dist/ has files.
+    rmSync(dir, { recursive: true, force: true });
+    dir = makeScaffold({ emitDist: false, showConfigOutDir: '../custom-out' });
+    writeTsconfig('custom/tsconfig.release.json');
+    mkdirSync(resolve(dir, 'dist'), { recursive: true });
+    writeFileSync(resolve(dir, 'dist', 'stale.js'), 'export {};\n');
+
+    const empty = runBuild(['--project', 'custom/tsconfig.release.json']);
+    expect(empty.code).toBe(1);
+    expect(empty.out).toContain('no output files emitted');
+    expect(empty.out).toContain('custom-out');
+  });
+
+  it('prints signal termination error even when stdout and stderr are non-empty', () => {
+    rmSync(dir, { recursive: true, force: true });
+    dir = makeScaffold({ signalOnTsc: 'TERM' });
+    writeTsconfig('tsconfig.build.json');
+
+    const { code, out } = runBuild();
+    expect(code).toBe(1);
+    expect(out).toContain('partial tsc stdout');
+    expect(out).toContain('partial tsc stderr');
+    expect(out).toContain('terminated by signal SIGTERM');
   });
 });

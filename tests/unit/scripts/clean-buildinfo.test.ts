@@ -16,7 +16,16 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,6 +38,7 @@ const BUILD_INFO_FILES = [
   '.tsbuildinfo',
   '.tsbuildinfo.scripts',
   '.tsbuildinfo.worker',
+  'config/build.tsbuildinfo',
   'config/.tsbuildinfo.scripts',
   'config/.tsbuildinfo.worker',
 ] as const;
@@ -86,6 +96,7 @@ describe('clean.ts build-info removal (#441)', () => {
 
   it('removes build-info files written beside the tsconfigs in config/', () => {
     expect(runClean(dir).code).toBe(0);
+    expect(present('config/build.tsbuildinfo')).toBe(false);
     expect(present('config/.tsbuildinfo.scripts')).toBe(false);
     expect(present('config/.tsbuildinfo.worker')).toBe(false);
   });
@@ -157,5 +168,52 @@ describe('clean.ts target path guard', () => {
     expect(present('dist')).toBe(false);
     expect(out).toContain('✓ dist');
     expect(existsSync(resolve(sibling, 'keep.txt'))).toBe(true);
+  });
+
+  it('refuses traversal through an in-repo symlink pointing outside the project', () => {
+    symlinkSync(sibling, resolve(dir, 'link'));
+
+    const existingChild = runClean(dir, ['link/keep.txt']);
+    expect(existingChild.code).toBe(1);
+    expect(existingChild.out).toContain('Path escapes project root');
+    expect(existsSync(resolve(sibling, 'keep.txt'))).toBe(true);
+
+    const missingChild = runClean(dir, ['link/nonexistent']);
+    expect(missingChild.code).toBe(1);
+    expect(missingChild.out).toContain('Path escapes project root');
+    expect(existsSync(resolve(sibling, 'keep.txt'))).toBe(true);
+  });
+
+  it('unlinks an in-repo symlink itself without deleting its outside target', () => {
+    symlinkSync(sibling, resolve(dir, 'link'));
+
+    const { code, out } = runClean(dir, ['link']);
+
+    expect(code).toBe(0);
+    expect(out).toContain('✓ link');
+    expect(() => lstatSync(resolve(dir, 'link'))).toThrow();
+    expect(existsSync(resolve(sibling, 'keep.txt'))).toBe(true);
+  });
+
+  it('deduplicates aliased paths like dist and ./dist without racing or double-reporting', () => {
+    const { code, out } = runClean(dir, ['dist', './dist']);
+
+    expect(code).toBe(0);
+    expect(present('dist')).toBe(false);
+    expect(out).toContain('Cleaning directories: dist\n');
+    expect(out).toContain('✓ dist');
+    expect(out).not.toContain('does not exist');
+  });
+
+  it('refuses traversal through a dangling symlink reached via a depth-changing in-repo symlink', () => {
+    mkdirSync(resolve(dir, 'real'));
+    mkdirSync(resolve(dir, 'sub'));
+    symlinkSync('../real', resolve(dir, 'sub', 'alias'));
+    symlinkSync('../../outside', resolve(dir, 'real', 'dangling'));
+
+    const result = runClean(dir, ['sub/alias/dangling/child']);
+
+    expect(result.code).toBe(1);
+    expect(result.out).toContain('Path escapes project root');
   });
 });

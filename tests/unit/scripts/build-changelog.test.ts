@@ -195,4 +195,140 @@ describe('build-changelog · rollup contract', () => {
     expect(stdout).toContain('  - changelog/0.1.x/0.1.0.md');
     expect(runChangelog(dir, ['--check']).code).toBe(0);
   });
+
+  it('parses CRLF frontmatter and H1 headings', () => {
+    mkdirSync(resolve(dir, 'changelog', '0.1.x'), { recursive: true });
+    writeFileSync(
+      resolve(dir, 'changelog', '0.1.x', '0.1.0.md'),
+      '---\r\nsummary: "Windows line endings"\r\nbreaking: true\r\n---\r\n\r\n# 0.1.0 — 2026-03-15\r\n\r\n## Added\r\n\r\n- Item.\r\n',
+    );
+
+    expect(runChangelog(dir).code).toBe(0);
+    expect(rollup()).toBe(
+      `${HEADER}\n## [0.1.0](changelog/0.1.x/0.1.0.md) — 2026-03-15 · ⚠️ Breaking\n\nWindows line endings\n`,
+    );
+    expect(runChangelog(dir, ['--check']).code).toBe(0);
+  });
+
+  it('accepts inline YAML comments on boolean flags and rejects multi-word invalid booleans', () => {
+    release('0.1.0', [
+      'summary: "Commented flags" # required',
+      'breaking: true # flags breaking changes',
+      'security: false # default false',
+    ]);
+
+    expect(runChangelog(dir).code).toBe(0);
+    expect(rollup()).toContain(
+      '## [0.1.0](changelog/0.1.x/0.1.0.md) — 2026-01-01 · ⚠️ Breaking\n\nCommented flags\n',
+    );
+
+    release('0.1.1', ['summary: "Bad flag"', 'breaking: true maybe']);
+    const { code, stdout } = runChangelog(dir, ['--check']);
+    expect(code).not.toBe(0);
+    expect(stdout).toContain("breaking must be 'true' or 'false', got 'true maybe'.");
+  });
+
+  it('unescapes quoted summaries and rejects YAML block scalar indicators', () => {
+    release('0.1.0', ['summary: "Fix \\"quoted\\" path C:\\\\tmp"']);
+    release('0.1.1', ["summary: 'Don''t break quotes'"]);
+
+    expect(runChangelog(dir).code).toBe(0);
+    expect(rollup()).toContain('\nFix "quoted" path C:\\tmp\n');
+    expect(rollup()).toContain("\nDon't break quotes\n");
+
+    for (const indicator of ['|', '>', '|-', '>-']) {
+      release('0.1.2', [`summary: ${indicator}`, '  Multiline text']);
+      const { code, stdout } = runChangelog(dir, ['--check']);
+      expect(code).not.toBe(0);
+      expect(stdout).toContain(`YAML block scalar ('${indicator}')`);
+    }
+  });
+
+  it('orders multi-hyphen and numeric prereleases per SemVer 2.0.0', () => {
+    const versions = [
+      '1.0.0-1',
+      '1.0.0-alpha-1.2',
+      '1.0.0-alpha-1.10',
+      '1.0.0-alpha-2',
+      '1.0.0-rc.2',
+      '1.0.0-rc.10',
+      '1.0.0',
+    ];
+    for (const version of versions) {
+      release(version, [`summary: "${version}"`]);
+    }
+
+    expect(runChangelog(dir).code).toBe(0);
+    const order = [...rollup().matchAll(/^## \[([^\]]+)\]/gm)].map((match) => match[1]);
+    expect(order).toEqual([
+      '1.0.0',
+      '1.0.0-rc.10',
+      '1.0.0-rc.2',
+      '1.0.0-alpha-2',
+      '1.0.0-alpha-1.10',
+      '1.0.0-alpha-1.2',
+      '1.0.0-1',
+    ]);
+  });
+
+  it('fails clearly on non-semver filenames inside a series directory', () => {
+    release('0.1.0', ['summary: "Valid"']);
+    writeFileSync(resolve(dir, 'changelog', '0.1.x', 'notes.md'), '# Notes\n');
+
+    const { code, stdout } = runChangelog(dir, ['--check']);
+
+    expect(code).not.toBe(0);
+    expect(stdout).toContain("changelog/0.1.x/notes.md: invalid version filename 'notes'");
+  });
+
+  it.each(['1.0.0-', '1.0.0-rc..1'])(
+    'rejects malformed prerelease filename %s.md',
+    (badVersion) => {
+      mkdirSync(resolve(dir, 'changelog', '1.0.x'), { recursive: true });
+      writeFileSync(
+        resolve(dir, 'changelog', '1.0.x', `${badVersion}.md`),
+        `---\nsummary: "Malformed"\n---\n\n# ${badVersion} — 2026-01-01\n`,
+      );
+
+      const { code, stdout } = runChangelog(dir, ['--check']);
+
+      expect(code).not.toBe(0);
+      expect(stdout).toContain(`invalid version filename '${badVersion}'`);
+    },
+  );
+
+  it('compares equal-value numeric prerelease identifiers without stopping early and handles large integers', () => {
+    const versions = [
+      '1.0.0-00.1',
+      '1.0.0-0.2',
+      '1.0.0-9007199254740992',
+      '1.0.0-9007199254740993',
+    ];
+    for (const version of versions) {
+      release(version, [`summary: "${version}"`]);
+    }
+
+    expect(runChangelog(dir).code).toBe(0);
+    const order = [...rollup().matchAll(/^## \[([^\]]+)\]/gm)].map((match) => match[1]);
+    expect(order).toEqual([
+      '1.0.0-9007199254740993',
+      '1.0.0-9007199254740992',
+      '1.0.0-0.2',
+      '1.0.0-00.1',
+    ]);
+  });
+
+  it('treats a pure comment on summary as missing while preserving inline # in unquoted prose', () => {
+    release('0.1.0', ['summary: # TODO']);
+    release('0.1.1', ['summary: Fix issue #50 in HTTP transport']);
+
+    const { code, stdout } = runChangelog(dir);
+
+    expect(code).toBe(0);
+    expect(stdout).toContain("1 file(s) missing 'summary' frontmatter:");
+    expect(stdout).toContain('  - changelog/0.1.x/0.1.0.md');
+    expect(rollup()).not.toContain('# TODO');
+    expect(rollup()).toContain('\nFix issue #50 in HTTP transport\n');
+    expect(runChangelog(dir, ['--check']).code).toBe(0);
+  });
 });

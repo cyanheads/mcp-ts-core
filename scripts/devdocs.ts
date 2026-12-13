@@ -330,19 +330,6 @@ const UI = {
 
 /** Global abort controller for graceful shutdown. */
 const abortController = new AbortController();
-let shuttingDown = false;
-
-for (const signal of ['SIGINT', 'SIGTERM'] as const) {
-  process.on(signal, () => {
-    if (shuttingDown) {
-      process.exit(130);
-    }
-    shuttingDown = true;
-    UI.printWarning(`Received ${signal}, shutting down...`);
-    abortController.abort();
-    setTimeout(() => process.exit(130), 3000);
-  });
-}
 
 /**
  * Formats bytes to human-readable size.
@@ -988,6 +975,15 @@ const parseCliArguments = (): CliArgs => {
 };
 
 const main = async () => {
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+    process.on(signal, () => {
+      if (abortController.signal.aborted) process.exit(130);
+      UI.printWarning(`Received ${signal}, shutting down...`);
+      abortController.abort();
+      setTimeout(() => process.exit(130), 3000);
+    });
+  }
+
   const startTime = Date.now();
   const args = parseCliArguments();
 

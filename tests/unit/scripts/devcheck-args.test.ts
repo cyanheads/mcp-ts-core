@@ -25,7 +25,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 const SCRIPTS_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../../../scripts');
 
@@ -44,6 +44,7 @@ const CHECK_NAMES = [
   'Changelog Sync',
   'Biome',
   'TypeScript',
+  'TypeScript (Scripts)',
   'TypeScript (Worker)',
   'Tests',
   'Unused Dependencies',
@@ -64,6 +65,8 @@ beforeAll(() => {
   writeFileSync(resolve(dir, 'package.json'), '{"name":"scaffold","version":"0.0.0"}\n');
   // The Worker typecheck runs only with its tsconfig and a build present.
   writeFileSync(resolve(dir, 'tsconfig.worker.json'), '{}\n');
+  mkdirSync(resolve(dir, 'config'));
+  writeFileSync(resolve(dir, 'config/tsconfig.scripts.json'), '{}\n');
   for (const tool of ['biome', 'tsc', 'vitest', 'depcheck']) {
     writeFileSync(
       resolve(dir, 'node_modules/.bin', tool),
@@ -92,7 +95,16 @@ function devcheck(...args: string[]): Run {
   const result = spawnSync('bun', ['run', 'scripts/devcheck.ts', ...args], {
     cwd: dir,
     encoding: 'utf-8',
-    env: { ...process.env, HUSKY: '', GIT_PARAMS: '', NO_COLOR: '1' },
+    env: {
+      ...process.env,
+      GIT_DIR: undefined,
+      GIT_WORK_TREE: undefined,
+      GIT_INDEX_FILE: undefined,
+      GIT_CEILING_DIRECTORIES: dirname(dir),
+      HUSKY: '',
+      GIT_PARAMS: '',
+      NO_COLOR: '1',
+    },
   });
   return {
     calls: existsSync(calls()) ? readFileSync(calls(), 'utf-8').split('\n').filter(Boolean) : [],
@@ -125,6 +137,26 @@ describe('devcheck arguments (#691)', { timeout: 20_000 }, () => {
     expect(code).toBe(1);
   });
 
+  it('fails when the staged file list is unavailable', () => {
+    const { calls, code, out } = devcheck('--husky-hook', '--only', 'Biome');
+    expect(code).toBe(1);
+    expect(out).toContain('Could not retrieve staged files');
+    expect(calls).toEqual([]);
+  });
+
+  it('rejects malformed project settings before running any check', () => {
+    const config = resolve(dir, 'devcheck.config.json');
+    writeFileSync(config, '{');
+    try {
+      const { calls, code, out } = devcheck('--only', 'Biome');
+      expect(code).toBe(1);
+      expect(out).toContain('Cannot read devcheck.config.json');
+      expect(calls).toEqual([]);
+    } finally {
+      rmSync(config);
+    }
+  });
+
   it('lists every check name when --only matches none', () => {
     const { code, out } = devcheck('--no-fix', '--only', 'nosuchcheck');
     for (const name of CHECK_NAMES) expect(out).toContain(name);
@@ -139,14 +171,29 @@ describe('devcheck arguments (#691)', { timeout: 20_000 }, () => {
     expect(code).toBe(0);
   });
 
-  it('runs every check --only matches: typescript selects both TypeScript checks', () => {
+  it('keeps --help working even when devcheck.config.json is malformed', () => {
+    const config = resolve(dir, 'devcheck.config.json');
+    writeFileSync(config, '{');
+    try {
+      const { calls, code, out } = devcheck('--help');
+      expect(out).toContain('Usage:');
+      expect(calls).toEqual([]);
+      expect(code).toBe(0);
+    } finally {
+      rmSync(config);
+    }
+  });
+
+  it('runs every TypeScript project selected by --only typescript', () => {
     const { calls, code, out } = devcheck('--no-fix', '--only', 'typescript');
     expect(row(out, 'TypeScript')).toContain('PASSED');
+    expect(row(out, 'TypeScript (Scripts)')).toContain('PASSED');
     expect(row(out, 'TypeScript (Worker)')).toContain('PASSED');
     expect(row(out, 'Biome')).toContain('SKIPPED');
     // The checks run concurrently, so their stubs log in either order.
     expect(calls.toSorted()).toEqual([
       'tsc --noEmit',
+      'tsc --project config/tsconfig.scripts.json --noEmit',
       'tsc --project tsconfig.worker.json --noEmit',
     ]);
     expect(code).toBe(0);
@@ -163,5 +210,112 @@ describe('devcheck arguments (#691)', { timeout: 20_000 }, () => {
     const { calls, out } = devcheck('--no-fix', '--fast', '--no-lint', '--no-types');
     expect(row(out, 'Tests')).toContain('SKIPPED');
     expect(calls).not.toContain('vitest run');
+  });
+});
+
+describe('devcheck TypeScript (Scripts) tsconfig gate (#624)', { timeout: 20_000 }, () => {
+  let scriptsDir: string;
+
+  function writeTscStub(exitCode = 0): void {
+    const logPath = resolve(scriptsDir, 'invocations.log');
+    writeFileSync(
+      resolve(scriptsDir, 'node_modules', '.bin', 'tsc'),
+      ['#!/bin/sh', `echo "tsc $*" >> "${logPath}"`, `exit ${exitCode}`, ''].join('\n'),
+      { mode: 0o755 },
+    );
+  }
+
+  function writeScriptsTsconfig(relativePath: string): void {
+    const target = resolve(scriptsDir, relativePath);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, `${JSON.stringify({ compilerOptions: { noEmit: true } })}\n`);
+  }
+
+  function runScriptsCheck(): { code: number; invocations: string[]; out: string; row: string } {
+    const result = spawnSync(
+      'bun',
+      ['run', 'scripts/devcheck.ts', '--only', 'scripts', '--no-fix'],
+      {
+        cwd: scriptsDir,
+        encoding: 'utf-8',
+        env: {
+          ...process.env,
+          GIT_DIR: undefined,
+          GIT_WORK_TREE: undefined,
+          GIT_INDEX_FILE: undefined,
+          GIT_CEILING_DIRECTORIES: dirname(scriptsDir),
+          HUSKY: '',
+          GIT_PARAMS: '',
+          NO_COLOR: '1',
+        },
+      },
+    );
+    const out = `${result.stdout}${result.stderr}`;
+    const logPath = resolve(scriptsDir, 'invocations.log');
+    return {
+      code: result.status ?? -1,
+      invocations: existsSync(logPath)
+        ? readFileSync(logPath, 'utf-8').split('\n').filter(Boolean)
+        : [],
+      out,
+      row: row(out, 'TypeScript (Scripts)'),
+    };
+  }
+
+  beforeEach(() => {
+    scriptsDir = mkdtempSync(resolve(tmpdir(), 'devcheck-scripts-tsconfig-'));
+    mkdirSync(resolve(scriptsDir, 'scripts'));
+    mkdirSync(resolve(scriptsDir, 'node_modules', '.bin'), { recursive: true });
+    copyFileSync(
+      resolve(SCRIPTS_DIR, 'devcheck.ts'),
+      resolve(scriptsDir, 'scripts', 'devcheck.ts'),
+    );
+    writeFileSync(resolve(scriptsDir, 'package.json'), '{"name":"scaffold","version":"0.0.0"}\n');
+    writeTscStub(0);
+  });
+
+  afterEach(() => {
+    rmSync(scriptsDir, { recursive: true, force: true });
+  });
+
+  it('checks a scripts tsconfig kept in config/', () => {
+    writeScriptsTsconfig('config/tsconfig.scripts.json');
+    const result = runScriptsCheck();
+    expect(result.invocations).toEqual(['tsc --project config/tsconfig.scripts.json --noEmit']);
+    expect(result.row).toContain('PASSED');
+    expect(result.code).toBe(0);
+  });
+
+  it('checks a scripts tsconfig kept at the project root', () => {
+    writeScriptsTsconfig('tsconfig.scripts.json');
+    const result = runScriptsCheck();
+    expect(result.invocations).toEqual(['tsc --project tsconfig.scripts.json --noEmit']);
+    expect(result.row).toContain('PASSED');
+    expect(result.code).toBe(0);
+  });
+
+  it('prefers config/ when a project carries both', () => {
+    writeScriptsTsconfig('config/tsconfig.scripts.json');
+    writeScriptsTsconfig('tsconfig.scripts.json');
+    const result = runScriptsCheck();
+    expect(result.invocations).toEqual(['tsc --project config/tsconfig.scripts.json --noEmit']);
+    expect(result.row).toContain('PASSED');
+    expect(result.code).toBe(0);
+  });
+
+  it('skips cleanly when neither location has a scripts tsconfig', () => {
+    const result = runScriptsCheck();
+    expect(result.row).toContain('SKIPPED');
+    expect(result.invocations).toEqual([]);
+    expect(result.code).toBe(0);
+  });
+
+  it('prints a tip when the scripts typecheck fails', () => {
+    writeScriptsTsconfig('tsconfig.scripts.json');
+    writeTscStub(2);
+    const result = runScriptsCheck();
+    expect(result.code).toBe(1);
+    expect(result.row).toContain('FAILED');
+    expect(result.out).toContain('TypeScript (Scripts): Fix TypeScript errors under scripts/');
   });
 });

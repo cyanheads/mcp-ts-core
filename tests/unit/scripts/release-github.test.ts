@@ -104,6 +104,17 @@ describe('release-github · checkTagMessage', () => {
     const body = `- a change\n\n[CHANGELOG v${version}](https://github.com/o/r/blob/main/changelog/0.14.x/${version}.md)`;
     expect(checkTagMessage(tag({ body }), version)).toEqual([]);
   });
+
+  it('rejects a changelog link pointing to the wrong major.minor directory', () => {
+    const wrongMinor = `- a change\n\n[CHANGELOG v${VERSION}](https://github.com/o/r/blob/main/changelog/0.12.x/${VERSION}.md)`;
+    expect(checkTagMessage(tag({ body: wrongMinor }), VERSION)[0]).toContain('changelog/0.13.x/');
+
+    const prerelease = '0.14.0-rc.1';
+    const wrongPrereleaseMinor = `- a change\n\n[CHANGELOG v${prerelease}](https://github.com/o/r/blob/main/changelog/0.13.x/${prerelease}.md)`;
+    expect(checkTagMessage(tag({ body: wrongPrereleaseMinor }), prerelease)[0]).toContain(
+      'changelog/0.14.x/',
+    );
+  });
 });
 
 /**
@@ -205,9 +216,14 @@ describe('release-github · CLI arguments (#817)', () => {
     expect(code).toBe(1);
   });
 
-  /** Replaces the `git` stand-in with one that reports a publishable annotated tag v0.0.1. */
-  function publishableTag(): void {
-    const link = '[CHANGELOG v0.0.1](https://github.com/o/r/blob/main/changelog/0.0.x/0.0.1.md)';
+  /** Replaces the `git` stand-in with one that reports a publishable annotated tag for `version`. */
+  function publishableTag(version = '0.0.1'): void {
+    const minorDir = version.match(/^(\d+\.\d+)\./)?.[1] ?? '0.0';
+    const link = `[CHANGELOG v${version}](https://github.com/o/r/blob/main/changelog/${minorDir}.x/${version}.md)`;
+    writeFileSync(
+      join(dir, 'package.json'),
+      `${JSON.stringify({ name: 'probe-mcp-server', version })}\n`,
+    );
     writeFileSync(
       join(dir, 'bin', 'git'),
       [
@@ -221,6 +237,31 @@ describe('release-github · CLI arguments (#817)', () => {
       ].join('\n'),
       { mode: 0o755 },
     );
+  }
+
+  /** Installs a stub `gh` binary that logs every call's arguments to `gh.log`. */
+  function stubGh(options: { createFailStderr?: string } = {}): () => string[] {
+    const logPath = join(dir, 'gh.log');
+    const createBlock = options.createFailStderr
+      ? [
+          'if [ "$1" = "release" ] && [ "$2" = "create" ]; then',
+          `  printf '%s\\n' '${options.createFailStderr.replaceAll("'", "'\\''")}' >&2`,
+          '  exit 1',
+          'fi',
+        ]
+      : [
+          'if [ "$1" = "release" ] && [ "$2" = "create" ]; then',
+          '  printf "%s\\n" "https://github.com/o/r/releases/tag/$3"',
+          '  exit 0',
+          'fi',
+        ];
+    writeFileSync(
+      join(dir, 'bin', 'gh'),
+      ['#!/bin/sh', `printf '%s\\n' "$*" >> "${logPath}"`, ...createBlock, 'exit 0', ''].join('\n'),
+      { mode: 0o755 },
+    );
+    return () =>
+      existsSync(logPath) ? readFileSync(logPath, 'utf-8').split('\n').filter(Boolean) : [];
   }
 
   it('fails the release when gh cannot be started (#823)', () => {
@@ -244,5 +285,116 @@ describe('release-github · CLI arguments (#817)', () => {
     expect(stdout).not.toContain('Creating GitHub Release');
     expect(stderr).toBe('');
     expect(code).toBe(0);
+  });
+
+  it('passes expected gh release create args and omits --prerelease for stable versions', () => {
+    publishableTag('0.0.1');
+    const ghCalls = stubGh();
+    const { code, stderr, stdout } = release();
+    expect(code).toBe(0);
+    expect(stderr).toBe('');
+    expect(stdout).toContain('Release v0.0.1 created.');
+    expect(ghCalls()).toEqual([
+      'release create v0.0.1 --verify-tag --notes-from-tag --title v0.0.1: a release',
+    ]);
+  });
+
+  it('passes --prerelease for prerelease versions in both live and dry-run modes', () => {
+    publishableTag('0.14.0-rc.1');
+    const dry = release('--dry-run');
+    expect(dry.code).toBe(0);
+    expect(dry.stdout).toContain(
+      '[dry-run] gh release create v0.14.0-rc.1 --verify-tag --notes-from-tag --title v0.14.0-rc.1: a release --prerelease',
+    );
+    expect(dry.stdout).toContain(
+      'gh release edit v0.14.0-rc.1 --draft=false --prerelease --title "v0.14.0-rc.1: a release"',
+    );
+
+    const ghCalls = stubGh();
+    const live = release();
+    expect(live.code).toBe(0);
+    expect(ghCalls()).toEqual([
+      'release create v0.14.0-rc.1 --verify-tag --notes-from-tag --title v0.14.0-rc.1: a release --prerelease',
+    ]);
+  });
+
+  it('passes --prerelease to gh release edit when repairing an existing prerelease', () => {
+    publishableTag('0.14.0-rc.1');
+    const ghCalls = stubGh({
+      createFailStderr: 'a release with the same tag name already exists: v0.14.0-rc.1',
+    });
+    const { code, stderr, stdout } = release();
+    expect(code).toBe(0);
+    expect(stderr).toBe('');
+    expect(stdout).toContain('Release v0.14.0-rc.1 repaired.');
+    expect(ghCalls()).toEqual([
+      'release create v0.14.0-rc.1 --verify-tag --notes-from-tag --title v0.14.0-rc.1: a release --prerelease',
+      'release edit v0.14.0-rc.1 --draft=false --prerelease --title v0.14.0-rc.1: a release',
+    ]);
+  });
+
+  it.each([
+    ['real gh CLI message', 'a release with the same tag name already exists: v0.0.1'],
+    ['GitHub REST 422 code', 'HTTP 422: Validation Failed (already_exists)'],
+  ])(
+    'repairs an existing release with --draft=false when create reports %s',
+    (_label, createFailStderr) => {
+      publishableTag('0.0.1');
+      const ghCalls = stubGh({ createFailStderr });
+      const { code, stderr, stdout } = release();
+      expect(code).toBe(0);
+      expect(stderr).toBe('');
+      expect(stdout).toContain('Release v0.0.1 repaired.');
+      expect(ghCalls()).toEqual([
+        'release create v0.0.1 --verify-tag --notes-from-tag --title v0.0.1: a release',
+        'release edit v0.0.1 --draft=false --title v0.0.1: a release',
+      ]);
+    },
+  );
+
+  it('uploads resolved dist/*.mcpb assets with --clobber and publishes draft on repair when manifest.json exists', () => {
+    publishableTag('0.0.1');
+    writeFileSync(join(dir, 'manifest.json'), '{"name":"probe-mcp-server","version":"0.0.1"}\n');
+    mkdirSync(join(dir, 'dist'), { recursive: true });
+    writeFileSync(join(dir, 'dist', 'test.mcpb'), 'bundle');
+    const ghCalls = stubGh({
+      createFailStderr: 'a release with the same tag name already exists: v0.0.1',
+    });
+    const { code, stderr, stdout } = release();
+    expect(code).toBe(0);
+    expect(stderr).toBe('');
+    expect(stdout).toContain('Release v0.0.1 repaired.');
+    expect(ghCalls()).toEqual([
+      'release create v0.0.1 --verify-tag --notes-from-tag --title v0.0.1: a release dist/test.mcpb',
+      'release upload v0.0.1 dist/test.mcpb --clobber',
+      'release edit v0.0.1 --draft=false --title v0.0.1: a release',
+    ]);
+  });
+
+  it('fails before invoking gh when manifest.json exists but no dist/*.mcpb bundle is built', () => {
+    publishableTag('0.0.1');
+    writeFileSync(join(dir, 'manifest.json'), '{"name":"probe-mcp-server","version":"0.0.1"}\n');
+    const ghCalls = stubGh();
+    const { code, stderr } = release();
+    expect(code).toBe(1);
+    expect(stderr).toContain('No dist/*.mcpb bundle found — run the bundle script first.');
+    expect(ghCalls()).toEqual([]);
+  });
+
+  it('uses a dist/*.mcpb placeholder in --dry-run until bundles exist, then lists resolved paths', () => {
+    publishableTag('0.0.1');
+    writeFileSync(join(dir, 'manifest.json'), '{"name":"probe-mcp-server","version":"0.0.1"}\n');
+
+    const beforeBuild = release('--dry-run');
+    expect(beforeBuild.code).toBe(0);
+    expect(beforeBuild.stdout).toContain('dist/*.mcpb');
+
+    mkdirSync(join(dir, 'dist'), { recursive: true });
+    writeFileSync(join(dir, 'dist', 'test.mcpb'), 'bundle');
+
+    const afterBuild = release('--dry-run');
+    expect(afterBuild.code).toBe(0);
+    expect(afterBuild.stdout).toContain('dist/test.mcpb');
+    expect(afterBuild.stdout).not.toContain('dist/*.mcpb');
   });
 });

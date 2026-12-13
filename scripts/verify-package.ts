@@ -922,6 +922,7 @@ const SCAFFOLD_DEVCHECK_STATUS: Readonly<Record<string, DevcheckStatus>> = {
   'Changelog Sync': 'PASSED',
   Biome: 'PASSED',
   TypeScript: 'PASSED',
+  'TypeScript (Scripts)': 'PASSED',
   'TypeScript (Worker)': 'SKIPPED',
   Tests: 'SKIPPED',
   'Unused Dependencies': 'PASSED',
@@ -1091,6 +1092,27 @@ async function verifyScaffoldDevcheck(
     throw new Error(
       `installed CLI scaffold devcheck ${flags.join(' ')}: ${headline}\n\n${blocks.join('\n\n')}`,
     );
+  }
+  await access(join(projectDir, '.tsbuildinfo.scripts'), constants.R_OK);
+
+  // Confirm TypeScript (Scripts) catches a real type error under scripts/ (#624).
+  const brokenScript = join(projectDir, 'scripts', 'broken.ts');
+  await writeFile(brokenScript, "export const broken: number = 'x';\n", 'utf8');
+  try {
+    const failed = await run(
+      bunBin,
+      ['run', 'devcheck', '--only', 'scripts', '--no-fix'],
+      projectDir,
+      env,
+    );
+    const failedStatus = parseDevcheckSummary(failed.stdout).get('TypeScript (Scripts)')?.status;
+    if (failed.exitCode === 0 || failedStatus !== 'FAILED') {
+      throw new Error(
+        `installed CLI scaffold devcheck did not fail on scripts/broken.ts (exit ${failed.exitCode}, status ${failedStatus ?? 'missing'}).\n${failed.stderr}\n${failed.stdout}`,
+      );
+    }
+  } finally {
+    await rm(brokenScript, { force: true });
   }
 }
 

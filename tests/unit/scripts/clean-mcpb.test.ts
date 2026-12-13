@@ -14,11 +14,12 @@ import {
   AGENT_DOC_ENTRY,
   filterAgentDocEntries,
   filterBuildOnlyEntries,
+  filterNativeBindingEntries,
   filterNodeGypBuildEntries,
   filterTestSuiteEntries,
   TEST_SUITE_ENTRY,
 } from '../../../scripts/clean-mcpb.js';
-import { expectLinearCost } from '../../helpers/cpu-time.js';
+import { CPU_COST_TIMEOUT_MS, expectLinearCost } from '../../helpers/cpu-time.js';
 
 /** The agent directories a package root may carry. */
 const AGENT_DIRS = new Set(['framework-skills', 'skills', '.claude', '.agents']);
@@ -194,12 +195,16 @@ describe('clean-mcpb · agent-doc entry filter', () => {
       'path segments ending in a near-miss name',
       (size: number) => `node_modules/${'a/'.repeat(size / 2)}SKILL.mdx`,
     ],
-  ])('matches in time linear in the entry length: %s', (_shape, entryOfSize) => {
-    expectLinearCost((size) => {
-      const entry = entryOfSize(size);
-      return () => AGENT_DOC_ENTRY.test(entry);
-    });
-  });
+  ])(
+    'matches in time linear in the entry length: %s',
+    (_shape, entryOfSize) => {
+      expectLinearCost((size) => {
+        const entry = entryOfSize(size);
+        return () => AGENT_DOC_ENTRY.test(entry);
+      });
+    },
+    CPU_COST_TIMEOUT_MS,
+  );
 
   it('matches zip directory entries, not just files', () => {
     // `unzip -Z1` lists directory placeholders too — they must be stripped so
@@ -252,6 +257,26 @@ describe('clean-mcpb · agent-doc entry filter', () => {
       'node_modules/a/skills/one.md',
       'node_modules/b/.agents/two.md',
     ]);
+  });
+});
+
+describe('clean-mcpb · native-binding filter (#274)', () => {
+  it('strips hoisted, .bun/, .pnpm/, and nested node_modules/ DuckDB bindings', () => {
+    const bindings = [
+      'node_modules/@duckdb/node-bindings-darwin-arm64/duckdb.node',
+      'node_modules/@duckdb/node-bindings-linux-x64/libduckdb.so',
+      'node_modules/.bun/@duckdb+node-bindings-linux-x64@1.5.6/node_modules/@duckdb/node-bindings-linux-x64/duckdb.node',
+      'node_modules/.pnpm/@duckdb+node-bindings-win32-x64@1.5.6/node_modules/@duckdb/node-bindings-win32-x64/duckdb.node',
+      'node_modules/a/node_modules/@duckdb/node-bindings-linux-arm64/duckdb.node',
+    ];
+    const kept = [
+      'dist/index.js',
+      'node_modules/@duckdb/node-api/lib/index.js',
+      'node_modules/@duckdb/node-bindings/duckdb.d.ts',
+      'node_modules/.bun/@duckdb+node-bindings@1.5.6/node_modules/@duckdb/node-bindings/duckdb.d.ts',
+      '@duckdb/node-bindings-darwin-arm64/duckdb.node',
+    ];
+    expect(filterNativeBindingEntries([...kept, ...bindings])).toEqual(bindings);
   });
 });
 
@@ -536,6 +561,6 @@ describe('clean-mcpb · dependency test-suite filter (#849)', () => {
         return () => TEST_SUITE_ENTRY.test(entry);
       });
     },
-    0,
+    CPU_COST_TIMEOUT_MS,
   );
 });

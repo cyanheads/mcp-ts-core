@@ -15,7 +15,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -147,6 +147,127 @@ describe('check-skills-sync · mirror drift', () => {
 
     expect(code).toBe(0);
     expect(stdout).toContain('is in sync');
+  });
+
+  it('reports stale sub-files inside a mirrored canonical skill directory', () => {
+    seedInSync();
+    writeFileAt(dir, '.claude/skills/add-tool/references/removed.md', '# Old reference\n');
+
+    const { code, stdout } = runCheck(dir);
+
+    expect(code).toBe(1);
+    expect(stdout).toContain('(0 missing, 0 changed, 1 stale)');
+    expect(stdout).toContain(
+      'Stale framework skill (deleted upstream) in .claude/skills/:\n  - add-tool/references/removed.md',
+    );
+  });
+
+  it('reports a file-vs-directory collision as drift without crashing on EISDIR', () => {
+    seedInSync();
+    rmSync(resolve(dir, '.claude/skills/add-tool/references/patterns.md'));
+    mkdirSync(resolve(dir, '.claude/skills/add-tool/references/patterns.md'), { recursive: true });
+
+    const { code, stdout } = runCheck(dir);
+
+    expect(code).toBe(1);
+    expect(stdout).not.toContain('EISDIR');
+    expect(stdout).toContain('(0 missing, 1 changed, 0 stale)');
+    expect(stdout).toContain(
+      'Content differs in .claude/skills/:\n  - add-tool/references/patterns.md',
+    );
+  });
+
+  it('normalizes trailing slashes in skillsSync.ignore and does not match user patterns by basename', () => {
+    seedInSync();
+    writeFileAt(dir, '.agents/skills/add-tool/references/patterns.md', '# Local edit\n');
+
+    // A bare filename in user ignore must not leak into nested skill files with the same basename.
+    writeFileAt(
+      dir,
+      'devcheck.config.json',
+      JSON.stringify({ skillsSync: { ignore: ['patterns.md'] } }),
+    );
+    expect(runCheck(dir).code).toBe(1);
+
+    // Trailing slash on a directory ignore still matches everything under it.
+    writeFileAt(
+      dir,
+      'devcheck.config.json',
+      JSON.stringify({ skillsSync: { ignore: ['add-tool/references/'] } }),
+    );
+    expect(runCheck(dir).code).toBe(0);
+  });
+
+  it.each([
+    ['double-quoted', '"external"'],
+    ['single-quoted', "'external'"],
+    ['quoted with comment', '"external" # framework skill'],
+  ])('recognizes %s audience values as framework-managed', (_label, audienceValue) => {
+    seedInSync();
+    writeSkill(dir, '.claude/skills', 'removed-upstream', audienceValue);
+
+    const { code, stdout } = runCheck(dir);
+
+    expect(code).toBe(1);
+    expect(stdout).toContain('(0 missing, 0 changed, 1 stale)');
+    expect(stdout).toContain('  - removed-upstream');
+  });
+
+  it('detects byte-level differences even when UTF-8 decoding would both produce replacement chars', () => {
+    seedInSync();
+    writeFileSync(resolve(dir, 'framework-skills/add-tool/data.bin'), Buffer.from([0x80, 0x81]));
+    writeFileSync(resolve(dir, '.agents/skills/add-tool/data.bin'), Buffer.from([0x80, 0x81]));
+    writeFileSync(resolve(dir, '.claude/skills/add-tool/data.bin'), Buffer.from([0xfe, 0xff]));
+
+    const { code, stdout } = runCheck(dir);
+
+    expect(code).toBe(1);
+    expect(stdout).toContain('Content differs in .claude/skills/:\n  - add-tool/data.bin');
+  });
+
+  it('reports a broken symlink in framework-skills/ as drift without crashing on ENOENT', () => {
+    seedInSync();
+    symlinkSync(
+      resolve(dir, 'nonexistent-target.md'),
+      resolve(dir, 'framework-skills/add-tool/broken.md'),
+    );
+    writeFileAt(dir, '.agents/skills/add-tool/broken.md', '# Mirror copy\n');
+    writeFileAt(dir, '.claude/skills/add-tool/broken.md', '# Mirror copy\n');
+
+    const { code, stdout } = runCheck(dir);
+
+    expect(code).toBe(1);
+    expect(stdout).not.toContain('ENOENT');
+    expect(stdout).toContain('(0 missing, 2 changed, 0 stale)');
+    expect(stdout).toContain('Content differs in .agents/skills/:\n  - add-tool/broken.md');
+    expect(stdout).toContain('Content differs in .claude/skills/:\n  - add-tool/broken.md');
+  });
+
+  it('traverses non-cyclic diamond directory symlinks cleanly without dropping the second branch', () => {
+    const shared = resolve(dir, 'shared-refs');
+    writeFileAt(dir, 'shared-refs/guide.md', '# Shared guide\n');
+
+    for (const skill of ['skill-a', 'skill-b']) {
+      writeSkill(dir, 'framework-skills', skill);
+      symlinkSync(shared, resolve(dir, 'framework-skills', skill, 'refs'));
+      for (const mirror of ['.agents/skills', '.claude/skills']) {
+        writeSkill(dir, mirror, skill);
+        writeFileAt(dir, `${mirror}/${skill}/refs/guide.md`, '# Shared guide\n');
+      }
+    }
+
+    const synced = runCheck(dir);
+    expect(synced.code).toBe(0);
+    expect(synced.stdout).toContain('is in sync');
+
+    // Drift in the second branch must also be detected.
+    writeFileAt(dir, '.claude/skills/skill-b/refs/guide.md', '# Outdated guide\n');
+    const drifted = runCheck(dir);
+    expect(drifted.code).toBe(1);
+    expect(drifted.stdout).toContain('(0 missing, 1 changed, 0 stale)');
+    expect(drifted.stdout).toContain(
+      'Content differs in .claude/skills/:\n  - skill-b/refs/guide.md',
+    );
   });
 });
 
