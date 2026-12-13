@@ -45,10 +45,7 @@ import {
   readWireErrorData,
   UNREADABLE,
 } from '@/utils/internal/error-handler/helpers.js';
-import {
-  capForObservability,
-  OBSERVABILITY_MAX_STRING_LENGTH,
-} from '@/utils/internal/observabilityCap.js';
+import { observableUri } from '@/utils/internal/observabilityCap.js';
 import { measureResourceExecution } from '@/utils/internal/performance.js';
 import { requestContextService } from '@/utils/internal/requestContext.js';
 
@@ -92,24 +89,6 @@ export function defaultResponseFormatter(
       mimeType: meta.mimeType,
     },
   ];
-}
-
-/**
- * The URI a read's log records and span carry: userinfo, query, and fragment
- * stripped — they commonly carry credentials or caller secrets — then cut to
- * its first {@link OBSERVABILITY_MAX_STRING_LENGTH} characters, since a client
- * sets its length. `uriLength` is the uncut projection's length, present only
- * when the cut removed something. The handler's `ctx.uri` and the response
- * keep the original URI; this projection is observability-only.
- */
-function observableResourceUri(uri: URL): { uri: string; uriLength?: number } {
-  const safe = new URL(uri.href);
-  safe.username = '';
-  safe.password = '';
-  safe.search = '';
-  safe.hash = '';
-  const { value, length } = capForObservability(safe.href);
-  return { uri: value, ...(length !== undefined && { uriLength: length }) };
 }
 
 // ---------------------------------------------------------------------------
@@ -244,7 +223,8 @@ export function createResourceHandler(
     serverContext,
   ): Promise<ReadResourceResult | InputRequiredResult> => {
     const request = resolveHandlerRequest(serverContext, services, notifiers);
-    const observed = observableResourceUri(uri);
+    // What the read's log records and span carry; `ctx.uri` and the response keep the original.
+    const observed = observableUri(uri.href);
 
     // The URI template already captures the named segments; anything else is
     // query-string / caller-supplied and belongs in metrics, not logs.

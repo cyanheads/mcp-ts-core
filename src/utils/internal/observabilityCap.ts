@@ -3,7 +3,8 @@
  * span attributes carry. A client sets the length of a resource URI, a JSON-RPC
  * id, or a tool argument's key, so a record carrying one whole is as large as
  * the client makes it; each such value is cut to a shared limit, with its uncut
- * length recorded beside it whenever the cut removed something.
+ * length recorded beside it whenever the cut removed something. A resource URI
+ * also loses the parts that carry secrets before it is cut.
  * @module src/utils/internal/observabilityCap
  */
 
@@ -72,4 +73,32 @@ export function jsonRpcIdLogFields(id: string | number | null): {
   if (typeof id !== 'string') return { jsonRpcId: id };
   const { value, length } = capForObservability(id);
   return { jsonRpcId: value, ...(length !== undefined && { jsonRpcIdLength: length }) };
+}
+
+/**
+ * A resource URI as log records and span attributes carry it: userinfo, query,
+ * and fragment stripped — they commonly carry credentials or caller secrets —
+ * then cut to its first {@link OBSERVABILITY_MAX_STRING_LENGTH} characters,
+ * since a client sets its length. `uriLength` is the uncut projection's length,
+ * present only when the cut removed something. A value that does not parse as
+ * a URL keeps what precedes its first `?` or `#` and still strips any
+ * `scheme://userinfo@` authority prefix before the first `/`.
+ * Observability-only: the request and the response keep the original URI.
+ */
+export function observableUri(uri: string): { uri: string; uriLength?: number } {
+  const parsed = URL.parse(uri);
+  let projection: string;
+  if (parsed) {
+    parsed.username = '';
+    parsed.password = '';
+    parsed.search = '';
+    parsed.hash = '';
+    projection = parsed.href;
+  } else {
+    const end = uri.search(/[?#]/);
+    const beforeQuery = end === -1 ? uri : uri.slice(0, end);
+    projection = beforeQuery.replace(/^([a-zA-Z][a-zA-Z\d+.-]*:\/\/)[^/]*@/, '$1');
+  }
+  const { value, length } = capForObservability(projection);
+  return { uri: value, ...(length !== undefined && { uriLength: length }) };
 }

@@ -3,15 +3,23 @@
  * registry wiring, declared capabilities, identity fields, and error handling.
  * Identity and capability assertions run against a real `McpServer` connected
  * to a real `Client` over a linked in-memory transport pair, so they read what
- * `initialize` actually advertises rather than constructor arguments.
+ * `initialize` actually advertises rather than constructor arguments. The SDK
+ * logger and OpenTelemetry options are read the same way: from what the SDK
+ * logs and the spans it records.
  * @module tests/mcp-server/server.test
  */
 
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { McpServer } from '@modelcontextprotocol/server';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { trace } from '@opentelemetry/api';
+import {
+  InMemorySpanExporter,
+  SimpleSpanProcessor,
+  TracerProvider,
+} from '@opentelemetry/sdk-trace';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-// Mock logger and requestContextService
+// Capture the diagnostic at the logger boundary with its real request context.
 vi.mock('@/utils/internal/logger.js', async (importOriginal) => {
   const actual = (await importOriginal()) as Record<string, unknown>;
   return {
@@ -25,24 +33,12 @@ vi.mock('@/utils/internal/logger.js', async (importOriginal) => {
   };
 });
 
-vi.mock('@/utils/internal/requestContext.js', async (importOriginal) => {
-  const actual = (await importOriginal()) as Record<string, unknown>;
-  return {
-    ...actual,
-    requestContextService: {
-      createRequestContext: vi.fn(() => ({
-        requestId: 'test-req-id',
-        timestamp: new Date().toISOString(),
-        operation: 'createMcpServerInstance',
-      })),
-    },
-  };
-});
-
 import type { ResourceSubscriptionRegistry } from '@/mcp-server/resources/resourceSubscriptions.js';
 import { installResourceSubscriptions } from '@/mcp-server/resources/resourceSubscriptions.js';
+import { sdkLogger } from '@/mcp-server/sdkLogger.js';
 import { createMcpServerInstance, type McpServerDeps } from '@/mcp-server/server.js';
 import { logger } from '@/utils/internal/logger.js';
+import { sdkSpanProcessor } from '@/utils/telemetry/sdkSpanProcessor.js';
 
 /** Teardown for every connected client/server pair a test opened. */
 const cleanups: Array<() => Promise<void>> = [];
@@ -381,6 +377,133 @@ describe('createMcpServerInstance', () => {
 
       expect(first.subscriptions.has('items://1')).toBe(true);
       expect(second.subscriptions.has('items://1')).toBe(false);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // SDK diagnostics and OpenTelemetry instrumentation
+  // -------------------------------------------------------------------------
+
+  describe('SDK diagnostics', () => {
+    it('formats mixed debug arguments and gives each diagnostic its own context', () => {
+      sdkLogger.debug?.('Dropped', 2, new Error('disconnected'), null);
+      sdkLogger.debug?.('Cause', {
+        get message() {
+          throw new Error('unreadable detail');
+        },
+      });
+
+      const context = expect.objectContaining({
+        operation: 'McpSdkDiagnostic',
+        requestId: expect.any(String),
+      });
+      expect(logger.debug).toHaveBeenNthCalledWith(1, 'Dropped 2 disconnected null', context);
+      expect(logger.debug).toHaveBeenNthCalledWith(2, 'Cause [Unreadable]', context);
+      const [first, second] = vi.mocked(logger.debug).mock.calls;
+      expect(first?.[1]?.requestId).not.toBe(second?.[1]?.requestId);
+    });
+
+    it('carries plain object and array arguments on structured detail instead of "undefined"', () => {
+      sdkLogger.warn?.('Dropped notification', { method: 'notifications/foo', apiKey: 'secret' });
+      sdkLogger.debug?.({ step: 1 }, ['a', 'b']);
+
+      expect(logger.warning).toHaveBeenCalledWith(
+        'Dropped notification',
+        expect.objectContaining({
+          operation: 'McpSdkDiagnostic',
+          extra: { detail: { method: 'notifications/foo', apiKey: 'secret' } },
+        }),
+      );
+      expect(logger.debug).toHaveBeenCalledWith(
+        'MCP SDK diagnostic',
+        expect.objectContaining({
+          operation: 'McpSdkDiagnostic',
+          extra: { detail: [{ step: 1 }, ['a', 'b']] },
+        }),
+      );
+    });
+
+    it('reaches the framework logger as a warning, never the console', async () => {
+      const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const server = await createMcpServerInstance(deps);
+
+        // The SDK validates every registered name and warns on one outside the MCP format.
+        server.registerTool('bad name!', { description: 'Probe.' }, () => ({ content: [] }));
+
+        expect(logger.warning).toHaveBeenCalledWith(
+          expect.stringContaining('Tool name validation warning for "bad name!"'),
+          expect.objectContaining({ operation: 'McpSdkDiagnostic', requestId: expect.any(String) }),
+        );
+        expect(consoleWarn).not.toHaveBeenCalled();
+      } finally {
+        consoleWarn.mockRestore();
+      }
+    });
+  });
+
+  describe('openTelemetry option', () => {
+    const exporter = new InMemorySpanExporter();
+    const provider = new TracerProvider({
+      spanProcessors: [sdkSpanProcessor, new SimpleSpanProcessor({ exporter })],
+    });
+
+    /** Names of the finished spans the MCP SDK recorded under its server scope. */
+    const sdkSpanNames = () =>
+      exporter
+        .getFinishedSpans()
+        .filter((span) => span.instrumentationScope.name === '@modelcontextprotocol/server')
+        .map((span) => span.name);
+
+    beforeEach(() => {
+      exporter.reset();
+      trace.setGlobalTracerProvider(provider);
+    });
+
+    afterEach(() => {
+      trace.disable();
+    });
+
+    afterAll(async () => {
+      await provider.shutdown();
+    });
+
+    it('records the SDK server span for each request when set', async () => {
+      const client = await connect(await createMcpServerInstance({ ...deps, openTelemetry: true }));
+
+      await client.ping();
+
+      expect(sdkSpanNames()).toEqual(expect.arrayContaining(['initialize', 'ping']));
+    });
+
+    it('delivers the original resource URI but exports only the safe URI on the SDK span', async () => {
+      const server = await createMcpServerInstance({ ...deps, openTelemetry: true });
+      const uri = 'https://user:password@example.org/item?token=private#part';
+      server.registerResource('item', uri, {}, (requested) => ({
+        contents: [{ uri: requested.href, text: 'item' }],
+      }));
+      const client = await connect(server);
+      const result = await client.readResource({ uri });
+      expect(result.contents).toEqual([{ uri, text: 'item' }]);
+
+      await provider.forceFlush();
+      const read = exporter
+        .getFinishedSpans()
+        .find(
+          (span) =>
+            span.instrumentationScope.name === '@modelcontextprotocol/server' &&
+            span.name === 'resources/read',
+        );
+      expect(read?.attributes['mcp.resource.uri']).toBe('https://example.org/item');
+      expect(read?.attributes).not.toHaveProperty('mcp.resource.uri_length');
+    });
+
+    it('records no SDK spans when unset', async () => {
+      const client = await connect(await createMcpServerInstance(deps));
+
+      await client.ping();
+
+      expect(sdkSpanNames()).toEqual([]);
     });
   });
 

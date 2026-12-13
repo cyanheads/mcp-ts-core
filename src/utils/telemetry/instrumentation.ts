@@ -17,10 +17,12 @@ import {
 } from '@opentelemetry/api';
 import type { LogRecordProcessor } from '@opentelemetry/sdk-logs';
 import type { NodeSDK } from '@opentelemetry/sdk-node';
+import type { SpanProcessor } from '@opentelemetry/sdk-trace';
 import { config } from '@/config/index.js';
 
 import { setOtelLogSink } from '@/utils/internal/logger.js';
 import { runtimeCaps } from '@/utils/internal/runtime.js';
+import { sdkSpanProcessor } from '@/utils/telemetry/sdkSpanProcessor.js';
 
 /**
  * Metric export cadence, and the per-export timeout. The reader clamps a
@@ -154,7 +156,10 @@ function withoutOtelLogLevelEnv<T>(construct: () => T): T {
  *
  * Configures:
  * - OTLP trace exporter + `BatchSpanProcessor` (when a traces endpoint resolves:
- *   `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, else `OTEL_EXPORTER_OTLP_ENDPOINT` + `v1/traces`)
+ *   `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, else `OTEL_EXPORTER_OTLP_ENDPOINT` + `v1/traces`),
+ *   with `sdkSpanProcessor` ahead of it to strip and cap caller-controlled attributes
+ *   (`mcp.resource.uri`, `jsonrpc.request.id`, `gen_ai.tool.name`, `gen_ai.prompt.name`)
+ *   the MCP SDK's spans record raw
  * - OTLP metrics exporter + `PeriodicExportingMetricReader` at 15 s intervals (when a metrics
  *   endpoint resolves: `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`, else the base + `v1/metrics`)
  * - OTLP log exporter + `BatchLogRecordProcessor` only when `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`
@@ -255,11 +260,11 @@ export async function initializeOpenTelemetry(): Promise<void> {
         ...detectCloudResource(),
       });
 
-      const spanProcessors: InstanceType<typeof BatchSpanProcessor>[] = [];
+      const spanProcessors: SpanProcessor[] = [];
       if (tracesEndpoint) {
         diag.info(`Using OTLP exporter for traces, endpoint: ${tracesEndpoint}`);
         const traceExporter = new OTLPTraceExporter({ url: tracesEndpoint });
-        spanProcessors.push(new BatchSpanProcessor({ exporter: traceExporter }));
+        spanProcessors.push(sdkSpanProcessor, new BatchSpanProcessor({ exporter: traceExporter }));
       } else {
         diag.info('No OTLP traces endpoint configured. Traces will not be exported.');
       }

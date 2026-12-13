@@ -313,6 +313,7 @@ describe('OpenTelemetry instrumentation lifecycle', () => {
       'service.version': '1.0.0',
     });
 
+    const { sdkSpanProcessor } = await import('@/utils/telemetry/sdkSpanProcessor.js');
     const [nodeSdkOptions] = otelState.nodeSdkOptions;
     expect(nodeSdkOptions).toMatchObject({
       logRecordProcessors: [],
@@ -324,7 +325,8 @@ describe('OpenTelemetry instrumentation lifecycle', () => {
         }),
       },
       sampler: expect.any(Object),
-      spanProcessors: [expect.any(Object)],
+      // The SDK span sanitizer runs ahead of the exporting processor.
+      spanProcessors: [sdkSpanProcessor, expect.any(Object)],
     });
 
     const [httpInstrumentationOptions] = otelState.httpInstrumentationOptions;
@@ -413,8 +415,8 @@ describe('OpenTelemetry instrumentation lifecycle', () => {
     expect(otelState.nodeSdkOptions[0]).toMatchObject({
       logRecordProcessors: [],
       metricReaders: [],
-      spanProcessors: [expect.any(Object)],
     });
+    expect(otelState.nodeSdkOptions[0]?.spanProcessors).toHaveLength(2);
   });
 
   it('reports only the signal that exports nothing', async () => {

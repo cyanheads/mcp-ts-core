@@ -1,7 +1,7 @@
 /**
  * @fileoverview Tests for the length cap on caller-supplied strings that log
  * records and span attributes carry — a resource read's URI and a request's
- * JSON-RPC id.
+ * JSON-RPC id — and the secret-stripping projection a resource URI takes first.
  * @module tests/unit/utils/internal/observabilityCap.test
  */
 import { describe, expect, it } from 'vitest';
@@ -11,6 +11,7 @@ import {
   echoRejected,
   jsonRpcIdLogFields,
   OBSERVABILITY_MAX_STRING_LENGTH,
+  observableUri,
 } from '@/utils/internal/observabilityCap.js';
 
 describe('capForObservability', () => {
@@ -98,4 +99,56 @@ describe('jsonRpcIdLogFields', () => {
       });
     },
   );
+});
+
+describe('observableUri', () => {
+  it.each([
+    ['a plain custom-scheme URI', 'myscheme://items/123', 'myscheme://items/123'],
+    ['userinfo', 'https://user:secret@example.com/a', 'https://example.com/a'],
+    ['a query', 'myscheme://items/123?token=abc&x=1', 'myscheme://items/123'],
+    ['a fragment', 'file:///notes.md#private', 'file:///notes.md'],
+    ['all three', 'https://u:p@example.com/a/b?key=1#frag', 'https://example.com/a/b'],
+  ])('carries a URI with %s as %s', (_label, uri, observed) => {
+    expect(observableUri(uri)).toEqual({ uri: observed });
+  });
+
+  it.each([
+    ['a query', 'items/123?token=abc', 'items/123'],
+    ['a fragment', 'items/123#part', 'items/123'],
+    ['a fragment holding a question mark', 'items/123#a?b', 'items/123'],
+    ['neither', 'not a url', 'not a url'],
+    [
+      'userinfo on a malformed URL with a bad port',
+      'https://user:secret@example.com:badport/a?token=1',
+      'https://example.com:badport/a',
+    ],
+    [
+      'userinfo containing @ on a malformed URL',
+      'postgres://user:p@ss@my host/db#frag',
+      'postgres://my host/db',
+    ],
+    [
+      '@ inside the path of a malformed URL',
+      'https://example.com:badport/users/a@b',
+      'https://example.com:badport/users/a@b',
+    ],
+  ])('projects a non-URL value with %s as %s', (_label, uri, observed) => {
+    expect(observableUri(uri)).toEqual({ uri: observed });
+  });
+
+  it('cuts a long URI after stripping, recording the stripped length', () => {
+    const path = 'a'.repeat(2_000);
+    const stripped = `myscheme://items/${path}`;
+
+    expect(observableUri(`${stripped}?token=${'s'.repeat(5_000)}`)).toEqual({
+      uri: stripped.slice(0, 1_024),
+      uriLength: stripped.length,
+    });
+  });
+
+  it('records no length for a URI the strip brings under the limit', () => {
+    expect(observableUri(`myscheme://items/1?token=${'s'.repeat(5_000)}`)).toEqual({
+      uri: 'myscheme://items/1',
+    });
+  });
 });

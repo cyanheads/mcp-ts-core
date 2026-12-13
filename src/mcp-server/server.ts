@@ -22,6 +22,7 @@ import { clientCapabilityView, type RequestStateSealer } from '@/mcp-server/inpu
 import type { PromptRegistry } from '@/mcp-server/prompts/prompt-registration.js';
 import type { ResourceRegistry } from '@/mcp-server/resources/resource-registration.js';
 import { installResourceSubscriptions } from '@/mcp-server/resources/resourceSubscriptions.js';
+import { sdkLogger } from '@/mcp-server/sdkLogger.js';
 import type { ServedSkills } from '@/mcp-server/skills.js';
 import type { ToolRegistry } from '@/mcp-server/tools/tool-registration.js';
 import { logger } from '@/utils/internal/logger.js';
@@ -70,6 +71,17 @@ export interface McpServerDeps {
    * over the live connection instead.
    */
   notifier?: ServerNotifier;
+  /**
+   * Turns on the MCP SDK's OpenTelemetry instrumentation for this instance: a
+   * server span per request and notification (`tools/call <name>`,
+   * `resources/read`, …) following the MCP semantic conventions, the
+   * `mcp.server.operation.duration` histogram, and W3C trace context carried
+   * in `params._meta` (SEP-414) both ways. An inbound `traceparent` there
+   * parents the request's spans, the framework's tool, resource, and prompt
+   * spans included. `composeServices` sets it while the framework's
+   * OpenTelemetry SDK runs, so every span passes through its processors.
+   */
+  openTelemetry?: boolean;
   promptRegistry: PromptRegistry;
   /**
    * The process's `requestState` sealer, built once from
@@ -149,6 +161,8 @@ export async function createMcpServerInstance(deps: McpServerDeps): Promise<McpS
       // ones, so handlers are written once.
       inputRequired: { legacyShim: true },
       ...(deps.requestState && { requestState: { verify: deps.requestState.verify } }),
+      ...(deps.openTelemetry && { openTelemetry: true }),
+      logger: sdkLogger,
     },
   );
 

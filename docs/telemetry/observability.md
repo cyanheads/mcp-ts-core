@@ -83,7 +83,13 @@ All spans also carry `code.function.name` and `code.namespace` for code-attribut
 
 A handler that ends its round with `ctx.requestInput(...)` is not an error: the span closes `OK` with `mcp.*.input_required` set and no exception recorded, so multi-round-trip input does not inflate error rates. Split on that attribute to separate incomplete rounds from completed calls.
 
-Trace context propagates across boundaries via W3C `traceparent` headers. Helpers in `src/utils/telemetry/trace.ts`:
+### MCP request spans
+
+While the framework's OpenTelemetry SDK runs, every `McpServer` also turns on the MCP SDK's instrumentation: a server span per message received (`tools/call <tool>`, `prompts/get <prompt>`, `resources/read`, `initialize`, …; never `notifications/message`) and a client span per message sent, under the `@modelcontextprotocol/server` scope, with the MCP semantic-convention attributes (`mcp.method.name`, `mcp.session.id`, `jsonrpc.request.id`, `gen_ai.tool.name`, `gen_ai.prompt.name`, `rpc.response.status_code`, `error.type`). `sdkSpanProcessor` runs ahead of the exporter to strip and cap `mcp.resource.uri` as on `resource_read:*` and bound `jsonrpc.request.id`, `gen_ai.tool.name`, and `gen_ai.prompt.name` at 1,024 characters (recording their uncut `*_length` when cut). The names are experimental upstream.
+
+Trace context also crosses MCP messages in `params._meta` (SEP-414), the only carrier on stdio: an inbound `traceparent` there parents the request's server span, and the framework's `tool_execution:*` / `resource_read:*` / `prompt_generation:*` spans nest under it. Outbound messages carry what the global propagator writes — `baggage` included under `NodeSDK`'s defaults; `OTEL_PROPAGATORS=tracecontext` limits them to trace context. A host that registers its own OpenTelemetry SDK with `OTEL_ENABLED` off gets the framework's spans without these.
+
+Trace context propagates across HTTP boundaries via W3C `traceparent` headers. Helpers in `src/utils/telemetry/trace.ts`:
 
 | Helper | Use |
 |:-------|:----|
@@ -122,6 +128,8 @@ All custom metrics are namespaced `mcp.*` (or `process.*`/`http.client.*` where 
 | `mcp.prompt.output_bytes` | histogram | `bytes` | `mcp.prompt.name` |
 | `mcp.prompt.message_count` | histogram | `{messages}` | `mcp.prompt.name` |
 | `mcp.requests.active` | up/down counter | `{requests}` | — (in-flight handler executions, all three types) |
+| `mcp.server.operation.duration` | histogram | `s` | `mcp.method.name`, `mcp.protocol.version`, `gen_ai.operation.name`, `gen_ai.tool.name`, `gen_ai.prompt.name`, `network.transport`, `network.protocol.name`, `rpc.response.status_code`, `error.type` — every message received, from the MCP SDK |
+| `mcp.client.operation.duration` | histogram | `s` | the same, for every message the server sends |
 
 `error_category` comes from the JSON-RPC code the caller receives, with one refinement: `RateLimited` (`-32003`) carries two sources, so the canvas tenant-cap refusal — identified by `data.reason: 'canvas_capacity_exhausted'` — files under `server`, while every other `-32003` stays `upstream`. `reason` itself never becomes a metric attribute. A thrown value that is not an `McpError` is bucketed by the code the error handler classifies it to — `Error('Request timed out')` is `upstream`, a handler-thrown `ZodError` `client` — so `mcp.tool.errors`, `mcp.prompt.errors`, and `mcp.error.category` on `mcp.errors.classified` agree per failure; the span's and completion log's error code for it stays `UNHANDLED_ERROR` / `UNKNOWN_ERROR`. A result that breaks the definition's own `output` or `enrichment` schema is an `InternalError` and files as `server`.
 
@@ -198,6 +206,8 @@ Auto-registered when `process.memoryUsage`/`process.uptime`/`perf_hooks` are ava
 ## Logs
 
 Every framework log record carries `requestId`, `traceId`, `spanId`, and `tenantId` from the request context, so every log line is searchable by trace. `@opentelemetry/instrumentation-pino` does not touch these records: it patches only a `pino` loaded after the SDK starts. To ship the records to the same backend as traces, set `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` (see Enabling export).
+
+The MCP SDK's own diagnostics (an invalid tool name or `x-mcp-header` declaration, a schema it could not convert) are framework records as well, at `warning` or `debug` under the operation `McpSdkDiagnostic`, never `console` lines.
 
 For domain logging inside handlers, use `ctx.log` (`debug`/`info`/`notice`/`warning`/`error`). It auto-includes `requestId`, `traceId`, `tenantId`, `spanId`. The completion log emitted at the end of every handler — at `info`, whatever the outcome — carries a `metrics` payload, with fields tuned to each surface:
 
