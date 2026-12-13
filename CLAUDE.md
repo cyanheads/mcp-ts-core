@@ -1,7 +1,7 @@
 # Developer Protocol
 
 **Package:** `@cyanheads/mcp-ts-core`
-**Version:** 0.13.26
+**Version:** 0.13.27
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
 **MCP SDK:** `@modelcontextprotocol/server` ^2.5.0 (protocol revisions 2026-07-28 and 2025-*)
 **Zod:** ^4.6.7

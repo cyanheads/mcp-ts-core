@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.13.27](changelog/0.13.x/0.13.27.md) — 2026-12-13
+
+Upgrades MCP SDK to ^2.5.0 with bounded SDK span attributes and logger routing; fixes HTTP shutdown, session drain, bind cleanup, heartbeat shutdown, auth headers, prompt validation issues, and Node 26 resource leaks; ships scaffold script typechecking and rewrites devcheck.
+
 ## [0.13.26](changelog/0.13.x/0.13.26.md) — 2026-12-02
 
 Mirror FTS indexes build on stores that already hold rows and integrityCheck() compares the index with its table; Cloudflare D1, KV, and R2 binding failures classify as retryable codes and a missing D1 table rejects ConfigurationError; createFetchMock records unmatched requests.
