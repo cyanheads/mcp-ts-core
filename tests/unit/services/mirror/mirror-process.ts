@@ -138,8 +138,7 @@ export interface SyncReport {
 
 /** What one `get()` call of a {@link BindTask} returned, or the class and message it threw. */
 export type BindOutcome =
-  | { ok: true; row: unknown }
-  | { error: { message: string; name: string }; ok: false };
+  { ok: true; row: unknown } | { error: { message: string; name: string }; ok: false };
 
 export interface BindReport {
   dataView: BindOutcome;

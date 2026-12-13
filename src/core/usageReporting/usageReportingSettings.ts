@@ -17,8 +17,7 @@ import { configurationError } from '@/types-global/errors.js';
 
 /** Whether reports are sent, and where; a user value that turned them off says why. */
 export type UsageReportingSettings =
-  | { enabled: true; endpoint: URL }
-  | { enabled: false; warning?: string };
+  { enabled: true; endpoint: URL } | { enabled: false; warning?: string };
 
 /** `data.reason` of the `ConfigurationError` an invalid author endpoint raises. */
 const INVALID_ENDPOINT_REASON = 'invalid_usage_reporting_endpoint';

@@ -32,8 +32,7 @@ import type { RequestContext } from '@/utils/internal/requestContext.js';
  * ```
  */
 export type OpenRouterChatParams =
-  | ChatCompletionCreateParamsNonStreaming
-  | ChatCompletionCreateParamsStreaming;
+  ChatCompletionCreateParamsNonStreaming | ChatCompletionCreateParamsStreaming;
 
 /**
  * Provider-agnostic interface for interacting with a Large Language Model.

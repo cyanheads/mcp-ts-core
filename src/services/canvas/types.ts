@@ -20,15 +20,7 @@
  * numbers. {@link DescribedColumn.engineType} carries the exact type.
  */
 export type ColumnType =
-  | 'VARCHAR'
-  | 'INTEGER'
-  | 'BIGINT'
-  | 'DOUBLE'
-  | 'BOOLEAN'
-  | 'TIMESTAMP'
-  | 'DATE'
-  | 'JSON'
-  | 'BLOB';
+  'VARCHAR' | 'INTEGER' | 'BIGINT' | 'DOUBLE' | 'BOOLEAN' | 'TIMESTAMP' | 'DATE' | 'JSON' | 'BLOB';
 
 /** Single column declaration in an explicit table schema. */
 export interface ColumnSchema {
@@ -289,5 +281,4 @@ export interface AcquireSharedOptions {
  * to the provider's appender.
  */
 export type RegisterRows =
-  | AsyncIterable<Record<string, unknown>>
-  | Iterable<Record<string, unknown>>;
+  AsyncIterable<Record<string, unknown>> | Iterable<Record<string, unknown>>;

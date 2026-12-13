@@ -115,8 +115,7 @@ export type EnrichmentTrailerConfig<TEnrich extends ZodRawShape | undefined> =
  * current client. `output` and `enrichment` stay `ZodObject`-only.
  */
 export type ToolInputSchema =
-  | ZodDiscriminatedUnion<readonly ZodObject<ZodRawShape>[]>
-  | ZodObject<ZodRawShape>;
+  ZodDiscriminatedUnion<readonly ZodObject<ZodRawShape>[]> | ZodObject<ZodRawShape>;
 
 /**
  * Represents the complete, self-contained definition of an MCP tool.

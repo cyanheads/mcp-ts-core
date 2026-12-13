@@ -38,13 +38,7 @@ export class SafeHtml {
 
 /** Interpolable types accepted by the `html` tag. */
 export type HtmlInterpolation =
-  | SafeHtml
-  | string
-  | number
-  | boolean
-  | null
-  | undefined
-  | HtmlInterpolation[];
+  SafeHtml | string | number | boolean | null | undefined | HtmlInterpolation[];
 
 const ENTITY_MAP: Record<string, string> = {
   '&': '&amp;',
