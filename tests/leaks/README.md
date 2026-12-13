@@ -17,7 +17,7 @@ resources fail. The observer never inherits Vitest's broad resource-type ignores
 Node's default DNS resolver, the internal Web Streams promise, and DuckDB's native
 reference reaper live for the module's lifetime. Their import-time allocation IDs are inventoried
 separately. Only those declared owners qualify; later allocations from their
-callbacks remain operations. A separate child loads both modules, runs and closes
+callbacks remain operations. A separate child loads those modules, runs and closes
 five real DuckDB database/connection/query cycles, and must exit naturally. A
 missing owner report, unexpected startup resource, or shutdown timeout fails.
 A custom Vitest fork pool also disconnects its IPC channel after teardown and

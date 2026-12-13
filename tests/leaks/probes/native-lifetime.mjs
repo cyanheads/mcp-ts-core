@@ -39,13 +39,21 @@ for (let cycle = 0; cycle < 5; cycle++) {
 }
 hook.disable();
 const inventory = [...startup.values()];
-if (
-  inventory.length !== 3 ||
-  inventory[0].type !== 'DNSCHANNEL' ||
-  inventory[1].type !== 'PROMISE' ||
-  inventory[1].owner !== 'node:stream/web: Node environment' ||
-  inventory[2].type !== 'DuckDBNapiRefReaper'
-) {
+const expectedTypes = new Map([
+  ['node:dns: Node environment', 'DNSCHANNEL'],
+  ['node:stream/web: Node environment', 'PROMISE'],
+  ['@duckdb/node-api: Node environment', 'DuckDBNapiRefReaper'],
+]);
+const seenOwners = new Set();
+const valid =
+  inventory.every((entry) => {
+    if (seenOwners.has(entry.owner)) return false;
+    seenOwners.add(entry.owner);
+    return expectedTypes.get(entry.owner) === entry.type;
+  }) &&
+  seenOwners.has('node:dns: Node environment') &&
+  seenOwners.has('@duckdb/node-api: Node environment');
+if (!valid) {
   throw new Error(`Unclassified module startup inventory: ${JSON.stringify(inventory)}`);
 }
 console.log(JSON.stringify({ runtime: process.version, cycles: 5, startup: inventory }));

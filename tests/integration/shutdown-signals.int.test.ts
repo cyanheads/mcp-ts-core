@@ -101,7 +101,7 @@ describe('signal shutdown on a real process', () => {
     });
 
     const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((settle) => {
-      child.once('exit', (code, signal) => settle({ code, signal }));
+      child.once('close', (code, signal) => settle({ code, signal }));
     });
 
     const waitFor = (text: string, timeoutMs: number) =>
