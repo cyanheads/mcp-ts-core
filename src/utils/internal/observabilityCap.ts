@@ -63,8 +63,10 @@ function isHighSurrogate(unit: number): boolean {
  * A request's JSON-RPC id as log records carry it: `jsonRpcId` holds a number
  * or `null` as sent, and a string cut to its first
  * {@link OBSERVABILITY_MAX_STRING_LENGTH} characters, with `jsonRpcIdLength`
- * holding the uncut length when the cut removed something. Log fields only —
- * the id is never a span or metric attribute, and the response `id` stays whole.
+ * holding the uncut length when the cut removed something. Log fields only on
+ * framework telemetry — no framework span or metric attribute carries it (MCP
+ * SDK request spans carry `jsonrpc.request.id`, bounded by `sdkSpanProcessor`)
+ * — and the response `id` stays whole.
  */
 export function jsonRpcIdLogFields(id: string | number | null): {
   jsonRpcId: string | number | null;
