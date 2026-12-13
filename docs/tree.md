@@ -1,6 +1,6 @@
 # mcp-ts-core - Directory Structure
 
-Generated on: 2026-12-03 00:21:16
+Generated on: 2026-12-13 14:03:29
 
 ```text
 mcp-ts-core/
@@ -420,6 +420,7 @@ mcp-ts-core/
 │   │   ├── notifications.ts
 │   │   ├── outputContract.ts
 │   │   ├── protocolError.ts
+│   │   ├── sdkLogger.ts
 │   │   ├── server.ts
 │   │   ├── skills.ts
 │   │   └── types.ts
@@ -572,6 +573,7 @@ mcp-ts-core/
 │   │   │   ├── attributes.ts
 │   │   │   ├── instrumentation.ts
 │   │   │   ├── metrics.ts
+│   │   │   ├── sdkSpanProcessor.ts
 │   │   │   └── trace.ts
 │   │   ├── types/
 │   │   │   ├── guards.ts
@@ -633,6 +635,7 @@ mcp-ts-core/
 │   ├── _bunfig.toml
 │   ├── _tsconfig.build.json
 │   ├── _tsconfig.json
+│   ├── _tsconfig.scripts.json
 │   ├── .env.example
 │   ├── AGENTS.md
 │   ├── biome.template.json
@@ -1165,6 +1168,7 @@ mcp-ts-core/
 │   │       │   ├── attributes.test.ts
 │   │       │   ├── instrumentation.lifecycle.test.ts
 │   │       │   ├── metrics.test.ts
+│   │       │   ├── sdkSpanProcessor.test.ts
 │   │       │   └── trace.test.ts
 │   │       └── types/
 │   │           └── guards.test.ts
