@@ -1,6 +1,6 @@
 # mcp-ts-core - Directory Structure
 
-Generated on: 2026-12-13 14:03:29
+Generated on: 2026-12-25 16:09:24
 
 ```text
 mcp-ts-core/
@@ -266,7 +266,6 @@ mcp-ts-core/
 │   ├── clean-mcpb.ts
 │   ├── clean.ts
 │   ├── devcheck.ts
-│   ├── devdocs.ts
 │   ├── fetch-openapi-spec.ts
 │   ├── install-otel.ts
 │   ├── lint-mcp.ts
@@ -520,6 +519,7 @@ mcp-ts-core/
 │   │   │   └── treeFormatter.ts
 │   │   ├── internal/
 │   │   │   ├── error-handler/
+│   │   │   │   ├── defaultRecovery.ts
 │   │   │   │   ├── errorHandler.ts
 │   │   │   │   ├── helpers.ts
 │   │   │   │   ├── mappings.ts
@@ -544,7 +544,9 @@ mcp-ts-core/
 │   │   │   ├── httpError.ts
 │   │   │   ├── pacer.ts
 │   │   │   ├── responseBody.ts
-│   │   │   └── retry.ts
+│   │   │   ├── retry.ts
+│   │   │   ├── retryAfter.ts
+│   │   │   └── upstreamRecovery.ts
 │   │   ├── overflow/
 │   │   │   └── outlineOnOverflow.ts
 │   │   ├── pagination/
@@ -570,6 +572,7 @@ mcp-ts-core/
 │   │   │   ├── sanitization.ts
 │   │   │   └── sensitiveFields.ts
 │   │   ├── telemetry/
+│   │   │   ├── apiCopyCheck.ts
 │   │   │   ├── attributes.ts
 │   │   │   ├── instrumentation.ts
 │   │   │   ├── metrics.ts
@@ -989,7 +992,6 @@ mcp-ts-core/
 │   │   │   ├── devcheck-packaging-gate.test.ts
 │   │   │   ├── devcheck-warning-rendering.test.ts
 │   │   │   ├── devcheck-worker-tsconfig.test.ts
-│   │   │   ├── devdocs.test.ts
 │   │   │   ├── husky-pre-commit.test.ts
 │   │   │   ├── install-otel.test.ts
 │   │   │   ├── lint-mcp.test.ts
@@ -1100,6 +1102,7 @@ mcp-ts-core/
 │   │       │   └── treeFormatter.test.ts
 │   │       ├── internal/
 │   │       │   ├── error-handler/
+│   │       │   │   ├── defaultRecovery.test.ts
 │   │       │   │   ├── errorHandler.test.ts
 │   │       │   │   ├── errorHandler.writtenRecords.test.ts
 │   │       │   │   ├── formatZodErrorMessage.wire.test.ts
@@ -1132,7 +1135,9 @@ mcp-ts-core/
 │   │       │   ├── httpError.test.ts
 │   │       │   ├── pacer.test.ts
 │   │       │   ├── responseBody.test.ts
-│   │       │   └── retry.test.ts
+│   │       │   ├── retry.test.ts
+│   │       │   ├── retryAfter.test.ts
+│   │       │   └── upstreamRecovery.test.ts
 │   │       ├── overflow/
 │   │       │   └── outlineOnOverflow.test.ts
 │   │       ├── pagination/
@@ -1165,6 +1170,7 @@ mcp-ts-core/
 │   │       │   ├── sanitization.test.ts
 │   │       │   └── sensitiveFields.test.ts
 │   │       ├── telemetry/
+│   │       │   ├── apiCopyCheck.test.ts
 │   │       │   ├── attributes.test.ts
 │   │       │   ├── instrumentation.lifecycle.test.ts
 │   │       │   ├── metrics.test.ts
@@ -1209,7 +1215,6 @@ mcp-ts-core/
 ├── LICENSE
 ├── package.json
 ├── README.md
-├── repomix.config.json
 ├── server.json
 ├── tsconfig.json
 ├── tsdoc.json
