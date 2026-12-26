@@ -1511,6 +1511,42 @@ describe('canvas · SQL gate refuses reads only the engine or the plan walk can 
     },
   );
 
+  it.each([
+    ['histogram over pg_am', "SELECT * FROM histogram('pg_am', amname)", 'pg_am'],
+    [
+      'histogram_values with named source over pg_tablespace',
+      "SELECT * FROM histogram_values(col_name := spcname, source := 'pg_tablespace')",
+      'pg_tablespace',
+    ],
+    [
+      'histogram over duckdb_tables under WHERE false',
+      "SELECT * FROM histogram('duckdb_tables', table_name) WHERE false",
+      'duckdb_tables',
+    ],
+    [
+      'histogram over pg_am inside a query() literal',
+      `SELECT * FROM query('SELECT * FROM histogram(''pg_am'', amname)')`,
+      'pg_am',
+    ],
+    [
+      'histogram over pg_am with an unknown column',
+      "SELECT * FROM histogram('pg_am', nonexistent_col)",
+      'pg_am',
+    ],
+  ])('refuses %s under denySystemCatalogs (#958)', async (_label, sql, catalog) => {
+    const err = await refusalOf(() => instance.query(sql, { denySystemCatalogs: true }));
+    expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(err.data?.reason).toBe('system_catalog_access');
+    expect(err.data?.catalog).toBe(catalog);
+  });
+
+  it('allows histogram over a staged table under denySystemCatalogs (#958)', async () => {
+    const result = await instance.query("SELECT * FROM histogram('t', x)", {
+      denySystemCatalogs: true,
+    });
+    expect(result.rows.length).toBeGreaterThan(0);
+  });
+
   it('runs up to four nested query() literals', async () => {
     expect((await instance.query(nestedQuery(4))).rows).toEqual([{ x: '1' }]);
   });

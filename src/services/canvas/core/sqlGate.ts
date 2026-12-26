@@ -695,32 +695,38 @@ export function assertNoDeniedParsedFunctions(parseTree: unknown): string[] {
  */
 const TABLE_SOURCE_MACROS: ReadonlySet<string> = new Set(['histogram', 'histogram_values']);
 
+/** The `TABLE_FUNCTION` call node when `node` invokes a {@link TABLE_SOURCE_MACROS} macro. */
+function tableSourceMacroCall(
+  node: Record<string, unknown>,
+): { call: CallArguments; fn: string } | undefined {
+  if (
+    node.type !== 'TABLE_FUNCTION' ||
+    node.function === null ||
+    typeof node.function !== 'object'
+  ) {
+    return;
+  }
+  const call = node.function as CallArguments & { function_name?: unknown };
+  if (typeof call.function_name !== 'string') return;
+  const fn = call.function_name.toLowerCase();
+  return TABLE_SOURCE_MACROS.has(fn) ? { call, fn } : undefined;
+}
+
 /**
  * The first denied name a depth-first walk of `node` reaches, called or bare,
  * collecting into `literals` the SQL of each `query` call it admits.
  */
 function findDeniedCall(node: unknown, literals: string[]): DeniedReference | undefined {
   if (node === null || typeof node !== 'object') return;
+  const macro = tableSourceMacroCall(node as Record<string, unknown>);
+  if (macro !== undefined && macroSourceParts(macroSourceArg(macro.call)) === undefined) {
+    return { fn: macro.fn, form: 'call' };
+  }
   const call = node as CallArguments & {
     class?: unknown;
     column_names?: unknown;
-    function?: unknown;
     function_name?: unknown;
-    type?: unknown;
   };
-  if (
-    call.type === 'TABLE_FUNCTION' &&
-    call.function !== null &&
-    typeof call.function === 'object'
-  ) {
-    const fnCall = call.function as CallArguments & { function_name?: unknown };
-    if (typeof fnCall.function_name === 'string') {
-      const fn = fnCall.function_name.toLowerCase();
-      if (TABLE_SOURCE_MACROS.has(fn) && macroSourceParts(macroSourceArg(fnCall)) === undefined) {
-        return { fn, form: 'call' };
-      }
-    }
-  }
   if (typeof call.function_name === 'string') {
     const fn = call.function_name.toLowerCase();
     const literal = fn === 'query' ? soleStringLiteral(call) : undefined;
@@ -943,17 +949,12 @@ export function findFileReference(parseTree: unknown, skip?: string): string | u
     const hit = fileReferenceName(qualifiers, ref.table_name, skip);
     if (hit !== undefined) return hit;
   }
-  if (ref.type === 'TABLE_FUNCTION' && ref.function !== null && typeof ref.function === 'object') {
-    const fnCall = ref.function as CallArguments & { function_name?: unknown };
-    if (
-      typeof fnCall.function_name === 'string' &&
-      TABLE_SOURCE_MACROS.has(fnCall.function_name.toLowerCase())
-    ) {
-      const parts = macroSourceParts(macroSourceArg(fnCall));
-      if (parts !== undefined) {
-        const hit = fileReferenceName(parts.qualifiers, parts.table, skip);
-        if (hit !== undefined) return hit;
-      }
+  const macro = tableSourceMacroCall(parseTree as Record<string, unknown>);
+  if (macro !== undefined) {
+    const parts = macroSourceParts(macroSourceArg(macro.call));
+    if (parts !== undefined) {
+      const hit = fileReferenceName(parts.qualifiers, parts.table, skip);
+      if (hit !== undefined) return hit;
     }
   }
   for (const value of Object.values(parseTree)) {
@@ -961,6 +962,29 @@ export function findFileReference(parseTree: unknown, skip?: string): string | u
     if (found !== undefined) return found;
   }
   return;
+}
+
+/**
+ * Optional layer-4 companion to {@link assertNoSystemCatalogs}: reject any
+ * {@link TABLE_SOURCE_MACROS} (`histogram()`, `histogram_values()`) call in
+ * `parseTree` whose `source` argument names a system catalog or internal
+ * metadata view (e.g. `histogram('pg_am', amname)` or
+ * `histogram('duckdb_tables', table_name) WHERE false`). Layer 0 strips string
+ * literals before scanning, so a string-literal `source` passes layer 0 and
+ * reaches `query_table()` inside the macro.
+ */
+export function assertNoMacroSystemCatalogs(parseTree: unknown): void {
+  if (parseTree === null || typeof parseTree !== 'object') return;
+  const macro = tableSourceMacroCall(parseTree as Record<string, unknown>);
+  if (macro !== undefined) {
+    const parts = macroSourceParts(macroSourceArg(macro.call));
+    if (parts !== undefined) {
+      assertNoSystemCatalogs([...parts.qualifiers, parts.table].join('.'));
+    }
+  }
+  for (const value of Object.values(parseTree)) {
+    assertNoMacroSystemCatalogs(value);
+  }
 }
 
 /**

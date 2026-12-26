@@ -14,6 +14,7 @@ import {
   ALLOWED_STATEMENT_TYPES,
   assertNoDeniedFunctions,
   assertNoDeniedParsedFunctions,
+  assertNoMacroSystemCatalogs,
   assertNoPivot,
   assertNoSystemCatalogs,
   assertPlanReadOnly,
@@ -1070,6 +1071,48 @@ describe('sqlGate · findFileReference', () => {
     expect(findFileReference(tree, 'a.b')).toBe('srv.f.csv');
     expect(findFileReference(tree, 'srv.f.csv')).toBe('a.b');
     expect(findFileReference(tree, 'b')).toBe('a.b');
+  });
+});
+
+describe('sqlGate · assertNoMacroSystemCatalogs', () => {
+  const macroFrom = (fn: 'histogram' | 'histogram_values', ...children: unknown[]) => ({
+    type: 'TABLE_FUNCTION',
+    function: call(fn, ...children),
+  });
+
+  it.each([
+    [
+      'histogram positional string literal',
+      macroFrom('histogram', constant('pg_am'), columnRef('amname')),
+      'pg_am',
+    ],
+    [
+      'histogram_values named source',
+      macroFrom('histogram_values', columnRef('spcname'), {
+        ...constant('pg_tablespace'),
+        alias: 'source',
+      }),
+      'pg_tablespace',
+    ],
+    [
+      'histogram over duckdb_tables',
+      macroFrom('histogram', constant('DUCKDB_TABLES'), columnRef('table_name')),
+      'duckdb_tables',
+    ],
+  ])('rejects %s as system_catalog_access', (_label, from, catalog) => {
+    const err = gateRejection(() => assertNoMacroSystemCatalogs(parseTree(selectNode([], from))));
+    expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(err.data?.reason).toBe('system_catalog_access');
+    expect(err.data?.catalog).toBe(catalog);
+  });
+
+  it('passes a staged table source and tolerates non-object input', () => {
+    const tree = parseTree(
+      selectNode([], macroFrom('histogram', constant('sales'), columnRef('x'))),
+    );
+    expect(() => assertNoMacroSystemCatalogs(tree)).not.toThrow();
+    expect(() => assertNoMacroSystemCatalogs(null)).not.toThrow();
+    expect(() => assertNoMacroSystemCatalogs('not-a-tree')).not.toThrow();
   });
 });
 

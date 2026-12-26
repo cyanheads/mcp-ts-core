@@ -38,6 +38,7 @@ import { sniffSchema } from '../../core/schemaSniffer.js';
 import {
   assertNoDeniedFunctions,
   assertNoDeniedParsedFunctions,
+  assertNoMacroSystemCatalogs,
   assertNoPivot,
   assertNoSystemCatalogs,
   assertPlanReadOnly,
@@ -1332,7 +1333,7 @@ export class DuckdbProvider implements IDataCanvasProvider {
     // string, and a file named as a table while binding, so none of them need
     // leave a plan node; they are refused in its own parse of the statement.
     // query() over a plain string literal is admitted here, its SQL gated below.
-    for (const literal of this.parsedLiterals(tree, record)) {
+    for (const literal of this.parsedLiterals(tree, record, undefined, options)) {
       assertQueryNesting(depth + 1);
       await this.assertStatementGated(record, literal, duck, options, depth + 1);
     }
@@ -1400,7 +1401,7 @@ export class DuckdbProvider implements IDataCanvasProvider {
     depth: number,
     skip: string | undefined,
   ): Promise<void> {
-    for (const literal of this.parsedLiterals(tree, record, skip)) {
+    for (const literal of this.parsedLiterals(tree, record, skip, options)) {
       assertQueryNesting(depth + 1);
       assertTextGated(literal, options);
       const literalTree = await this.parseTree(record.controlConnection, literal);
@@ -1411,14 +1412,22 @@ export class DuckdbProvider implements IDataCanvasProvider {
   }
 
   /**
-   * Layer 4 over `tree`: refuses a denied call and a table reference that
-   * names a file, passing over references named `skip`; returns the SQL of
-   * each admitted `query()` literal, in walk order, for the caller to gate.
+   * Layer 4 over `tree`: refuses a denied call, a table reference that names a
+   * file (passing over references named `skip`), and — under
+   * `denySystemCatalogs` — a table-macro `source` naming a system catalog;
+   * returns the SQL of each admitted `query()` literal, in walk order, for the
+   * caller to gate.
    */
-  private parsedLiterals(tree: unknown, record: CanvasRecord, skip?: string): string[] {
+  private parsedLiterals(
+    tree: unknown,
+    record: CanvasRecord,
+    skip?: string,
+    options?: { denySystemCatalogs?: boolean },
+  ): string[] {
     const literals = assertNoDeniedParsedFunctions(tree);
     const file = findFileReference(tree, skip);
     if (file !== undefined) throw this.fileReferenceRejection(file, record);
+    if (options?.denySystemCatalogs) assertNoMacroSystemCatalogs(tree);
     return literals;
   }
 
