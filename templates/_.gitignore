@@ -70,7 +70,6 @@ worker-configuration.d.ts
 # APPLICATION SPECIFIC
 # =============================================================================
 .storage/
-repomix-output*
 /data/
 docs/api/
 .mcp.json
