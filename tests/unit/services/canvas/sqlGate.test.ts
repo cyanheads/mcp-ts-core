@@ -585,6 +585,8 @@ describe('sqlGate · assertNoDeniedParsedFunctions', () => {
       'destroy_external_resource',
       'in_search_path',
       'index_key',
+      'json_execute_serialized_sql',
+      'json_serialize_plan',
       'query',
       'query_table',
       'register_external_resource',

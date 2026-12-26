@@ -17,6 +17,7 @@ import {
   rateLimited,
   validationError,
 } from '@/types-global/errors.js';
+import { defaultRecovery } from '@/utils/internal/error-handler/defaultRecovery.js';
 import { CANVAS_CAPACITY_EXHAUSTED_REASON } from '@/utils/internal/error-handler/mappings.js';
 import { logger } from '@/utils/internal/logger.js';
 import {
@@ -489,9 +490,10 @@ export class CanvasRegistry {
    * table (`CanvasInstance.clear`) leaves the canvas registered and frees no
    * slot — only {@link DataCanvas.drop} destroying the canvas does — and the
    * framework cannot tell which of the two a server's drop tool performs. A
-   * server whose drop tool calls `DataCanvas.drop` can catch this reason where
-   * it mints and re-raise it with a hint naming that tool. The cap is reached
-   * only on the mint path, when `canvas_id` was omitted.
+   * server whose drop tool calls `DataCanvas.drop` declares this reason in the
+   * minting tool's `errors[]` with a `recovery` naming that tool, which
+   * replaces this one. The cap is reached only on the mint path, when
+   * `canvas_id` was omitted.
    */
   private enforceTenantCap(tenantId: string): void {
     const count = this.byTenant.get(tenantId)?.size ?? 0;
@@ -504,9 +506,9 @@ export class CanvasRegistry {
           tenantId,
           activeCount: count,
           cap: this.options.maxCanvasesPerTenant,
-          recovery: {
-            hint: 'Pass a canvas_id you already hold instead of omitting it to create another, or retry once idle canvases pass their TTL.',
-          },
+          ...defaultRecovery(
+            'Pass a canvas_id you already hold instead of omitting it to create another, or retry once idle canvases pass their TTL.',
+          ),
         },
       );
     }
@@ -558,11 +560,12 @@ export class CanvasRegistry {
 
 /**
  * Structured `NotFound` for a missing or expired canvas. Carries
- * `reason: 'canvas_not_found'` plus a default `recovery.hint` so consumer
- * tools that declare a `canvas_not_found` error contract surface the reason
- * and recovery on the wire — the throw happens inside the framework, before
+ * `reason: 'canvas_not_found'` plus a default `recovery.hint`, so every tool
+ * surfaces both on the wire — the throw happens inside the framework, before
  * handler code runs, so this is where the fields originate; the DuckDB
- * provider's own guard reuses it (#261).
+ * provider's own guard reuses it (#261). A tool that declares the reason in
+ * `errors[]` reports its own `recovery` in the default's place (#637): only the
+ * server knows whether staging again is the right move for that tool.
  * The hint deliberately avoids suggesting omission of `canvas_id`: omission
  * mints a fresh, empty canvas — rarely what a describe/query-style tool wants
  * with a stale id — and a tool that requires the parameter would reject the
@@ -572,9 +575,9 @@ export function canvasNotFound(canvasId: string): McpError {
   return notFound('Canvas not found or expired.', {
     reason: 'canvas_not_found',
     canvasId,
-    recovery: {
-      hint: 'Re-run the tool that produced this canvas_id to stage fresh data, or verify the id was copied correctly.',
-    },
+    ...defaultRecovery(
+      'Re-run the tool that produced this canvas_id to stage fresh data, or verify the id was copied correctly.',
+    ),
   });
 }
 
@@ -598,9 +601,9 @@ export function assertCanvasIdShape(canvasId: string): void {
   throw validationError('Canvas id is malformed.', {
     reason: 'canvas_id_malformed',
     canvasId,
-    recovery: {
-      hint: 'Send the canvas_id exactly as an earlier response returned it — 10 characters of letters, digits, hyphens, and underscores.',
-    },
+    ...defaultRecovery(
+      'Send the canvas_id exactly as an earlier response returned it — 10 characters of letters, digits, hyphens, and underscores.',
+    ),
   });
 }
 

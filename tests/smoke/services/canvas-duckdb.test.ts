@@ -966,6 +966,104 @@ describe('canvas · DuckDB round trip', () => {
     expect(data.binderMessage).toContain('nonexistent_col');
   });
 
+  describe('a type mismatch in the SQL (#956)', () => {
+    const CAST_HINT =
+      'Cast the value to the type the operation takes: TRY_CAST(column AS DOUBLE) for numbers in a text column, TRY_CAST(column AS DATE) for dates, CAST(x AS VARCHAR) for text. If the message names a function, also check how many arguments it takes.';
+    let people: CanvasInstance;
+
+    beforeAll(async () => {
+      people = await canvas.acquire(undefined, ctx);
+      await people.registerTable('people', [
+        { id: 1, age: '61', born: '1965-02-03' },
+        { id: 2, age: 'n/a', born: '' },
+      ]);
+    });
+
+    it.each([
+      [
+        'a comparison',
+        'SELECT * FROM people WHERE age > 60',
+        /^Canvas query failed to prepare: Binder Error: Cannot compare values of type VARCHAR and type INTEGER_LITERAL - an explicit cast is required$/,
+      ],
+      [
+        'an aggregate',
+        'SELECT avg(age) FROM people',
+        /^Canvas query failed to prepare: Binder Error: No function matches the given name and argument types 'avg\(VARCHAR\)'\. You might need to add explicit type casts\.$/,
+      ],
+      [
+        'an operator with a signature per type',
+        'SELECT age + 1 FROM people',
+        /^Canvas query failed to prepare: Binder Error: No function matches the given name and argument types '\+\(VARCHAR, INTEGER_LITERAL\)'\. You might need to add explicit type casts\.$/,
+      ],
+      [
+        'a text function over a number',
+        'SELECT upper(1.5) FROM people',
+        /^Canvas query failed to prepare: Binder Error: No function matches .+ You might need to add explicit type casts\.$/,
+      ],
+    ])(
+      '%s asks for the cast in one line, with the engine text in binderMessage',
+      async (_label, sql, message) => {
+        const error = await people.query(sql).then(
+          () => expect.unreachable('the query was accepted'),
+          (err: unknown) => err as McpError,
+        );
+        expect(error.code).toBe(-32007);
+        expect(error.message).toMatch(message);
+        expect(error.data).toMatchObject({
+          reason: 'invalid_sql',
+          recovery: { hint: CAST_HINT },
+        });
+        expect(error.data?.binderMessage).toContain(`LINE 1: ${sql}`);
+      },
+    );
+
+    it('answers with the casts the hint names', async () => {
+      const result = await people.query(
+        'SELECT avg(TRY_CAST(age AS DOUBLE)) AS mean, min(year(TRY_CAST(born AS DATE)))::INTEGER AS born, upper(CAST(1.5 AS VARCHAR)) AS t FROM people',
+      );
+      expect(result.rows).toEqual([{ mean: 61, born: 1965, t: '1.5' }]);
+    });
+
+    it('keeps the suggested columns of a mistyped one, without the pointer line', async () => {
+      const error = await people.query('SELECT agee FROM people').then(
+        () => expect.unreachable('the query was accepted'),
+        (err: unknown) => err as McpError,
+      );
+      expect(error.message).toMatch(/Referenced column "agee" not found.*\n.*"age"/);
+      expect(error.message).not.toContain('LINE 1');
+      expect(error.data?.binderMessage).toContain('LINE 1: SELECT agee FROM people');
+    });
+  });
+
+  describe('a projection that repeats a name (#915)', () => {
+    it('names the keys the rows carry, in projection order', async () => {
+      const instance = await canvas.acquire(undefined, ctx);
+      const result = await instance.query('SELECT 1 AS a, 2 AS b, 3 AS a, 4 AS a');
+      expect(result.columns).toEqual(['a', 'b', 'a:1', 'a:2']);
+      expect(result.rows).toEqual([{ a: 1, b: 2, 'a:1': 3, 'a:2': 4 }]);
+    });
+
+    it('names them for a join that selects both keys, and when no row comes back', async () => {
+      const instance = await canvas.acquire(undefined, ctx);
+      const join = 'SELECT x.id, y.id FROM range(2) x(id) JOIN range(2) y(id) ON x.id = y.id';
+      const matched = await instance.query(`${join} ORDER BY 1`);
+      expect(matched.columns).toEqual(['id', 'id:1']);
+      expect(matched.rows[1]).toEqual({ id: '1', 'id:1': '1' });
+      expect((await instance.query(`${join} WHERE false`)).columns).toEqual(['id', 'id:1']);
+    });
+
+    it('keeps the names DuckDB gives the staged table with registerAs', async () => {
+      const instance = await canvas.acquire(undefined, ctx);
+      const result = await instance.query('SELECT 1 AS a, 2 AS b, 3 AS a', {
+        registerAs: 'repeated',
+      });
+      expect(result.columns).toHaveLength(3);
+      expect(result.columns).toEqual(Object.keys(result.rows[0] ?? {}));
+      const [staged] = await instance.describe({ tableName: 'repeated' });
+      expect(result.columns).toEqual(staged?.columns.map((column) => column.name));
+    });
+  });
+
   // Issue #236 — a genuine non-SELECT statement (prepares, but types as INSERT)
   // still classifies as non_select_statement; the invalid_sql path must not
   // leak onto statements that are simply the wrong shape.
@@ -3453,20 +3551,117 @@ describe('canvas · export out of memory (#826)', () => {
     expectOutOfMemory(error, 'json', JSON_HINT);
   }, 60_000);
 
-  // query() and registerAs are not exports: no reason, only DuckDB's SET advice cut.
   it.each([
     ['query()', {}],
     ['registerAs', { registerAs: 'listed', preview: 0 }],
   ])(
-    'keeps %s out of memory a DatabaseError with no reason',
+    'refuses %s out of memory with steps the caller can take, and the canvas stays usable (#931)',
     async (_label, options) => {
       const error = await rejectionOf(wide.query('SELECT list(pad) AS l FROM t', options));
       expect(error.code).toBe(JsonRpcErrorCode.DatabaseError);
-      expect(error.data?.reason).toBeUndefined();
+      expect(error.data).toEqual({
+        reason: 'query_out_of_memory',
+        recovery: {
+          hint: 'Filter rows before unnesting or aggregating, select fewer or narrower columns, or aggregate in stages. Queries running at once share the canvas memory, so a small query may only need a retry. If it still does not fit, ask the operator to raise CANVAS_DEFAULT_MEMORY_LIMIT_MB.',
+        },
+      });
       expect(error.message).toMatch(/^Out of Memory Error: [^\n]+$/);
+
+      expect((await wide.describe()).map((table) => table.name)).toEqual(['t']);
+      const narrowed = await wide.query(
+        'SELECT len(list(pad)) AS n FROM (SELECT pad FROM t WHERE i < 10)',
+      );
+      expect(narrowed.rows).toEqual([{ n: '10' }]);
     },
     60_000,
   );
+
+  /** What the engine reports, whole, for a step that found the canvas's memory taken — measured from v2.0.1. */
+  const NO_MEMORY = 'failed to allocate data of size 8.0 KiB (61.1 MiB/61.0 MiB used)';
+  const SET_ADVICE = '\n\nPossible solutions:\n* Reducing the number of threads (SET threads=X)';
+  const engineError = () => new Error(`Out of Memory Error: ${NO_MEMORY}${SET_ADVICE}`);
+
+  /** Fails, as `fail` does, each statement the canvas's own connection reads whose SQL holds `text`. */
+  function failReads(text: string, fail: () => Promise<unknown>) {
+    const original = DuckDBConnection.prototype.runAndReadAll;
+    return vi.spyOn(DuckDBConnection.prototype, 'runAndReadAll').mockImplementation(function (
+      this: DuckDBConnection,
+      ...args
+    ) {
+      return args[0].includes(text)
+        ? (fail() as ReturnType<typeof original>)
+        : original.apply(this, args);
+    });
+  }
+
+  /** Fails the preparation of every statement extracted. */
+  function failPrepare() {
+    const original = DuckDBConnection.prototype.extractStatements;
+    return vi
+      .spyOn(DuckDBConnection.prototype, 'extractStatements')
+      .mockImplementation(async function (this: DuckDBConnection, sql: string) {
+        const extracted = await original.call(this, sql);
+        vi.spyOn(extracted, 'prepare').mockRejectedValue(engineError());
+        return extracted;
+      });
+  }
+
+  /** The steps of the read-only check that reach the engine, each failing for want of memory. */
+  const GATE_STEPS = [
+    [
+      'serialized, by throwing',
+      () => failReads('json_serialize_sql', async () => Promise.reject(engineError())),
+    ],
+    [
+      'serialized, in the JSON it returns',
+      () =>
+        failReads('json_serialize_sql', async () => ({
+          getRowObjectsJson: () => [
+            {
+              tree: JSON.stringify({
+                error: true,
+                error_type: 'out of memory',
+                error_message: `${NO_MEMORY}${SET_ADVICE}`,
+              }),
+            },
+          ],
+        })),
+    ],
+    ['prepared', failPrepare],
+    ['explained', () => failReads('EXPLAIN', async () => Promise.reject(engineError()))],
+  ] as const;
+
+  it.each(
+    GATE_STEPS.flatMap(([step, fail]) => [
+      ['query()', step, fail, () => narrow.query('SELECT i FROM t')] as const,
+      ['registerView()', step, fail, () => narrow.registerView('v', 'SELECT i FROM t')] as const,
+    ]),
+  )(
+    'refuses %s out of memory while its SQL is %s, never as a fault of the SQL (#931)',
+    async (_label, _step, fail, run) => {
+      const spy = fail();
+      try {
+        const error = await rejectionOf(run());
+        expect(error.code).toBe(JsonRpcErrorCode.DatabaseError);
+        expect(error.data?.reason).toBe('query_out_of_memory');
+        expect(error.message).toBe(`Out of Memory Error: ${NO_MEMORY}`);
+      } finally {
+        spy.mockRestore();
+      }
+      expect((await narrow.query('SELECT count(*) AS n FROM t')).rows).toEqual([{ n: '2000' }]);
+    },
+  );
+
+  it('refuses a view whose name lookup runs out of memory the same way (#931)', async () => {
+    const spy = failReads('duckdb_views()', async () => Promise.reject(engineError()));
+    try {
+      const error = await rejectionOf(narrow.registerView('v', 'SELECT i FROM t'));
+      expect(error.data?.reason).toBe('query_out_of_memory');
+      expect(error.message).toBe(`Out of Memory Error: ${NO_MEMORY}`);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 
   it('gives a registration that runs out of memory no reason', async () => {
     const error = await narrow.registerTable('huge', [{ s: 'x'.repeat(72_000_000) }]).then(

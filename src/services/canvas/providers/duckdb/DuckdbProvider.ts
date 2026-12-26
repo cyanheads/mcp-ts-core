@@ -23,6 +23,7 @@ import {
   timeout,
   validationError,
 } from '@/types-global/errors.js';
+import { defaultRecovery } from '@/utils/internal/error-handler/defaultRecovery.js';
 import { lazyImport } from '@/utils/internal/lazyImport.js';
 import { logger } from '@/utils/internal/logger.js';
 import {
@@ -76,7 +77,10 @@ import {
   isDropOverView,
   isViewOverTable,
   missingTableError,
+  missingTableName,
+  prepareFailureMessage,
   prepareFailureRecovery,
+  queryOutOfMemory,
   redactPaths,
   registerAsClash,
   SQL_READ_ONLY_RECOVERY,
@@ -618,7 +622,7 @@ export class DuckdbProvider implements IDataCanvasProvider {
             preview,
           );
           rowsToReturn = reader.getRowObjectsJson() as Record<string, unknown>[];
-          columns = reader.columnNames();
+          columns = reader.deduplicatedColumnNames();
           totalRowCount = await this.countRows(conn, options.registerAs);
           // truncated is false on the registerAs path — rowCount is exact.
         } else {
@@ -626,7 +630,7 @@ export class DuckdbProvider implements IDataCanvasProvider {
           // most rowLimit+1 rows without materializing the full result in JS.
           const reader = await conn.streamAndReadUntil(sql, rowLimit + 1);
           const fetched = reader.getRowObjectsJson() as Record<string, unknown>[];
-          columns = reader.columnNames();
+          columns = reader.deduplicatedColumnNames();
           if (fetched.length > rowLimit) {
             // More rows exist beyond the cap.
             rowsToReturn = fetched.slice(0, rowLimit);
@@ -656,7 +660,7 @@ export class DuckdbProvider implements IDataCanvasProvider {
           .run(`DROP TABLE IF EXISTS ${ownTableName(record, registeredAs)}`)
           .catch(() => {});
       }
-      throw err;
+      throw queryOutOfMemory(err);
     }
   }
 
@@ -786,27 +790,26 @@ export class DuckdbProvider implements IDataCanvasProvider {
     // later when the view is referenced.
     await this.assertReadOnlySql(record, selectSql, duck, options);
 
-    // Block view-on-table-name collisions explicitly so the failure carries a
-    // structured `reason` rather than a raw DuckDB catalog message.
-    const existing = await this.lookupKind(record.controlConnection, name);
-    if (existing === 'table') throw viewTableClash(name);
-
-    // The last point an abort is honored: the definition is catalog-only DDL
-    // on the shared control connection, which is not interrupted on one call's
-    // behalf, and `OR REPLACE` cannot be undone once it commits.
-    throwIfCancelled(options?.signal, VIEW_CANCELLED);
     try {
+      // Block view-on-table-name collisions explicitly so the failure carries a
+      // structured `reason` rather than a raw DuckDB catalog message.
+      const existing = await this.lookupKind(record.controlConnection, name);
+      if (existing === 'table') throw viewTableClash(name);
+
+      // The last point an abort is honored: the definition is catalog-only DDL
+      // on the shared control connection, which is not interrupted on one call's
+      // behalf, and `OR REPLACE` cannot be undone once it commits.
+      throwIfCancelled(options?.signal, VIEW_CANCELLED);
       await record.controlConnection.run(
         `CREATE OR REPLACE VIEW ${quoteIdentifier(name)} AS ${selectSql}`,
       );
+      return { viewName: name, columns: await this.columnNames(record.controlConnection, name) };
     } catch (err) {
       // A table the check above did not see: staged since, or staged in another
       // letter case, which the check reads exactly and the engine does not.
       if (isViewOverTable(err)) throw viewTableClash(name, err);
-      throw this.classify(err, record);
+      throw queryOutOfMemory(this.classify(err, record));
     }
-
-    return { viewName: name, columns: await this.columnNames(record.controlConnection, name) };
   }
 
   async importFrom(
@@ -822,9 +825,9 @@ export class DuckdbProvider implements IDataCanvasProvider {
         'Source and target canvases must differ. Importing copies a table between two canvases.',
         {
           reason: 'import_same_canvas',
-          recovery: {
-            hint: 'Pass the canvas id of a different canvas as the source — the table is already on this one.',
-          },
+          ...defaultRecovery(
+            'Pass the canvas id of a different canvas as the source — the table is already on this one.',
+          ),
         },
       );
     }
@@ -843,9 +846,9 @@ export class DuckdbProvider implements IDataCanvasProvider {
           reason: 'missing_table',
           sourceCanvasId,
           sourceTableName,
-          recovery: {
-            hint: "Re-check the source table name, or list the tables staged on the source canvas with this server's dataframe-describe tool.",
-          },
+          ...defaultRecovery(
+            "Re-check the source table name, or list the tables staged on the source canvas with this server's dataframe-describe tool.",
+          ),
         },
         { literals: [sourceTableName] },
       );
@@ -859,9 +862,9 @@ export class DuckdbProvider implements IDataCanvasProvider {
         {
           reason: 'import_view_clash',
           asName,
-          recovery: {
-            hint: 'Drop the existing view first, or choose a different destination name for the imported table.',
-          },
+          ...defaultRecovery(
+            'Drop the existing view first, or choose a different destination name for the imported table.',
+          ),
         },
         cause === undefined ? { literals: [asName] } : { cause, literals: [asName] },
       );
@@ -1178,30 +1181,40 @@ export class DuckdbProvider implements IDataCanvasProvider {
   }
 
   /**
+   * The failure of a gate step that says what it is whatever the statement: the
+   * engine refused a file outside the canvas's directories, or ran out of
+   * memory, as any step can while another call fills the canvas. `undefined`
+   * for every other, which is about the SQL.
+   */
+  private gateFault(err: unknown, record: CanvasRecord): McpError | undefined {
+    const failure = queryOutOfMemory(this.classify(err, record));
+    if (!(failure instanceof McpError)) return;
+    const reason = failure.data?.reason;
+    return reason === DUCKDB_ERROR_REASONS.sqlReadOnly ||
+      reason === DUCKDB_ERROR_REASONS.queryOutOfMemory
+      ? failure
+      : undefined;
+  }
+
+  /**
    * The rejection for a statement that failed to parse or prepare, `read`
-   * whether it is a read: the engine's refusal of a file outside the canvas's
-   * directories is `sql_read_only` whatever the statement, a read surfaces the
-   * engine message (the SQL itself is probably wrong) with the recovery its
-   * error class calls for, anything else is rejected as non-SELECT. Host
-   * directories are redacted throughout.
+   * whether it is a read: a {@link gateFault} as it is, a read surfaces the
+   * engine message (the SQL itself is probably wrong), whole on
+   * `data.binderMessage`, with the recovery its error class calls for, anything
+   * else is rejected as non-SELECT. Host directories are redacted throughout.
    */
   private prepareFailure(err: unknown, record: CanvasRecord, read: boolean): McpError {
-    const classified = this.classify(err, record);
-    if (
-      classified instanceof McpError &&
-      classified.data?.reason === DUCKDB_ERROR_REASONS.sqlReadOnly
-    ) {
-      return classified;
-    }
+    const fault = this.gateFault(err, record);
+    if (fault) return fault;
     if (read && err instanceof Error) {
       const binderMessage = redactPaths(err.message.trim(), this.hostPaths(record));
       return validationError(
-        `Canvas query failed to prepare: ${binderMessage}`,
+        `Canvas query failed to prepare: ${prepareFailureMessage(binderMessage)}`,
         {
           reason: SQL_GATE_REASONS.invalidSql,
           statementType: 'UNKNOWN',
           binderMessage,
-          recovery: { hint: prepareFailureRecovery(binderMessage) },
+          ...prepareFailureRecovery(binderMessage),
         },
         { cause: err },
       );
@@ -1233,17 +1246,20 @@ export class DuckdbProvider implements IDataCanvasProvider {
     // plan of a statement holds the plan of each query() literal it runs.
     // Fail closed: EXPLAIN itself can throw for statements that parse as SELECT
     // but cannot produce a plan (e.g. bare `PRAGMA show_tables`). Treat any
-    // EXPLAIN failure as a non-SELECT rejection rather than letting the raw
-    // engine error escape as InternalError (-32603).
+    // EXPLAIN failure but a gate fault as a non-SELECT rejection rather than
+    // letting the raw engine error escape as InternalError (-32603).
     let planJson: unknown;
     try {
       planJson = await this.runExplain(record.controlConnection, `EXPLAIN (FORMAT JSON) ${sql}`);
-    } catch {
-      throw validationError('Canvas query must be SELECT; the statement could not be explained.', {
-        reason: SQL_GATE_REASONS.nonSelectStatement,
-        statementType,
-        ...gateRecovery(SQL_GATE_REASONS.nonSelectStatement),
-      });
+    } catch (err) {
+      throw (
+        this.gateFault(err, record) ??
+        validationError('Canvas query must be SELECT; the statement could not be explained.', {
+          reason: SQL_GATE_REASONS.nonSelectStatement,
+          statementType,
+          ...gateRecovery(SQL_GATE_REASONS.nonSelectStatement),
+        })
+      );
     }
     assertPlanReadOnly(planJson);
   }
@@ -1334,8 +1350,7 @@ export class DuckdbProvider implements IDataCanvasProvider {
    * The name a catalog miss reports is the one reference layer 4 passes over,
    * since DuckDB looked it up as a table rather than reading it as a file —
    * unless it holds a path separator, which no staged name can. What remains is
-   * the engine's refusal of a file outside its directories, a missing table,
-   * then {@link prepareFailure}.
+   * a {@link gateFault}, a missing table, then {@link prepareFailure}.
    */
   private async prepareRejection(
     record: CanvasRecord,
@@ -1347,13 +1362,8 @@ export class DuckdbProvider implements IDataCanvasProvider {
     const missing = err instanceof Error ? catalogMissName(err.message) : undefined;
     const skip = missing !== undefined && !/[/\\]/.test(missing) ? missing : undefined;
     await this.assertParsedGated(record, tree, options, depth, skip);
-    const classified = this.classify(err, record);
-    if (
-      classified instanceof McpError &&
-      classified.data?.reason === DUCKDB_ERROR_REASONS.sqlReadOnly
-    ) {
-      return classified;
-    }
+    const fault = this.gateFault(err, record);
+    if (fault) return fault;
     // DuckDB raises a Catalog error at prepare time when the referenced table
     // doesn't exist. Surface a structured NotFound so the agent knows to
     // re-stage rather than blaming the SQL shape. Only the table form
@@ -1368,9 +1378,7 @@ export class DuckdbProvider implements IDataCanvasProvider {
     // staged: it names a file, and is refused as one whether or not anything
     // is there.
     if (err instanceof Error) {
-      const tableName = err.message.match(
-        /Catalog Error: Table with name (.+?) does not exist!/,
-      )?.[1];
+      const tableName = missingTableName(err.message);
       if (tableName?.includes('/') || tableName?.includes('\\')) {
         return this.fileReferenceRejection(tableName, record);
       }
@@ -1423,7 +1431,7 @@ export class DuckdbProvider implements IDataCanvasProvider {
       `Canvas SQL rejected: "${redactPaths(name, this.hostPaths(record))}" names a file, not a staged table.`,
       {
         reason: DUCKDB_ERROR_REASONS.sqlReadOnly,
-        recovery: { hint: SQL_READ_ONLY_RECOVERY },
+        ...defaultRecovery(SQL_READ_ONLY_RECOVERY),
       },
     );
   }
@@ -1473,8 +1481,18 @@ export class DuckdbProvider implements IDataCanvasProvider {
         'json_serialize_sql returned an unexpected shape; the canvas parse-tree check cannot run safely.',
       );
     }
-    const parsed = JSON.parse(tree) as { error?: unknown };
-    return parsed.error === false ? parsed : undefined;
+    const parsed = JSON.parse(tree) as {
+      error?: unknown;
+      error_message?: unknown;
+      error_type?: unknown;
+    };
+    if (parsed.error === false) return parsed;
+    // The serializer returns most of its failures as JSON, this one included,
+    // which says nothing of the statement: raised as the engine words it.
+    if (parsed.error_type === 'out of memory') {
+      throw new Error(`Out of Memory Error: ${String(parsed.error_message)}`);
+    }
+    return;
   }
 
   private async runExplain(connection: DuckDBConnection, explainSql: string): Promise<unknown> {

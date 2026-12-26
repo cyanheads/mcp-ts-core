@@ -16,8 +16,8 @@
  *    statements (PRAGMA/ATTACH/COPY/INSTALL/LOAD/SET/EXECUTE) fail to type as
  *    SELECT.
  * 4. **Parse-tree check.** Walk DuckDB's own parse of the statement and
- *    reject any call to a function that reads an engine setting, runs SQL or
- *    names a table from a string, reads a file, or reads `pragma_*` metadata —
+ *    reject any call to a function that reads an engine setting, runs or binds
+ *    SQL or names a table from a string, reads a file, or reads `pragma_*` metadata —
  *    called, or bare where DuckDB binds the bare name as the call — and any
  *    table reference that names a file. DuckDB resolves these while binding,
  *    so the plan need not name them. `query()` over a plain string literal is
@@ -38,6 +38,7 @@
  */
 
 import { validationError } from '@/types-global/errors.js';
+import { defaultRecovery } from '@/utils/internal/error-handler/defaultRecovery.js';
 
 /**
  * DuckDB statement-type string. Only `SELECT` is accepted; everything else
@@ -111,10 +112,11 @@ const SQL_GATE_RECOVERY: Record<SqlGateReason, string> = {
  * The wire-shaped recovery for a gate reason, ready to spread into an error's
  * `data`. The framework mirrors `data.recovery.hint` into `content[]`, so
  * spreading this is what puts a `Recovery:` line in front of a format()-only
- * client.
+ * client. It is the framework's default ({@link defaultRecovery}): a tool that
+ * declares the reason in `errors[]` reports its own `recovery` instead.
  */
 export function gateRecovery(reason: SqlGateReason): { recovery: { hint: string } } {
-  return { recovery: { hint: SQL_GATE_RECOVERY[reason] } };
+  return defaultRecovery(SQL_GATE_RECOVERY[reason]);
 }
 
 /**
@@ -562,12 +564,15 @@ function deniedTableFunctionMessage(fn: string): string {
 /**
  * Functions refused by name in the parsed statement, beyond
  * {@link DENIED_TABLE_FUNCTIONS}: the scalars that read an engine setting;
- * `query`, `query_table`, and `index_key`, which run SQL or name a table from
- * a string; and the external-resource table functions, which change engine
- * state and take the functions they call as strings. DuckDB resolves these
- * while binding, so the plan need not name them. `query` is admitted over a
+ * `query`, `query_table`, `index_key`, `json_execute_serialized_sql`, and
+ * `json_serialize_plan`, which run or bind SQL, or name a table, from a string;
+ * and the external-resource table functions, which change engine state and take
+ * the functions they call as strings. DuckDB resolves these while binding, so
+ * the plan need not name them. `query` is admitted over a
  * single plain string literal, whose SQL the caller of
  * {@link assertNoDeniedParsedFunctions} gates as its own statement.
+ * `json_serialize_sql` and `json_deserialize_sql` are admitted: they parse and
+ * print SQL without binding it.
  *
  * Last derived against `duckdb_functions()` on DuckDB v1.5.6 and v2.0.0:
  * `current_setting` reads any setting; `current_schema`, `current_schemas`,
@@ -586,6 +591,8 @@ export const DENIED_PARSED_FUNCTIONS: ReadonlySet<string> = new Set([
   'destroy_external_resource',
   'in_search_path',
   'index_key',
+  'json_execute_serialized_sql',
+  'json_serialize_plan',
   'query',
   'query_table',
   'register_external_resource',
@@ -681,6 +688,14 @@ export function assertNoDeniedParsedFunctions(parseTree: unknown): string[] {
 }
 
 /**
+ * Built-in DuckDB table macros whose `source` argument names a table or file
+ * (expanded through `query_table()` inside the macro). Layer 4 gates only
+ * `TABLE_FUNCTION` calls to these names — the scalar/aggregate overloads
+ * (`SELECT histogram(x) FROM t`) take column expressions, not table names.
+ */
+const TABLE_SOURCE_MACROS: ReadonlySet<string> = new Set(['histogram', 'histogram_values']);
+
+/**
  * The first denied name a depth-first walk of `node` reaches, called or bare,
  * collecting into `literals` the SQL of each `query` call it admits.
  */
@@ -689,8 +704,23 @@ function findDeniedCall(node: unknown, literals: string[]): DeniedReference | un
   const call = node as CallArguments & {
     class?: unknown;
     column_names?: unknown;
+    function?: unknown;
     function_name?: unknown;
+    type?: unknown;
   };
+  if (
+    call.type === 'TABLE_FUNCTION' &&
+    call.function !== null &&
+    typeof call.function === 'object'
+  ) {
+    const fnCall = call.function as CallArguments & { function_name?: unknown };
+    if (typeof fnCall.function_name === 'string') {
+      const fn = fnCall.function_name.toLowerCase();
+      if (TABLE_SOURCE_MACROS.has(fn) && macroSourceParts(macroSourceArg(fnCall)) === undefined) {
+        return { fn, form: 'call' };
+      }
+    }
+  }
   if (typeof call.function_name === 'string') {
     const fn = call.function_name.toLowerCase();
     const literal = fn === 'query' ? soleStringLiteral(call) : undefined;
@@ -728,6 +758,28 @@ interface CallArguments {
   children?: unknown;
 }
 
+/** The string of a plain non-null string constant expression (v2.0 or v1.5), or `undefined`. */
+function constantString(expr: unknown): string | undefined {
+  if (expr === null || typeof expr !== 'object') return;
+  const node = expr as {
+    class?: unknown;
+    literal?: { kind?: unknown; text?: unknown };
+    value?: { is_null?: unknown; type?: { id?: unknown }; value?: unknown };
+  };
+  if (node.class !== 'CONSTANT') return;
+  if (node.literal?.kind === 'STRING' && typeof node.literal.text === 'string') {
+    return node.literal.text;
+  }
+  if (
+    node.value?.is_null === false &&
+    node.value.type?.id === 'VARCHAR' &&
+    typeof node.value.value === 'string'
+  ) {
+    return node.value.value;
+  }
+  return;
+}
+
 /**
  * The string of `call`'s arguments when they are exactly one unnamed, non-null
  * string constant; `undefined` for any other shape. DuckDB v2.0 serializes that
@@ -738,43 +790,65 @@ interface CallArguments {
 function soleStringLiteral(call: CallArguments): string | undefined {
   if (Array.isArray(call.arguments)) {
     if (call.arguments.length !== 1) return;
-    const arg = call.arguments[0] as {
-      expression?: {
-        alias?: unknown;
-        class?: unknown;
-        literal?: { kind?: unknown; text?: unknown };
-      };
-      name?: unknown;
-    } | null;
-    const expression = arg?.expression;
-    if (
-      arg?.name !== '' ||
-      expression?.class !== 'CONSTANT' ||
-      expression.alias !== '' ||
-      expression.literal?.kind !== 'STRING' ||
-      typeof expression.literal.text !== 'string'
-    ) {
-      return;
-    }
-    return expression.literal.text;
+    const arg = call.arguments[0] as { expression?: { alias?: unknown }; name?: unknown } | null;
+    if (arg?.name !== '' || arg.expression?.alias !== '') return;
+    return constantString(arg.expression);
   }
   const args = call.children;
   if (!Array.isArray(args) || args.length !== 1) return;
-  const arg = args[0] as {
-    alias?: unknown;
-    class?: unknown;
-    value?: { is_null?: unknown; type?: { id?: unknown }; value?: unknown };
-  } | null;
-  if (
-    arg?.class !== 'CONSTANT' ||
-    arg.alias !== '' ||
-    arg.value?.is_null !== false ||
-    arg.value.type?.id !== 'VARCHAR' ||
-    typeof arg.value.value !== 'string'
-  ) {
-    return;
+  const arg = args[0] as { alias?: unknown } | null;
+  if (arg?.alias !== '') return;
+  return constantString(arg);
+}
+
+/**
+ * The `source` argument expression of a {@link TABLE_SOURCE_MACROS} call: an
+ * explicit `source := …` named argument if present, else the first positional
+ * argument.
+ */
+function macroSourceArg(call: CallArguments): unknown {
+  if (Array.isArray(call.arguments)) {
+    const args = call.arguments as Array<{ expression?: unknown; name?: unknown } | null>;
+    const named = args.find(
+      (arg) => typeof arg?.name === 'string' && arg.name.toLowerCase() === 'source',
+    );
+    if (named != null) return named.expression;
+    return args.find((arg) => arg?.name === '')?.expression;
   }
-  return arg.value.value;
+  if (Array.isArray(call.children)) {
+    const args = call.children as Array<{ alias?: unknown } | null>;
+    const named = args.find(
+      (arg) => typeof arg?.alias === 'string' && arg.alias.toLowerCase() === 'source',
+    );
+    if (named !== undefined) return named;
+    return args.find((arg) => arg?.alias === '');
+  }
+  return;
+}
+
+/**
+ * The static table/file reference named by a {@link TABLE_SOURCE_MACROS}
+ * `source` expression: a plain string literal or a `COLUMN_REF` identifier.
+ * `undefined` for a computed expression, cast, parameter, subquery, or missing
+ * argument — anything whose target is not known from the statement itself.
+ */
+function macroSourceParts(expr: unknown): { qualifiers: string[]; table: string } | undefined {
+  const literal = constantString(expr);
+  if (literal !== undefined) return { qualifiers: [], table: literal };
+  if (expr === null || typeof expr !== 'object') return;
+  const ref = expr as { class?: unknown; column_names?: unknown };
+  if (
+    ref.class === 'COLUMN_REF' &&
+    Array.isArray(ref.column_names) &&
+    ref.column_names.length > 0 &&
+    ref.column_names.every((part): part is string => typeof part === 'string')
+  ) {
+    return {
+      qualifiers: ref.column_names.slice(0, -1),
+      table: ref.column_names[ref.column_names.length - 1] as string,
+    };
+  }
+  return;
 }
 
 /**
@@ -809,13 +883,37 @@ const DATABASE_QUALIFIERS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * Whether `qualifiers` + `tableName` names a file rather than a staged table,
+ * view, or CTE, returning its qualified name when it does. A table name holding
+ * a dot or a path separator (`/` or `\`), or a qualifier the database does not
+ * have, names a file unless `skip` exempts it.
+ */
+function fileReferenceName(
+  qualifiers: readonly string[],
+  tableName: string,
+  skip?: string,
+): string | undefined {
+  const name = [...qualifiers, tableName].join('.');
+  if (
+    name !== skip &&
+    (tableName.includes('.') ||
+      /[/\\]/.test(tableName) ||
+      qualifiers.some((part) => !DATABASE_QUALIFIERS.has(part.toLowerCase())))
+  ) {
+    return name;
+  }
+  return;
+}
+
+/**
  * Layer 4: the first table reference in `parseTree` that names a file rather
  * than a staged table, view, or CTE, as its qualified name; `undefined` when
  * there is none. DuckDB reads a table name it cannot find in the catalog as a
- * file path, so a reference counts as a file when its name holds a dot — no
- * canvas name can — or a qualifier the database does not have. A DESCRIBE's
- * subject is a reference like any other, and so is a SHOW's, which DuckDB v2.0
- * writes as the `SHOW_REF`'s own `table_name`.
+ * file path, so a reference counts as a file when its name holds a dot or path
+ * separator — no canvas name can — or a qualifier the database does not have. A
+ * DESCRIBE's subject is a reference like any other, and so are a SHOW's (which
+ * DuckDB v2.0 writes as the `SHOW_REF`'s own `table_name`) and the `source`
+ * argument of {@link TABLE_SOURCE_MACROS} (`histogram()`, `histogram_values()`).
  *
  * A CTE whose name holds a dot is refused too: the parse tree writes a CTE
  * reference as a `BASE_TABLE` like any other, and exempting the names a
@@ -830,6 +928,7 @@ export function findFileReference(parseTree: unknown, skip?: string): string | u
   if (parseTree === null || typeof parseTree !== 'object') return;
   const ref = parseTree as {
     catalog_name?: unknown;
+    function?: unknown;
     schema_name?: unknown;
     table_name?: unknown;
     type?: unknown;
@@ -841,13 +940,20 @@ export function findFileReference(parseTree: unknown, skip?: string): string | u
     const qualifiers = [ref.catalog_name, ref.schema_name].filter(
       (part): part is string => typeof part === 'string' && part !== '',
     );
-    const name = [...qualifiers, ref.table_name].join('.');
+    const hit = fileReferenceName(qualifiers, ref.table_name, skip);
+    if (hit !== undefined) return hit;
+  }
+  if (ref.type === 'TABLE_FUNCTION' && ref.function !== null && typeof ref.function === 'object') {
+    const fnCall = ref.function as CallArguments & { function_name?: unknown };
     if (
-      name !== skip &&
-      (ref.table_name.includes('.') ||
-        qualifiers.some((part) => !DATABASE_QUALIFIERS.has(part.toLowerCase())))
+      typeof fnCall.function_name === 'string' &&
+      TABLE_SOURCE_MACROS.has(fnCall.function_name.toLowerCase())
     ) {
-      return name;
+      const parts = macroSourceParts(macroSourceArg(fnCall));
+      if (parts !== undefined) {
+        const hit = fileReferenceName(parts.qualifiers, parts.table, skip);
+        if (hit !== undefined) return hit;
+      }
     }
   }
   for (const value of Object.values(parseTree)) {

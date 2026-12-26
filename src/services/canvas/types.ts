@@ -156,7 +156,12 @@ export interface QueryOptions {
 
 /** Result of a successful {@link CanvasInstance.query} call. */
 export interface QueryResult {
-  /** Column names in projection order. */
+  /**
+   * The keys of each row, in projection order. A name the projection repeats
+   * gets a suffix, here and in the rows: `SELECT 1 AS a, 2 AS a` gives `a` and
+   * `a:1`. The suffix is not checked against the other names, so a projection
+   * that also names a column `a:1` itself keeps only the later value of the two.
+   */
   columns: string[];
   /**
    * Rows the query produced, up to `rowLimit`. When `truncated` is `true`,

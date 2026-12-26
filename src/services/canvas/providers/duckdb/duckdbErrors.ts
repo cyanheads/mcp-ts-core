@@ -3,13 +3,14 @@
  * error classes, read from the message prefix and mapped to framework errors
  * with the recovery each class calls for, and the structured rejections the
  * provider raises itself — a missing table, a name already staged, a view that
- * cannot be read, an export out of memory. Host directories are redacted from
- * every message, and a table or view name a message quotes is passed as
+ * cannot be read, a query or export out of memory. Host directories are redacted
+ * from every message, and a table or view name a message quotes is passed as
  * `literals`, so a tool's `content[]` renders it as code the caller can copy.
  * @module src/services/canvas/providers/duckdb/duckdbErrors
  */
 
 import { databaseError, McpError, notFound, validationError } from '@/types-global/errors.js';
+import { defaultRecovery } from '@/utils/internal/error-handler/defaultRecovery.js';
 
 import { gateRecovery, SQL_GATE_REASONS } from '../../core/sqlGate.js';
 import type { ExportFormat } from '../../types.js';
@@ -46,7 +47,7 @@ export function viewUnreadableError(
     {
       reason: DUCKDB_ERROR_REASONS.viewUnreadable,
       views: named,
-      recovery: { hint: VIEW_UNREADABLE_RECOVERY },
+      ...defaultRecovery(VIEW_UNREADABLE_RECOVERY),
     },
     {
       cause: new AggregateError(
@@ -65,9 +66,9 @@ export function viewUnreadableError(
  * is missing.
  */
 export function catalogMissName(message: string): string | undefined {
-  const match = /^Catalog Error: Table with name (.+) does not exist(!| because )/.exec(message);
+  const match = /^Catalog Error: Table with name (.+?) does not exist(!| because )/s.exec(message);
   if (match?.[1] === undefined) return;
-  return match[2] === '!' ? match[1] : match[1].replace(/^"(.*)"$/, '$1');
+  return match[2] === '!' ? match[1] : match[1].replace(/^"(.*)"$/s, '$1');
 }
 
 /**
@@ -87,8 +88,8 @@ export function redactPaths(message: string, paths: readonly string[]): string {
 
 /**
  * Reason codes {@link classifyDuckdbError} sets on `data.reason`, the one
- * `describe()` sets on a view it cannot read, and the one `export()` sets when
- * the engine runs out of memory. Exported
+ * `describe()` sets on a view it cannot read, and the ones `query()` and
+ * `export()` set when the engine runs out of memory. Exported
  * alongside {@link SQL_GATE_REASONS} so a canvas-consuming tool can map an
  * engine failure onto an `errors[]` entry without duplicating the strings.
  */
@@ -118,6 +119,14 @@ export const DUCKDB_ERROR_REASONS = {
    * too wide for the slice an export holds at once.
    */
   exportOutOfMemory: 'export_out_of_memory',
+  /**
+   * A `query()`, with or without `registerAs`, or a `registerView()`, that the
+   * engine ran out of memory checking or running: a `DatabaseError` whose hint
+   * says how to narrow it. Calls running at once share the canvas's memory, so
+   * a small one can fail beside a large one, before its SQL is even judged.
+   * The canvas stays usable, with everything staged on it.
+   */
+  queryOutOfMemory: 'query_out_of_memory',
 } as const;
 
 /** Union of the engine-error reason strings — see {@link DUCKDB_ERROR_REASONS}. */
@@ -207,9 +216,9 @@ const DUCKDB_PARSER_ERROR_PREFIX = /^(?:Failed to extract statements: )?Parser E
  * The classes, other than the parser's, that fail a SELECT while it is
  * prepared and each call for their own recovery. A `Conversion Error` raised
  * then comes from a constant the engine folds, such as a `date_trunc`
- * specifier, since no row has been read. A `Binder Error` — an unknown column,
- * a grouping or signature mismatch — and anything else take the `invalid_sql`
- * reason's own hint.
+ * specifier, since no row has been read. A `Binder Error` that asks for a cast
+ * is {@link CAST_REQUIRED}; any other — an unknown column, a grouping mismatch —
+ * and anything else take the `invalid_sql` reason's own hint.
  */
 const PREPARE_ERROR_CLASS = /^(Catalog|Conversion|Invalid Input|IO) Error\b/;
 
@@ -226,12 +235,53 @@ const PREPARE_ERROR_RECOVERY: Record<PrepareErrorClass, string> = {
 };
 
 /**
+ * A binder error that asks for an explicit cast, in any of the engine's
+ * wordings: two types it cannot compare or combine, or a call no signature
+ * takes. Read on the message's first line only, so the caller's SQL on the
+ * pointer line below cannot ask for one.
+ */
+const CAST_REQUIRED =
+  /^Binder Error: .*\b(?:an explicit cast is required|add (?:an )?explicit (?:type )?casts?\b)/;
+
+/** A name or a call the engine quotes from the SQL. */
+const QUOTED_BY_ENGINE = /"[^"\n]*"/g;
+
+/** Whether `message` is a {@link CAST_REQUIRED} binder error, whatever a name it quotes says. */
+function asksForCast(message: string): boolean {
+  return CAST_REQUIRED.test(message.replace(QUOTED_BY_ENGINE, '""'));
+}
+
+/**
+ * The recovery for {@link CAST_REQUIRED}. The engine words a wrong number of
+ * arguments as a missing cast too, and nothing but its list of signatures tells
+ * the two apart.
+ */
+const CAST_RECOVERY =
+  'Cast the value to the type the operation takes: TRY_CAST(column AS DOUBLE) for numbers in a text column, TRY_CAST(column AS DATE) for dates, CAST(x AS VARCHAR) for text. If the message names a function, also check how many arguments it takes.';
+
+/**
+ * Where the signatures DuckDB lists under a function call that matches none
+ * start; the pointer line follows them. A built-in macro's one or two are
+ * headed `Candidate macros:` and stay in the message.
+ */
+const DUCKDB_SIGNATURE_LIST = '\n\tCandidate functions:';
+
+/** Where the line DuckDB quotes from the SQL starts, with a caret line under it: always its message's last part. */
+const DUCKDB_POINTER = '\n\nLINE ';
+
+/**
  * A catalog miss naming a table bare, as DuckDB reports one an executing
  * statement could not find. Anchored, so an engine fault quoting it
  * mid-message stays a fault; a schema miss ends `does not exist because` and
- * never matches.
+ * never matches. DotAll (`/s`), since a double-quoted table name can hold line
+ * breaks (#954).
  */
-const DUCKDB_MISSING_TABLE = /^Catalog Error: Table with name (.+?) does not exist!/;
+const DUCKDB_MISSING_TABLE = /^Catalog Error: Table with name (.+?) does not exist!/s;
+
+/** The table name from a `Table with name … does not exist!` catalog miss, or `undefined`. */
+export function missingTableName(message: string): string | undefined {
+  return DUCKDB_MISSING_TABLE.exec(message)?.[1];
+}
 
 /**
  * DuckDB's out-of-memory class, which can carry {@link DUCKDB_TUNING_ADVICE}:
@@ -261,24 +311,42 @@ const EXPORT_OUT_OF_MEMORY_RECOVERY: Record<ExportFormat, string> = {
     'The export holds 2,048 rows in memory at a time, and rows this wide do not fit in the canvas memory limit. Export a selection that leaves out the widest columns, or ask the operator to raise CANVAS_DEFAULT_MEMORY_LIMIT_MB.',
 };
 
+/** The `query_out_of_memory` recovery. */
+const QUERY_OUT_OF_MEMORY_RECOVERY =
+  'Filter rows before unnesting or aggregating, select fewer or narrower columns, or aggregate in stages. Queries running at once share the canvas memory, so a small query may only need a retry. If it still does not fit, ask the operator to raise CANVAS_DEFAULT_MEMORY_LIMIT_MB.';
+
 /**
- * `err`, an export's failure as {@link classifyDuckdbError} left it, as
- * `export_out_of_memory` when the engine ran out of memory: the first line of
- * the engine's message, `format`, and that format's hint, with the raw engine
- * error on `cause`. Any other failure as it came.
+ * `err`, a call's failure as {@link classifyDuckdbError} left it, as a
+ * `DatabaseError` carrying `data` when the engine ran out of memory: the first
+ * line of the engine's message, with the raw engine error on `cause`. Any other
+ * failure as it came.
  */
-export function exportOutOfMemory(err: unknown, format: ExportFormat): unknown {
+function outOfMemory(
+  err: unknown,
+  data: { format?: ExportFormat; reason: DuckdbErrorReason; recovery: { hint: string } },
+): unknown {
   if (!(err instanceof McpError) || !DUCKDB_OUT_OF_MEMORY_PREFIX.test(err.message)) return err;
   const lineEnd = err.message.indexOf('\n');
-  return databaseError(
-    lineEnd === -1 ? err.message : err.message.slice(0, lineEnd),
-    {
-      reason: DUCKDB_ERROR_REASONS.exportOutOfMemory,
-      format,
-      recovery: { hint: EXPORT_OUT_OF_MEMORY_RECOVERY[format] },
-    },
-    { cause: err.cause },
-  );
+  return databaseError(lineEnd === -1 ? err.message : err.message.slice(0, lineEnd), data, {
+    cause: err.cause,
+  });
+}
+
+/** An export's `err` as `export_out_of_memory`, with `format` and that format's hint — see {@link outOfMemory}. */
+export function exportOutOfMemory(err: unknown, format: ExportFormat): unknown {
+  return outOfMemory(err, {
+    reason: DUCKDB_ERROR_REASONS.exportOutOfMemory,
+    format,
+    recovery: { hint: EXPORT_OUT_OF_MEMORY_RECOVERY[format] },
+  });
+}
+
+/** A query's or a view definition's `err` as `query_out_of_memory` — see {@link outOfMemory}. */
+export function queryOutOfMemory(err: unknown): unknown {
+  return outOfMemory(err, {
+    reason: DUCKDB_ERROR_REASONS.queryOutOfMemory,
+    ...defaultRecovery(QUERY_OUT_OF_MEMORY_RECOVERY),
+  });
 }
 
 /**
@@ -292,9 +360,9 @@ export function missingTableError(tableName: string, cause: unknown): McpError {
     {
       reason: 'missing_table',
       tableName,
-      recovery: {
-        hint: "Re-run the tool that produced this table to stage it again, or list the currently staged tables with this server's dataframe-describe tool.",
-      },
+      ...defaultRecovery(
+        "Re-run the tool that produced this table to stage it again, or list the currently staged tables with this server's dataframe-describe tool.",
+      ),
     },
     { cause, literals: [tableName] },
   );
@@ -327,9 +395,9 @@ export function registerAsClash(tableName: string, cause?: unknown): McpError {
     {
       reason: 'register_as_clash',
       tableName,
-      recovery: {
-        hint: "A table or view with this name is already staged on the canvas. Use another name for the result, or query the staged one if it holds what you need — list what is staged with this server's dataframe-describe tool.",
-      },
+      ...defaultRecovery(
+        "A table or view with this name is already staged on the canvas. Use another name for the result, or query the staged one if it holds what you need — list what is staged with this server's dataframe-describe tool.",
+      ),
     },
     cause === undefined ? { literals: [tableName] } : { cause, literals: [tableName] },
   );
@@ -370,7 +438,7 @@ export function viewTableClash(name: string, cause?: unknown): McpError {
     {
       reason: 'view_table_clash',
       name,
-      recovery: { hint: 'Choose another name for the view, or drop the table first.' },
+      ...defaultRecovery('Choose another name for the view, or drop the table first.'),
     },
     cause === undefined ? { literals: [name] } : { cause, literals: [name] },
   );
@@ -387,7 +455,7 @@ export function tableViewClash(tableName: string, cause: unknown): McpError {
     {
       reason: 'table_view_clash',
       tableName,
-      recovery: { hint: 'Choose another name for the table, or drop the view first.' },
+      ...defaultRecovery('Choose another name for the table, or drop the view first.'),
     },
     { cause, literals: [tableName] },
   );
@@ -396,16 +464,33 @@ export function tableViewClash(tableName: string, cause: unknown): McpError {
 /**
  * The recovery for a SELECT-shaped statement that failed to parse or prepare,
  * by the engine's class prefix on `message`: syntax for a parser error, the
- * class's own fix for a catalog miss, a rejected argument, or a file, and the
- * `invalid_sql` hint for everything else.
+ * class's own fix for a catalog miss, a rejected argument, or a file, a cast for
+ * a binder error that asks for one, and the `invalid_sql` hint for everything
+ * else. Only that last one is a default a tool's declared `invalid_sql` recovery
+ * replaces.
  * @internal Exported for unit testing.
  */
-export function prepareFailureRecovery(message: string): string {
-  if (DUCKDB_PARSER_ERROR_PREFIX.test(message)) return SQL_PARSE_RECOVERY;
+export function prepareFailureRecovery(message: string): { recovery: { hint: string } } {
+  if (DUCKDB_PARSER_ERROR_PREFIX.test(message)) return { recovery: { hint: SQL_PARSE_RECOVERY } };
+  if (asksForCast(message)) return { recovery: { hint: CAST_RECOVERY } };
   const prepareClass = PREPARE_ERROR_CLASS.exec(message)?.[1] as PrepareErrorClass | undefined;
   return prepareClass === undefined
-    ? gateRecovery(SQL_GATE_REASONS.invalidSql).recovery.hint
-    : PREPARE_ERROR_RECOVERY[prepareClass];
+    ? gateRecovery(SQL_GATE_REASONS.invalidSql)
+    : { recovery: { hint: PREPARE_ERROR_RECOVERY[prepareClass] } };
+}
+
+/**
+ * What a caller reads of the engine's `message` for a SELECT that failed to
+ * prepare: all of it but the signatures it lists for a function call (over 50
+ * for `+`) and the line it quotes from the SQL, which the caller already has. A
+ * parser error stays whole, since only its pointer says where the syntax breaks.
+ * @internal Exported for unit testing.
+ */
+export function prepareFailureMessage(message: string): string {
+  if (DUCKDB_PARSER_ERROR_PREFIX.test(message)) return message;
+  const signatures = asksForCast(message) ? message.indexOf(DUCKDB_SIGNATURE_LIST) : -1;
+  const end = signatures === -1 ? message.lastIndexOf(DUCKDB_POINTER) : signatures;
+  return end === -1 ? message : message.slice(0, end);
 }
 
 /**
@@ -438,7 +523,7 @@ export function classifyDuckdbError(err: unknown, redact: readonly string[] = []
       return engineFailure(
         DUCKDB_ERROR_REASONS.sqlReadOnly,
         `Canvas SQL rejected: ${msg}`,
-        SQL_READ_ONLY_RECOVERY,
+        defaultRecovery(SQL_READ_ONLY_RECOVERY),
         err,
       );
     }
@@ -449,7 +534,7 @@ export function classifyDuckdbError(err: unknown, redact: readonly string[] = []
       return engineFailure(
         DUCKDB_ERROR_REASONS.sqlExecutionError,
         `Canvas query failed: ${msg}`,
-        EXECUTION_ERROR_RECOVERY[executionClass],
+        { recovery: { hint: EXECUTION_ERROR_RECOVERY[executionClass] } },
         err,
       );
     }
@@ -457,7 +542,7 @@ export function classifyDuckdbError(err: unknown, redact: readonly string[] = []
       return engineFailure(
         DUCKDB_ERROR_REASONS.sqlParseError,
         `Canvas SQL rejected: ${msg}`,
-        SQL_PARSE_RECOVERY,
+        defaultRecovery(SQL_PARSE_RECOVERY),
         err,
       );
     }
@@ -475,8 +560,8 @@ export function classifyDuckdbError(err: unknown, redact: readonly string[] = []
 function engineFailure(
   reason: DuckdbErrorReason,
   message: string,
-  hint: string,
+  recovery: { recovery: { hint: string } },
   cause: Error,
 ): McpError {
-  return validationError(message, { reason, recovery: { hint } }, { cause });
+  return validationError(message, { reason, ...recovery }, { cause });
 }

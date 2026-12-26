@@ -9,11 +9,15 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  catalogMissName,
   classifyDuckdbError,
   isCtasNameTaken,
   isDropOverView,
   isViewOverTable,
+  missingTableName,
+  prepareFailureMessage,
   prepareFailureRecovery,
+  queryOutOfMemory,
   registerAsClash,
   viewTableClash,
   viewUnreadableError,
@@ -355,6 +359,10 @@ describe('classifyDuckdbError · execution-time data errors (#451)', () => {
 const TUNING_ADVICE =
   "\n\nPossible solutions:\n* Reducing the number of threads (SET threads=X)\n* Disabling insertion-order preservation (SET preserve_insertion_order=false)\n* Increasing the memory limit (SET memory_limit='...GB')\n\nSee also https://duckdb.org/docs/current/guides/performance/how_to_tune_workloads";
 
+/** The one recovery a query out of memory carries, whichever statement ran. */
+const QUERY_OUT_OF_MEMORY_HINT =
+  'Filter rows before unnesting or aggregating, select fewer or narrower columns, or aggregate in stages. Queries running at once share the canvas memory, so a small query may only need a retry. If it still does not fit, ask the operator to raise CANVAS_DEFAULT_MEMORY_LIMIT_MB.';
+
 describe('classifyDuckdbError · out-of-memory messages', () => {
   it.each([
     'Out of Memory Error: failed to allocate data of size 16.0 MiB (57.3 MiB/61.0 MiB used)',
@@ -368,6 +376,46 @@ describe('classifyDuckdbError · out-of-memory messages', () => {
     expect(mcp.data?.reason).toBeUndefined();
     expect(mcp.message).toBe(first);
     expect(mcp.cause).toBe(original);
+  });
+
+  it('gives a query out of memory its own reason and the steps a caller can take (#931)', () => {
+    const first =
+      'Out of Memory Error: failed to allocate data of size 16.0 MiB (48.0 MiB/61.0 MiB used)';
+    const original = new Error(`${first}${TUNING_ADVICE}`);
+    const mcp = queryOutOfMemory(classifyDuckdbError(original)) as McpError;
+    expect(mcp.code).toBe(JsonRpcErrorCode.DatabaseError);
+    expect(mcp.message).toBe(first);
+    expect(mcp.data).toEqual({
+      reason: 'query_out_of_memory',
+      recovery: { hint: QUERY_OUT_OF_MEMORY_HINT },
+    });
+    expect(mcp.cause).toBe(original);
+  });
+
+  it('keeps the first line of a spill that hit the temporary directory limit (#931)', () => {
+    // Measured from v2.0.1: the engine names a setting a canvas refuses before its advice.
+    const first =
+      'Out of Memory Error: failed to offload data block of size 256.0 KiB (0 bytes/0 bytes used).';
+    const mcp = queryOutOfMemory(
+      classifyDuckdbError(
+        new Error(
+          `${first}\nThis limit was set by the 'max_temp_directory_size' setting.\nYou can adjust this setting, by using (for example) PRAGMA max_temp_directory_size='10GiB'${TUNING_ADVICE}`,
+        ),
+      ),
+    ) as McpError;
+    expect(mcp.message).toBe(first);
+    expect(mcp.data?.reason).toBe('query_out_of_memory');
+  });
+
+  it.each([
+    ['an execution error', classifyDuckdbError(new Error('Conversion Error: could not convert'))],
+    [
+      'an engine fault quoting the class',
+      classifyDuckdbError(new Error('IO Error: Cannot open file "Out of Memory Error"')),
+    ],
+    ['an error that is not an McpError', new Error('Out of Memory Error: raw')],
+  ])('leaves %s as it came (#931)', (_label, err) => {
+    expect(queryOutOfMemory(err)).toBe(err);
   });
 
   it('redacts host paths in what it keeps', () => {
@@ -402,7 +450,15 @@ describe('classifyDuckdbError · a table missing while a statement runs', () => 
       `Catalog Error: Table with name base does not exist!\nDid you mean "pg_sequence"?\n\nLINE 1: COPY "v" TO '/tmp/mcp-canvas-x/0f3c.parquet'\n                                                    ^^^^`,
     ],
     ['my table', 'Catalog Error: Table with name my table does not exist!'],
+    [
+      'no\nsuch',
+      'Catalog Error: Table with name no\nsuch does not exist!\nDid you mean "pg_sequence"?',
+    ],
+    ['no\r\nsuch', 'Catalog Error: Table with name no\r\nsuch does not exist!'],
+    ['no\rsuch', 'Catalog Error: Table with name no\rsuch does not exist!'],
   ])('raises the missing_table NotFound query() raises for %s', (tableName, message) => {
+    expect(missingTableName(message)).toBe(tableName);
+    expect(catalogMissName(message)).toBe(tableName);
     const original = new Error(message);
     const mcp = classifyDuckdbError(original, ['/tmp/mcp-canvas-x']) as McpError;
     expect(mcp.code).toBe(JsonRpcErrorCode.NotFound);
@@ -578,6 +634,49 @@ describe('viewUnreadableError · the views it names (#863)', () => {
 const BINDER_HINT =
   "Correct the column or function the message names; list the staged columns with this server's dataframe-describe tool.";
 
+/** The recovery for a binder error that asks for an explicit cast: the column is right and its type is not. */
+const CAST_HINT =
+  'Cast the value to the type the operation takes: TRY_CAST(column AS DOUBLE) for numbers in a text column, TRY_CAST(column AS DATE) for dates, CAST(x AS VARCHAR) for text. If the message names a function, also check how many arguments it takes.';
+
+/** Binder errors that ask for a cast, measured whole from DuckDB v2.0.1, each with the message a caller reads. */
+const CAST_MESSAGES = [
+  [
+    'Binder Error: Cannot compare values of type VARCHAR and type INTEGER_LITERAL - an explicit cast is required\n\nLINE 1: SELECT * FROM t WHERE age > 60\n                              ^^^^^^^^',
+    'Binder Error: Cannot compare values of type VARCHAR and type INTEGER_LITERAL - an explicit cast is required',
+  ],
+  [
+    'Binder Error: Cannot compare values of type BIGINT and VARCHAR in IN/ANY/ALL clause - an explicit cast is required\n\nLINE 1: SELECT * FROM t WHERE id IN (SELECT name FROM t)\n                                    ^^^^^^^^^^^^^^^^^^^^',
+    'Binder Error: Cannot compare values of type BIGINT and VARCHAR in IN/ANY/ALL clause - an explicit cast is required',
+  ],
+  [
+    'Binder Error: Cannot mix values of type BIGINT and VARCHAR in COALESCE operator - an explicit cast is required\n\nLINE 1: SELECT coalesce(id, name) FROM t\n               ^^^^^^^^^^^^^^^^^^',
+    'Binder Error: Cannot mix values of type BIGINT and VARCHAR in COALESCE operator - an explicit cast is required',
+  ],
+  [
+    "Binder Error: No function matches the given name and argument types 'sum(VARCHAR)'. You might need to add explicit type casts.\n\tCandidate functions:\n\tsum(arg DECIMAL) -> DECIMAL\n\tsum(arg BOOLEAN, /) -> HUGEINT\n\n\nLINE 1: SELECT sum(name) FROM t\n               ^^^^^^^^^",
+    "Binder Error: No function matches the given name and argument types 'sum(VARCHAR)'. You might need to add explicit type casts.",
+  ],
+  // A wrong argument count is worded the same way, so the hint names it too.
+  [
+    "Binder Error: No function matches the given name and argument types 'upper(VARCHAR, VARCHAR)'. You might need to add explicit type casts.\n\tCandidate functions:\n\tupper(string VARCHAR) -> VARCHAR\n\n\nLINE 1: SELECT upper(name, name) FROM t\n               ^^^^^^^^^^^^^^^^^",
+    "Binder Error: No function matches the given name and argument types 'upper(VARCHAR, VARCHAR)'. You might need to add explicit type casts.",
+  ],
+  [
+    'Binder Error: Could not choose a best candidate function for the function call "strftime(STRING_LITERAL, VARCHAR)". In order to select one, please add explicit type casts.\n\tCandidate functions:\n\tstrftime("data" TIMESTAMP, format VARCHAR) -> VARCHAR\n\n\nLINE 1: SELECT strftime(\'%Y\', name) FROM t\n               ^^^^^^^^^^^^^^^^^^^^',
+    'Binder Error: Could not choose a best candidate function for the function call "strftime(STRING_LITERAL, VARCHAR)". In order to select one, please add explicit type casts.',
+  ],
+] as const;
+
+/** A missing column whose own name reads like the text above, measured from DuckDB v2.0.1 without the pointer line. */
+const QUOTED_NAMES = [
+  'Binder Error: Referenced column "an explicit cast is required" not found in FROM clause!\nCandidate bindings: "ts", "age", "name"',
+  'Binder Error: Referenced column "a\n\tCandidate functions:\n\tb" not found in FROM clause!\nCandidate bindings: "d", "age"',
+] as const;
+
+/** A built-in macro no signature matches, measured from DuckDB v2.0.1: its one or two signatures say what to send. */
+const MACRO_MESSAGE =
+  'Binder Error: Macro split_part() does not support the supplied arguments. You might need to add explicit type casts.\nCandidate macros:\n\tsplit_part(string, delimiter, position)';
+
 describe('prepareFailureRecovery · one hint per engine class (#803)', () => {
   /** Messages measured from DuckDB v1.5.6 and v2.0.0, each with the hint its class calls for. */
   const PREPARE_MESSAGES = [
@@ -592,10 +691,14 @@ describe('prepareFailureRecovery · one hint per engine class (#803)', () => {
       'Binder Error: column "x" must appear in the GROUP BY clause or must be part of an aggregate function.',
       BINDER_HINT,
     ],
+    // A name the engine quotes back cannot ask for a cast, whatever it says.
+    ...QUOTED_NAMES.map((message) => [message, BINDER_HINT] as const),
+    [MACRO_MESSAGE, CAST_HINT],
     [
-      "Binder Error: No function matches the given name and argument types 'sum(VARCHAR)'.",
+      'Binder Error: UNNEST() can only be applied to lists, structs and NULL, not VARCHAR\n\nLINE 1: SELECT unnest(name) FROM t\n               ^^^^^^^^^^^^',
       BINDER_HINT,
     ],
+    ...CAST_MESSAGES.map(([message]) => [message, CAST_HINT] as const),
     ...[
       'Catalog Error: Scalar Function with name nofunc does not exist!',
       'Catalog Error: Table Function with name nofunc_tbl does not exist!',
@@ -629,11 +732,25 @@ describe('prepareFailureRecovery · one hint per engine class (#803)', () => {
   ] as const;
 
   it.each(PREPARE_MESSAGES)('gives %s its class hint', (message, hint) => {
-    expect(prepareFailureRecovery(message)).toBe(hint);
+    expect(prepareFailureRecovery(message)).toEqual({ recovery: { hint } });
   });
 
   it('names no column or function in the hint for a parse failure', () => {
-    expect(prepareFailureRecovery(MEASURED.wrappedParserErrors[0])).not.toMatch(/column|function/i);
+    expect(prepareFailureRecovery(MEASURED.wrappedParserErrors[0]).recovery.hint).not.toMatch(
+      /column|function/i,
+    );
+  });
+
+  it('takes a request for a cast only from the binder, on the line that names the failure (#956)', () => {
+    // The caller's own SQL, quoted on the pointer line, asks for nothing.
+    expect(
+      prepareFailureRecovery(
+        'Binder Error: Referenced column "nope" not found in FROM clause!\nCandidate bindings: "name"\n\nLINE 1: SELECT nope /* an explicit cast is required */ FROM t\n               ^^^^',
+      ).recovery.hint,
+    ).toBe(BINDER_HINT);
+    expect(
+      prepareFailureRecovery('Not implemented Error: an explicit cast is required').recovery.hint,
+    ).toBe(BINDER_HINT);
   });
 
   it('reads the class only at the start of the message', () => {
@@ -642,9 +759,41 @@ describe('prepareFailureRecovery · one hint per engine class (#803)', () => {
       'Binder Error: Referenced column "Catalog Error" not found in FROM clause!',
       'Binder Error: Referenced column "IO Error" not found in FROM clause!',
     ]) {
-      expect(prepareFailureRecovery(message)).toBe(BINDER_HINT);
+      expect(prepareFailureRecovery(message).recovery.hint).toBe(BINDER_HINT);
     }
   });
+});
+
+describe('prepareFailureMessage · what the caller reads of a prepare failure (#956)', () => {
+  it.each<readonly [message: string, shown: string]>([
+    ...CAST_MESSAGES,
+    // The names it suggests are the caller's next step, so they stay.
+    [
+      'Binder Error: Referenced column "nope" not found in FROM clause!\nCandidate bindings: "name"\n\nLINE 1: SELECT nope FROM t\n               ^^^^',
+      'Binder Error: Referenced column "nope" not found in FROM clause!\nCandidate bindings: "name"',
+    ],
+    [
+      'Catalog Error: Scalar Function with name nope does not exist!\nDid you mean "now"?\n\nLINE 1: SELECT nope(1) FROM t\n               ^^^^^^^',
+      'Catalog Error: Scalar Function with name nope does not exist!\nDid you mean "now"?',
+    ],
+    // The pointer is the last one: a column name the caller wrote can hold its text.
+    [
+      'Binder Error: Referenced column "a\n\nLINE 1: b" not found in FROM clause!\n\nLINE 1: SELECT "a\n               ^',
+      'Binder Error: Referenced column "a\n\nLINE 1: b" not found in FROM clause!',
+    ],
+    ['Invalid Input Error: missing ): (', 'Invalid Input Error: missing ): ('],
+    ...QUOTED_NAMES.map((message) => [`${message}\n\nLINE 1: SELECT 1`, message] as const),
+    [`${MACRO_MESSAGE}\n\nLINE 1: SELECT split_part(age) FROM t`, MACRO_MESSAGE],
+  ])('leaves the pointer line and the signatures out of %j', (message, shown) => {
+    expect(prepareFailureMessage(message)).toBe(shown);
+  });
+
+  it.each([...MEASURED.parserErrors, ...MEASURED.wrappedParserErrors])(
+    'keeps %j whole, since only the pointer locates a syntax error',
+    (message) => {
+      expect(prepareFailureMessage(message)).toBe(message);
+    },
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -655,8 +804,8 @@ describe('prepareFailureRecovery · one hint per engine class (#803)', () => {
  * Engine messages of about `size` characters, one per shape an anchored class read must
  * handle: a repeated wrapper with no class after it, overlapping class prefixes, a near-miss of the
  * read-only refusal, one long line ending in a break, breaks throughout, a parser message
- * quoting long caller SQL, and a near-miss and a match of each name clash a CTAS or a view
- * definition raises.
+ * quoting long caller SQL, a near-miss and a match of each name clash a CTAS or a view
+ * definition raises, and a near-miss and two matches of a request for a cast.
  */
 function engineMessages(size: number): Error[] {
   const fill = (unit: string) => unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
@@ -682,6 +831,9 @@ function engineMessages(size: number): Error[] {
     `Catalog Error: Existing object ${fill('x')} is of type Table, trying to replace with type View`,
     `Catalog Error: Existing object ${fill(' is of type View')}`,
     `Catalog Error: Existing object ${fill('x')} is of type View, trying to drop type Table`,
+    `Binder Error: ${fill('add an explicit ')}`,
+    `Binder Error: Cannot compare values of type ${fill('x')} and type y - an explicit cast is required${fill('\n\nLINE ')}`,
+    `Binder Error: No function matches 'f()'. You might need to add explicit type casts.${fill('\n\tCandidate functions')}`,
   ].map((message) => new Error(message));
 }
 
@@ -725,6 +877,9 @@ describe('engine-message classification cost', () => {
           undefined,
           undefined,
           undefined,
+          'sql_execution_error',
+          'sql_execution_error',
+          'sql_execution_error',
         ]);
         expect(classified[8]?.message).not.toContain('/srv/exports');
         expect(classified[12]?.message).not.toContain('Possible solutions');
@@ -742,7 +897,7 @@ describe('engine-message classification cost', () => {
       expectLinearCost((size) => {
         const messages = engineMessages(size).map((err) => err.message);
         // Each message's class read at this size.
-        expect(messages.map((message) => prepareFailureRecovery(message))).toEqual([
+        expect(messages.map((message) => prepareFailureRecovery(message).recovery.hint)).toEqual([
           BINDER_HINT,
           BINDER_HINT,
           BINDER_HINT,
@@ -764,9 +919,15 @@ describe('engine-message classification cost', () => {
           CATALOG_HINT,
           CATALOG_HINT,
           CATALOG_HINT,
+          BINDER_HINT,
+          CAST_HINT,
+          CAST_HINT,
         ]);
         return () => {
-          for (const message of messages) prepareFailureRecovery(message);
+          for (const message of messages) {
+            prepareFailureRecovery(message);
+            prepareFailureMessage(message);
+          }
         };
       });
     },

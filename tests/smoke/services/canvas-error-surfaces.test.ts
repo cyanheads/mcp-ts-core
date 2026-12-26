@@ -25,6 +25,7 @@ import { assertPlanReadOnly } from '@/services/canvas/core/sqlGate.js';
 import { DuckdbProvider } from '@/services/canvas/providers/duckdb/DuckdbProvider.js';
 import { classifyDuckdbError } from '@/services/canvas/providers/duckdb/duckdbErrors.js';
 import { runToolContract } from '@/testing/index.js';
+import { JsonRpcErrorCode } from '@/types-global/errors.js';
 import type { RequestContext } from '@/utils/internal/requestContext.js';
 
 const ctx: RequestContext = {
@@ -42,6 +43,7 @@ const CASES = [
   'invalid_sql_catalog',
   'invalid_sql_argument',
   'invalid_sql_conversion',
+  'invalid_sql_cast',
   'sql_read_only_absent_file',
   'denied_function',
   'denied_function_in_plan',
@@ -62,11 +64,13 @@ const CASES = [
   'sql_read_only_outside_path',
   'sql_read_only_file_reference',
   'denied_function_setting_read',
+  'denied_function_bare',
   'view_unreadable',
   'register_as_clash',
   'view_table_clash',
   'table_view_clash',
   'export_out_of_memory',
+  'query_out_of_memory',
 ] as const;
 
 type ProbeCase = (typeof CASES)[number];
@@ -118,6 +122,10 @@ const canvasProbe = tool('canvas_probe', {
         break;
       case 'invalid_sql_conversion':
         await workspace.query("SELECT date_trunc('fortnight', DATE '2020-01-01') AS m");
+        break;
+      // `+` has over 50 signatures, all of which the engine lists.
+      case 'invalid_sql_cast':
+        await workspace.query('SELECT amount + 1 FROM probe_text');
         break;
       // A file reference under the export root is refused the same way
       // whether or not the file is there.
@@ -199,6 +207,9 @@ const canvasProbe = tool('canvas_probe', {
       case 'denied_function_setting_read':
         await workspace.query(`SELECT current_setting('temp_directory') AS v`);
         break;
+      case 'denied_function_bare':
+        await workspace.query('SELECT current_schema AS v');
+        break;
       // The series argument registers, and the engine rejects it as the view is read.
       case 'view_unreadable':
         await workspace.registerView('probe_unreadable', 'SELECT * FROM range(0, 10, 0)');
@@ -217,6 +228,10 @@ const canvasProbe = tool('canvas_probe', {
       // rows need more than the 256 MB canvas holds.
       case 'export_out_of_memory':
         await workspace.export('probe_wide', { format: 'json', path: 'probe_wide.json' });
+        break;
+      // One list of 50 million integers needs 400 MB.
+      case 'query_out_of_memory':
+        await workspace.query('SELECT list(x) AS l FROM range(50000000) t(x)');
         break;
     }
     return { unreachable: true };
@@ -273,6 +288,10 @@ const EXPECTED: Record<ProbeCase, { hint: string; reason: string }> = {
   },
   invalid_sql_argument: { reason: 'invalid_sql', hint: CONSTANT_ARGUMENT_HINT },
   invalid_sql_conversion: { reason: 'invalid_sql', hint: CONSTANT_ARGUMENT_HINT },
+  invalid_sql_cast: {
+    reason: 'invalid_sql',
+    hint: 'Cast the value to the type the operation takes: TRY_CAST(column AS DOUBLE) for numbers in a text column, TRY_CAST(column AS DATE) for dates, CAST(x AS VARCHAR) for text. If the message names a function, also check how many arguments it takes.',
+  },
   sql_read_only_absent_file: { reason: 'sql_read_only', hint: SQL_READ_ONLY_HINT },
   denied_function: {
     reason: 'denied_function',
@@ -281,6 +300,10 @@ const EXPECTED: Record<ProbeCase, { hint: string; reason: string }> = {
   denied_function_setting_read: {
     reason: 'denied_function',
     hint: 'Remove the function the message names — only the staged tables are queryable.',
+  },
+  denied_function_bare: {
+    reason: 'denied_function',
+    hint: 'Qualify a column named current_schema with its table (<table>.current_schema), or remove the reference — the current_schema() function is not available.',
   },
   denied_function_in_plan: {
     reason: 'denied_function_in_plan',
@@ -349,7 +372,47 @@ const EXPECTED: Record<ProbeCase, { hint: string; reason: string }> = {
     reason: 'export_out_of_memory',
     hint: 'A JSON export needs roughly 26 MB of canvas memory per KB of row width, since it holds about 13 copies of 2,048 rows as JSON text at once. Export as CSV or Parquet, which need far less, or export a selection that leaves out the widest columns.',
   },
+  query_out_of_memory: {
+    reason: 'query_out_of_memory',
+    hint: 'Filter rows before unnesting or aggregating, select fewer or narrower columns, or aggregate in stages. Queries running at once share the canvas memory, so a small query may only need a retry. If it still does not fit, ask the operator to raise CANVAS_DEFAULT_MEMORY_LIMIT_MB.',
+  },
 };
+
+/** The recovery {@link declaringProbe} declares for every reason. */
+const DECLARED_HINT = 'Call the staging tool without canvas_id to start again on a fresh canvas.';
+
+/** {@link canvasProbe} on a server that declares every canvas reason with its own recovery (#637). */
+const { name: _probeName, errors: _undeclared, ...probeParts } = canvasProbe;
+const declaringProbe = tool('canvas_declaring_probe', {
+  ...probeParts,
+  errors: [...new Set(Object.values(EXPECTED).map(({ reason }) => reason))].map((reason) => ({
+    reason,
+    code: JsonRpcErrorCode.ValidationError,
+    when: `The canvas refused the call as ${reason}.`,
+    recovery: DECLARED_HINT,
+    thrownBy: 'service' as const,
+  })),
+});
+
+/**
+ * The probes whose hint the framework picks or words from the failure itself:
+ * the engine's error class, the export format, a PIVOT with no list. Each says
+ * more than a sentence declared for the whole reason, so it stays.
+ */
+const HINTS_FROM_THE_FAILURE: ReadonlySet<ProbeCase> = new Set([
+  'non_select_statement_pivot',
+  'invalid_sql_parse',
+  'invalid_sql_catalog',
+  'invalid_sql_argument',
+  'invalid_sql_conversion',
+  'invalid_sql_cast',
+  'denied_function_bare',
+  'sql_execution_error',
+  'sql_execution_error_input',
+  'sql_execution_error_argument',
+  'sql_execution_error_range',
+  'export_out_of_memory',
+]);
 
 /** Failures whose message quotes a table or view name the caller sends back (#863). */
 const NAME_CASES = [
@@ -513,6 +576,11 @@ function renderedText(result: CallToolResult): string {
   return (result.content[0] as { text: string }).text;
 }
 
+/** {@link renderedText} with the `\\<` it writes for a hint's `<table>` placeholder read back as `<`. */
+function recoveryText(result: CallToolResult): string {
+  return renderedText(result).replaceAll('\\<', '<');
+}
+
 describe('canvas · error surfaces (#299, #451)', () => {
   beforeAll(async () => {
     exportRoot = await mkdtemp(join(tmpdir(), 'canvas-error-surfaces-'));
@@ -569,14 +637,38 @@ describe('canvas · error surfaces (#299, #451)', () => {
     const error = envelope(result);
     expect(error.data?.reason).toBe(expected.reason);
     expect(error.data?.recovery?.hint).toBe(expected.hint);
-    expect(renderedText(result)).toContain(`Recovery: ${expected.hint}`);
+    expect(recoveryText(result)).toContain(`Recovery: ${expected.hint}`);
   });
+
+  it.each(CASES)(
+    '%s: a tool that declares the reason reports its own recovery unless the hint is specific to the failure (#637)',
+    async (probe) => {
+      const hint = HINTS_FROM_THE_FAILURE.has(probe) ? EXPECTED[probe].hint : DECLARED_HINT;
+      const result = await runToolContract(declaringProbe, { probe });
+
+      expect(envelope(result).data).toMatchObject({
+        reason: EXPECTED[probe].reason,
+        recovery: { hint },
+      });
+      expect(recoveryText(result)).toContain(`Recovery: ${hint}`);
+    },
+  );
 
   it('keeps the parser message in binderMessage for a SELECT that fails to parse (#803)', async () => {
     const error = envelope(await runToolContract(canvasProbe, { probe: 'invalid_sql_parse' }));
     expect(error.message).toMatch(/^Canvas query failed to prepare: .*Parser Error: /);
     expect((error.data as { binderMessage?: string }).binderMessage).toMatch(/Parser Error: /);
     expect(error.data?.recovery?.hint).not.toMatch(/column|function/i);
+  });
+
+  it('reads a type mismatch as one line in content[], with no signatures or pointer (#956)', async () => {
+    const result = await runToolContract(canvasProbe, { probe: 'invalid_sql_cast' });
+    const [line, ...rest] = renderedText(result).split('\n');
+    expect(line).toMatch(/^Error: Canvas query failed to prepare: Binder Error: .+ type casts\.$/);
+    expect(rest.join('\n')).not.toMatch(/Candidate functions|LINE 1|&#32;/);
+    expect((envelope(result).data as { binderMessage?: string }).binderMessage).toMatch(
+      /Candidate functions:[\s\S]+LINE 1: SELECT amount \+ 1 FROM probe_text/,
+    );
   });
 
   it('names no framework method or provider option in any message or hint', async () => {

@@ -92,7 +92,9 @@ beforeAll(async () => {
   await instance.registerTable('t', [{ x: 1 }]);
   // Columns named after denied functions, one of which DuckDB also binds bare.
   await instance.registerTable('c', [{ current_schema: 'staged' }]);
-  await instance.registerTable('q', [{ query: 'q1', current_setting: 's1' }]);
+  await instance.registerTable('q', [
+    { query: 'q1', current_setting: 's1', json_serialize_plan: 'p1' },
+  ]);
 });
 
 afterAll(async () => {
@@ -391,6 +393,32 @@ const PARSED_FUNCTION_CALLS: ReadonlyArray<readonly [label: string, fn: string, 
     `SELECT * FROM query('SELECT * FROM "pragma_show"(''t'')')`,
   ],
   ['query_table()', 'query_table', `SELECT * FROM query_table('t')`],
+  ['json_serialize_plan()', 'json_serialize_plan', `SELECT json_serialize_plan('SELECT x FROM t')`],
+  [
+    'json_serialize_plan() over a settings read',
+    'json_serialize_plan',
+    `SELECT json_serialize_plan('SELECT current_setting(''temp_directory'') AS v')`,
+  ],
+  [
+    'a quoted, uppercase JSON_SERIALIZE_PLAN()',
+    'json_serialize_plan',
+    `SELECT "JSON_SERIALIZE_PLAN"('SELECT x FROM t')`,
+  ],
+  [
+    'json_serialize_plan() inside a query() literal',
+    'json_serialize_plan',
+    `SELECT * FROM query('SELECT json_serialize_plan(''SELECT x FROM t'') AS v')`,
+  ],
+  [
+    'json_execute_serialized_sql()',
+    'json_execute_serialized_sql',
+    `SELECT * FROM json_execute_serialized_sql(json_serialize_sql('SELECT x FROM t'))`,
+  ],
+  [
+    'a quoted json_execute_serialized_sql() inside a query() literal',
+    'json_execute_serialized_sql',
+    `SELECT * FROM query('SELECT * FROM "json_execute_serialized_sql"(json_serialize_sql(''SELECT x FROM t''))')`,
+  ],
   [
     'deregister_external_resource()',
     'deregister_external_resource',
@@ -1050,6 +1078,9 @@ describe('canvas · a table reference that holds a path separator names a file',
     ['a quoted name holding a dot', 'SELECT * FROM "a.b"', 'a.b'],
     ['a quoted qualified name', 'SELECT * FROM "main.gone"', 'main.gone'],
     ['a name nothing staged', 'SELECT * FROM gone', 'gone'],
+    ['a quoted name holding LF (#954)', 'SELECT * FROM "no\nsuch"', 'no\nsuch'],
+    ['a quoted name holding CRLF (#954)', 'SELECT * FROM "no\r\nsuch"', 'no\r\nsuch'],
+    ['a quoted name holding CR (#954)', 'SELECT * FROM "no\rsuch"', 'no\rsuch'],
   ])('keeps %s a missing table', async (_label, sql, tableName) => {
     const err = await refusalOf(() => instance.query(sql));
     expect(err.code).toBe(JsonRpcErrorCode.NotFound);
@@ -1121,6 +1152,19 @@ const FILE_STATE_STATEMENTS: ReadonlyArray<
     'denied_function',
     'query',
   ],
+  [
+    'json_serialize_plan() over the path',
+    (p) => `SELECT json_serialize_plan('SELECT * FROM ''${p}''')`,
+    'denied_function',
+    'json_serialize_plan',
+  ],
+  [
+    'json_execute_serialized_sql() over the path',
+    (p) =>
+      `SELECT * FROM json_execute_serialized_sql(json_serialize_sql('SELECT * FROM ''${p}'''))`,
+    'denied_function',
+    'json_execute_serialized_sql',
+  ],
   ['SHOW', (p) => `SHOW '${p}'`, 'sql_read_only'],
   ['the path beside an outside path', (p) => `SELECT * FROM '${p}', '${planted}'`, 'sql_read_only'],
   ['the path beside a missing table', (p) => `SELECT * FROM '${p}', gone`, 'sql_read_only'],
@@ -1137,6 +1181,44 @@ const FILE_STATE_STATEMENTS: ReadonlyArray<
     (p) => `SELECT * FROM "read_csv"('${p}'), '${planted}'`,
     'denied_function',
     'read_csv',
+  ],
+  ['histogram() over a path (#958)', (p) => `SELECT * FROM histogram('${p}', n)`, 'sql_read_only'],
+  [
+    'histogram() with named source over a path (#958)',
+    (p) => `SELECT * FROM histogram(col_name := n, source := '${p}')`,
+    'sql_read_only',
+  ],
+  [
+    'histogram() over a double-quoted path (#958)',
+    (p) => `SELECT * FROM histogram("${p}", n)`,
+    'sql_read_only',
+  ],
+  [
+    'histogram_values() over a path (#958)',
+    (p) => `SELECT * FROM histogram_values('${p}', n)`,
+    'sql_read_only',
+  ],
+  [
+    'histogram() inside a query() literal (#958)',
+    (p) => `SELECT * FROM query('SELECT * FROM histogram(''${p}'', n)')`,
+    'sql_read_only',
+  ],
+  [
+    'histogram_values() inside a query() literal (#958)',
+    (p) => `SELECT * FROM query('SELECT * FROM histogram_values(''${p}'', n)')`,
+    'sql_read_only',
+  ],
+  [
+    'histogram() over a computed source string (#958)',
+    (p) => `SELECT * FROM histogram('${p}' || '', n)`,
+    'denied_function',
+    'histogram',
+  ],
+  [
+    'histogram_values() over a computed source string (#958)',
+    (p) => `SELECT * FROM histogram_values('${p}' || '', n)`,
+    'denied_function',
+    'histogram_values',
   ],
 ];
 
@@ -1457,9 +1539,18 @@ describe('canvas · SQL gate refuses reads only the engine or the plan walk can 
   });
 
   it('reads unqualified columns named after the other denied functions', async () => {
-    expect((await instance.query('SELECT query, current_setting FROM q')).rows).toEqual([
-      { query: 'q1', current_setting: 's1' },
-    ]);
+    expect(
+      (await instance.query('SELECT query, current_setting, json_serialize_plan FROM q')).rows,
+    ).toEqual([{ query: 'q1', current_setting: 's1', json_serialize_plan: 'p1' }]);
+  });
+
+  it('passes json_serialize_sql(), which parses its string without binding it', async () => {
+    const [row] = (
+      await instance.query(
+        `SELECT json_deserialize_sql(json_serialize_sql('SELECT nope FROM gone')) AS v`,
+      )
+    ).rows;
+    expect(row).toEqual({ v: 'SELECT nope FROM gone' });
   });
 
   it.each([
@@ -1478,5 +1569,27 @@ describe('canvas · SQL gate refuses reads only the engine or the plan walk can 
     ['a lambda keyword', 'SELECT list_transform([x], lambda y: y + 1)[1] AS x FROM t', '2'],
   ])('passes %s', async (_label, sql, x) => {
     expect((await instance.query(sql)).rows).toEqual([{ x }]);
+  });
+
+  it.each([
+    ['histogram(t, x) over a staged table (#958)', 'SELECT * FROM histogram(t, x)'],
+    ["histogram('t', x) over a staged table (#958)", "SELECT * FROM histogram('t', x)"],
+    [
+      'histogram(main.t, x) over a qualified staged table (#958)',
+      'SELECT * FROM histogram(main.t, x)',
+    ],
+    [
+      'histogram with named args over a staged table (#958)',
+      "SELECT * FROM histogram(col_name := x, source := 't')",
+    ],
+    ['histogram_values(t, x) over a staged table (#958)', 'SELECT * FROM histogram_values(t, x)'],
+    [
+      "histogram_values('t', x) over a staged table (#958)",
+      "SELECT * FROM histogram_values('t', x)",
+    ],
+    ['aggregate histogram(x + 1) over a staged table (#958)', 'SELECT histogram(x + 1) FROM t'],
+  ])('answers %s', async (_label, sql) => {
+    const result = await instance.query(sql);
+    expect(result.rows.length).toBeGreaterThan(0);
   });
 });
