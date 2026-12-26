@@ -18,14 +18,15 @@ const ENTITY_AMPERSAND = new RegExp(`&(?=${REFERENCE_BODY})`, 'g');
 const REFERENCE_AT = new RegExp(`&(?:${REFERENCE_BODY})`, 'y');
 /**
  * A code unit {@link escapeText} decides on: `` ` `` `*` `[` `]` `|` `~`,
- * always escaped, and `\` `_` `<` `&`, escaped by what surrounds them. Every
- * other code unit passes through as written.
+ * always escaped; `\r`, always encoded as `&#13;` so CR and CRLF round-trip
+ * verbatim; and `\` `_` `<` `&`, escaped by what surrounds them. Every other
+ * code unit passes through as written.
  */
-const DECIDED = /[`*[\]|~\\_<&]/g;
+const DECIDED = /[`*[\]|~\\_<&\r]/g;
 const ASCII_PUNCTUATION = /[!-/:-@[-`{-~]/;
 const WORD_CHARACTER = /[\p{L}\p{N}]/u;
-/** Edge whitespace, which becomes a reference: every `\s` character but U+000B. */
-const EDGE_SPACE = /^[^\S\v]$/u;
+/** Edge whitespace, which gets a numeric reference at its outer edge: every `\s` character but U+000B and `\r`. */
+const EDGE_SPACE = /^[^\S\v\r]$/u;
 /**
  * A `<` that opens raw HTML or a URI autolink, or an email autolink, whose
  * local part may start with a digit or symbol (`<1@a.io>`). Sticky, matched at
@@ -316,6 +317,13 @@ function escapeText(text: string, spans: readonly Span[]): string {
   for (const [start, end] of [...spans, [text.length, text.length] as const]) {
     if (next < from) next = decidedFrom(text, from);
     for (; next < start; next = decidedFrom(text, next + 1)) {
+      if (text[next] === '\r') {
+        out ??= new Output();
+        out.add(text.slice(written, next));
+        out.add('&#13;');
+        written = next + 1;
+        continue;
+      }
       if (!escapes(text, next, from, start, rendered, next + shift)) continue;
       out ??= new Output();
       out.add(text.slice(written, next));
@@ -340,16 +348,18 @@ function escapeText(text: string, spans: readonly Span[]): string {
 /**
  * Escapes the characters on one line that a CommonMark inline or block parse
  * would read as syntax, rendering each occurrence of a `literals` value as a
- * code span. `line` holds no line break; its leading and trailing
- * whitespace becomes numeric references, since a paragraph strips spaces and
- * tabs and a GFM table cell (markdown-it's `String.prototype.trim`) strips
- * every Unicode whitespace character. U+000B (vertical tab) is the exception
- * and stays literal: markdown-it decodes `&#11;` as U+FFFD, while the literal
- * character reads back wherever no trim reaches it.
+ * code span. `line` holds no LF; only the outermost character of each leading
+ * or trailing whitespace run becomes a numeric reference (both ends for a
+ * whitespace-only line of two or more characters), since once the edge is a
+ * reference the remaining spaces are interior and preserved by both paragraphs
+ * and GFM table cells. U+000B (vertical tab) is excluded and stays literal:
+ * markdown-it decodes `&#11;` as U+FFFD, while the literal character reads back
+ * wherever no trim reaches it. Every `\r` is encoded as `&#13;` in
+ * {@link escapeText} so CR and CRLF never normalize to LF.
  */
 function escapeLine(line: string, literals: LiteralNode | undefined): string {
-  const lead = /^[^\S\v]*/u.exec(line)?.[0] ?? '';
-  if (lead.length === line.length) return toReferences(line);
+  const lead = /^[^\S\v\r]*/u.exec(line)?.[0] ?? '';
+  if (lead.length === line.length) return encodeWhitespaceLine(line);
   // Found by scanning back from the end, so its cost is linear in the line.
   // Every whitespace character is one UTF-16 code unit, and the scan never
   // reaches `lead`: the character just after it is not edge whitespace.
@@ -360,13 +370,21 @@ function escapeLine(line: string, literals: LiteralNode | undefined): string {
   let core = escapeText(text, literals === undefined ? [] : literalSpans(text, literals));
   // Block structure is read from the start of the line, so a marker only opens
   // a heading, quote, list, rule, or setext underline when no indentation
-  // precedes it — and indentation here is always a reference.
+  // precedes it — and indentation here always opens with a reference.
   if (lead === '') core = escapeLineStart(core);
   // An ATX heading drops a `#` run that ends its line after a space or tab as
-  // its closing sequence; escaping the run's last `#` keeps it text. Trailing
-  // whitespace is a reference, which already ends the run.
-  if (trail === '') core = core.replace(/(?<=[ \t]#*)#$/, '\\#');
-  return `${toReferences(lead)}${core}${toReferences(trail)}`;
+  // its closing sequence; escaping the run's last `#` keeps it text. An indent
+  // of two or more characters ending in a literal space or tab precedes a
+  // `#`-only core the same way (`## &#32; ##` → empty heading). Trailing
+  // whitespace ends with a reference, which already ends the run.
+  if (
+    trail === '' &&
+    (/(?<=[ \t]#*)#$/.test(core) ||
+      (lead.length >= 2 && (lead.endsWith(' ') || lead.endsWith('\t')) && /^#+$/.test(core)))
+  ) {
+    core = `${core.slice(0, -1)}\\#`;
+  }
+  return `${encodeLead(lead)}${core}${encodeTrail(trail)}`;
 }
 
 /**
@@ -391,23 +409,23 @@ function escapeLineStart(core: string): string {
   return core.replace(/^(\d{1,9})([.)])(?=[ \t]|$)/, '$1\\$2');
 }
 
-/**
- * Each character of `whitespace`, a run of edge whitespace, as its decimal
- * numeric reference (`&#32;`, `&#9;`, `&#160;`). A run of one character is one
- * repeated reference, so working memory stays proportional to the output.
- * Every whitespace character is one UTF-16 code unit.
- */
-function toReferences(whitespace: string): string {
+/** Leading edge whitespace with its first character as a numeric reference (`&#32;   `). */
+function encodeLead(whitespace: string): string {
+  return whitespace === '' ? '' : `&#${whitespace.charCodeAt(0)};${whitespace.slice(1)}`;
+}
+
+/** Trailing edge whitespace with its last character as a numeric reference (`   &#32;`). */
+function encodeTrail(whitespace: string): string {
+  return whitespace === ''
+    ? ''
+    : `${whitespace.slice(0, -1)}&#${whitespace.charCodeAt(whitespace.length - 1)};`;
+}
+
+/** A line of edge whitespace alone: one reference for one character, both ends for two or more. */
+function encodeWhitespaceLine(whitespace: string): string {
   if (whitespace === '') return '';
-  const out = new Output();
-  for (let start = 0; start < whitespace.length; ) {
-    const unit = whitespace.charCodeAt(start);
-    let end = start + 1;
-    while (whitespace.charCodeAt(end) === unit) end++;
-    out.add(`&#${unit};`.repeat(end - start));
-    start = end;
-  }
-  return out.join();
+  if (whitespace.length === 1) return `&#${whitespace.charCodeAt(0)};`;
+  return `&#${whitespace.charCodeAt(0)};${whitespace.slice(1, -1)}&#${whitespace.charCodeAt(whitespace.length - 1)};`;
 }
 
 /**
@@ -430,16 +448,19 @@ function toReferences(whitespace: string): string {
  *   would read as its closing sequence, `>`, a list marker, a thematic break, a
  *   setext underline, and a GFM table delimiter row.
  * - At the end of every line, the last `#` of a run a space or tab precedes
- *   (`abc #` → `abc \#`), which an ATX heading would drop as its closing
- *   sequence.
- * - Leading and trailing whitespace on each line, every Unicode whitespace
- *   character but U+000B included, becomes a numeric reference (`&#32;`,
- *   `&#9;`, `&#160;`), since a paragraph strips spaces and tabs and a GFM
- *   table cell strips the rest. A vertical tab stays literal: markdown-it
- *   decodes its reference as U+FFFD.
- * - A line break becomes a hard break (`\` before it), so the value stays one
- *   paragraph; a final line break becomes `&#10;`, where a hard break cannot
- *   stand. CR and CRLF read back as LF.
+ *   (`abc #` → `abc \#`, and `'  ##'` → `'&#32; #\#'`), which an ATX heading
+ *   would drop as its closing sequence.
+ * - The outermost character of each leading or trailing whitespace run on a
+ *   line (both ends for a whitespace-only line of two or more characters),
+ *   every Unicode whitespace character but U+000B and `\r` included, becomes a
+ *   numeric reference (`&#32;`, `&#9;`, `&#160;`), while the remaining spaces
+ *   stay literal — a paragraph strips outer spaces and tabs and a GFM table
+ *   cell strips the rest. A vertical tab stays literal: markdown-it decodes
+ *   its reference as U+FFFD.
+ * - Every `\r` becomes `&#13;`, and each `\n` becomes a hard break (`\` before
+ *   it), so the value stays one paragraph and CR, LF, and CRLF each read back
+ *   as written (`\r\n` → `&#13;\` + LF, lone `\r` → `&#13;`); a final `\n`
+ *   becomes `&#10;`, where a hard break cannot stand.
  *
  * The output is inline text, and reads back exactly in these slots: a value
  * of one line in a paragraph, after a label on the same line
@@ -486,24 +507,23 @@ export function escapeMarkdownInlineWithLiterals(
 }
 
 /**
- * Escapes `text` line by line, joining the lines with hard breaks; a final
- * line break becomes `&#10;`. Lines are read in place and the output built in
- * chunks, so memory stays proportional to the output however many lines
- * `text` holds.
+ * Escapes `text` line by line (split on `\n`; every `\r` becomes `&#13;`
+ * inside {@link escapeText}), joining lines with hard breaks; a final `\n`
+ * becomes `&#10;`. Lines are read in place and the output built in chunks, so
+ * memory stays proportional to the output however many lines `text` holds.
  */
 function escapeLines(text: string, literals: LiteralNode | undefined): string {
-  const normalized = text.replace(/\r\n?/g, '\n');
-  let end = normalized.indexOf('\n');
-  if (end === -1) return escapeLine(normalized, literals);
+  let end = text.indexOf('\n');
+  if (end === -1) return escapeLine(text, literals);
   const out = new Output();
-  out.add(escapeLine(normalized.slice(0, end), literals));
-  for (let start = end + 1; start < normalized.length; start = end + 1) {
-    end = normalized.indexOf('\n', start);
-    if (end === -1) end = normalized.length;
+  out.add(escapeLine(text.slice(0, end), literals));
+  for (let start = end + 1; start < text.length; start = end + 1) {
+    end = text.indexOf('\n', start);
+    if (end === -1) end = text.length;
     out.add('\\\n');
-    out.add(escapeLine(normalized.slice(start, end), literals));
+    out.add(escapeLine(text.slice(start, end), literals));
   }
-  if (normalized.endsWith('\n')) out.add('&#10;');
+  if (text.endsWith('\n')) out.add('&#10;');
   return out.join();
 }
 
@@ -572,7 +592,8 @@ export function markdownImage(alt: string, url: string, title?: string): string 
     ? ` "${title
         .replace(/[\\"]/g, '\\$&')
         .replace(ENTITY_AMPERSAND, '\\&')
-        .replace(/\r\n?|\n/g, '&#10;')}"`
+        .replace(/\r/g, '&#13;')
+        .replace(/\n/g, '&#10;')}"`
     : '';
   return `![${escapeMarkdownInline(alt)}](${destination(url)}${titlePart})`;
 }

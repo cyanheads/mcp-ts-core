@@ -157,6 +157,47 @@ describe('HtmlExtractor', () => {
       expect(typeof result.content).toBe('string');
     });
 
+    it('extracts HTML fragments the same way as wrapped documents (#941)', async () => {
+      const fragment =
+        '<p>A magnitude 7.5 event. The location uncertainty is likely greater than 6 km.</p><p>Second paragraph.</p>';
+      const wrapped = `<!DOCTYPE html><html><body>${fragment}</body></html>`;
+
+      const [fromFragment, fromWrapped] = await Promise.all([
+        htmlExtractor.extract(fragment, { format: 'markdown' }),
+        htmlExtractor.extract(wrapped, { format: 'markdown' }),
+      ]);
+
+      expect(fromFragment.content).toBe(fromWrapped.content);
+      expect(fromFragment.content).toContain('magnitude 7.5 event');
+      expect(fromFragment.content).toContain('Second paragraph');
+    });
+
+    it.each([
+      [
+        'fragment opening with <title>',
+        '<title>Event Summary</title><p>Details about the event in prose.</p>',
+        'Details about the event',
+      ],
+      [
+        'fragment opening with <body>',
+        '<body><p>Details about the event in prose.</p></body>',
+        'Details about the event',
+      ],
+      [
+        'fragment opening with <!DOCTYPE html>',
+        '<!DOCTYPE html><p>Details about the event in prose.</p>',
+        'Details about the event',
+      ],
+      [
+        'plain text without tags',
+        'Plain text report without any surrounding HTML markup.',
+        'Plain text report',
+      ],
+    ])('extracts content from a %s (#941)', async (_label, input, expected) => {
+      const result = await htmlExtractor.extract(input, { format: 'markdown' });
+      expect(result.content).toContain(expected);
+    });
+
     it('accepts an explicit request context', async () => {
       const { requestContextService } = await import('@/utils/internal/requestContext.js');
       const ctx = requestContextService.createRequestContext({

@@ -172,7 +172,7 @@ export interface ExtractArticleResult {
  */
 export class HtmlExtractor {
   /**
-   * Extracts the main article content from an HTML string.
+   * Extracts the main article content from an HTML document or fragment.
    *
    * Async only for the lazy loading of `defuddle` and `linkedom` and for
    * Defuddle's node entry, which can await the fallback extractors `useAsync`
@@ -183,7 +183,7 @@ export class HtmlExtractor {
    * should run it off its serving thread (a worker thread or a child process),
    * so one request cannot stall every other request on the process.
    *
-   * @param html - Raw HTML string to extract from.
+   * @param html - Raw HTML document or fragment to extract from.
    * @param options - Optional extraction options (format, URL, content selector, etc.).
    * @param context - Optional context for correlated logging and error metadata. The
    *   handler `Context` is accepted directly.
@@ -251,7 +251,13 @@ export class HtmlExtractor {
     );
 
     try {
-      const { document } = parseHTML(trimmed);
+      let { document } = parseHTML(trimmed);
+      // linkedom parses a fragment without an `<html>` documentElement, which
+      // causes Defuddle to return empty content (or throw on plain text); wrap
+      // it as a document while leaving full HTML documents on the direct path (#941).
+      if (document.documentElement?.tagName.toUpperCase() !== 'HTML') {
+        ({ document } = parseHTML(`<!DOCTYPE html><html><body>${trimmed}</body></html>`));
+      }
       const result = await Defuddle(document, options?.url, defuddleOptions);
 
       logger.debug(
