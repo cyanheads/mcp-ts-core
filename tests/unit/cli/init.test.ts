@@ -303,6 +303,9 @@ describe('CLI init command', () => {
       ),
     ).devDependencies;
     expect(JSON.parse(packageJson).devDependencies).toEqual(templateDevDeps);
+    // The pin keeps one @opentelemetry/api installed only at the framework's own range (#936).
+    const frameworkDeps = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).dependencies;
+    expect(templateDevDeps['@opentelemetry/api']).toBe(frameworkDeps['@opentelemetry/api']);
     expect(vitestConfig).toContain("name: 'smoke'");
     expect(vitestConfig).toContain("name: 'integration'");
     expect(vitestConfig).toContain("name: 'fuzz'");
@@ -655,10 +658,17 @@ describe('repository ignore rules for env files', () => {
   });
 
   it.each(['.dockerignore', 'templates/_.dockerignore'])(
-    '%s keeps every env file and lane buildinfo out of the build context',
+    '%s keeps every env file, lane buildinfo, nested OS junk, and .vitest out of the build context (#949)',
     (file) => {
+      const lines = readFileSync(join(ROOT, file), 'utf8').split(/\r?\n/);
       expect(dockerignoreEnvLines(join(ROOT, file))).toEqual(['.env*']);
-      expect(readFileSync(join(ROOT, file), 'utf8').split(/\r?\n/)).toContain('.tsbuildinfo.*');
+      expect(lines).toContain('.tsbuildinfo.*');
+      expect(lines).toContain('.vitest/');
+      expect(lines).toContain('**/.DS_Store');
+      expect(lines).toContain('**/.DS_Store?');
+      expect(lines).toContain('**/._*');
+      expect(lines).toContain('**/ehthumbs.db');
+      expect(lines).toContain('**/Thumbs.db');
     },
   );
 });
