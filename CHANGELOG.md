@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.13.28](changelog/0.13.x/0.13.28.md) — 2026-12-26 · 🛡️ Security
+
+Hardens the DuckDB SQL gate, upgrades MCP SDK to ^2.6.0 and fast-check to 5.x, standardizes Retry-After and upstream/default recovery hints, guards against split @opentelemetry/api installs, and fixes argument pre-validation, BigInt error projection, and DuckDB error handling.
+
 ## [0.13.27](changelog/0.13.x/0.13.27.md) — 2026-12-13
 
 Upgrades MCP SDK to ^2.5.0 with SDK OpenTelemetry instrumentation, bounded SDK span attributes, and logger routing; fixes HTTP shutdown, session drain, bind cleanup, heartbeat shutdown, auth headers, prompt validation issues, and Node 26 resource leaks; ships scaffold script typechecking and rewrites devcheck.
