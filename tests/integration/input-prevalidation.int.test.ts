@@ -46,7 +46,7 @@ const handler = (input: Args) => ({
 const aliased = tool('prevalidation_aliased', {
   description: 'Looks a drug up.',
   input: sharedInput(),
-  inputAliases: { drug_name: 'drug', substance: 'drug' },
+  inputAliases: { drug_name: 'drug', substance: 'drug', _limit: 'maxResults' },
   output: sharedOutput,
   handler,
   format: (result) => [
@@ -194,6 +194,18 @@ describe('tool argument pre-validation (#453, #452, #234, #707, #602, #616, #599
       expect(result.content).toEqual([
         { type: 'text', text: '**aspirin** — 5 max, statuses: RECRUITING, ACTIVE' },
       ]);
+    });
+
+    it('delivers an underscore alias of an optional field, and an alias in another case style (#717, #952)', async () => {
+      const client = await session();
+      const result = await client.callTool({
+        name: 'prevalidation_aliased',
+        arguments: { drugName: 'aspirin', _limit: 3 } as never,
+      });
+
+      expect(result.isError).toBeUndefined();
+      expect(result.structuredContent).toEqual({ drug: 'aspirin', maxResults: 3, statuses: [] });
+      expect(result.content).toEqual([{ type: 'text', text: '**aspirin** — 3 max, statuses: ' }]);
     });
 
     it('rescues a quoted number, a lone string for a list, and nulls for optional fields (#707, #602, #616)', async () => {

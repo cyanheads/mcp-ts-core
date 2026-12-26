@@ -19,6 +19,7 @@ import { z } from 'zod';
 
 import { resetConfig } from '@/config/index.js';
 import { type ComposeOptions, composeServices } from '@/core/app.js';
+import { resource } from '@/mcp-server/resources/utils/resourceDefinition.js';
 import { tool } from '@/mcp-server/tools/utils/toolDefinition.js';
 import { createHttpApp } from '@/mcp-server/transports/http/httpTransport.js';
 import { MODERN_PROTOCOL_REVISION } from '@/mcp-server/types.js';
@@ -240,6 +241,23 @@ describe.each<Era>(['legacy', 'modern'])('skills on the %s era', (era) => {
     ]);
     const directory = await request('resources/directory/read', { uri: 'skill://demo-guide' });
     expect(urisOf(directory, 'resources')).toEqual([SKILL_URI, 'skill://demo-guide/references']);
+  });
+
+  it("reads a server's own overlapping template before the skills template", async () => {
+    const own = resource('skill://demo-guide/references/{file}', {
+      description: 'Serves a reference file of its own.',
+      mimeType: 'text/plain',
+      params: z.object({ file: z.string().describe('File name') }),
+      handler: ({ file }) => `own ${file}`,
+    });
+    const { request } = await open(era, { skills: guideTree(), resources: [own] });
+
+    expect((await request('resources/read', { uri: IDS_URI })).result?.contents).toEqual([
+      expect.objectContaining({ uri: IDS_URI, text: expect.stringContaining('own ids.md') }),
+    ]);
+    expect((await request('resources/read', { uri: SKILL_URI })).result?.contents).toEqual([
+      expect.objectContaining({ uri: SKILL_URI, text: GUIDE_MD }),
+    ]);
   });
 
   it(`carries ttlMs / cacheScope on skills results only on 2026-07-28 (${era})`, async () => {

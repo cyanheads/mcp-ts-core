@@ -1,8 +1,9 @@
 /**
  * @fileoverview The pre-parse stages of tool argument handling — drop
  * client-added root keys (#453) and rewrite key aliases (#452) — run drop-first,
- * or alias-first for the retry (#563), each attempt carrying what it changed
- * for the parse to report or record. Emits nothing itself.
+ * again to fill what a dropped alias names (#717), or alias-first for the retry
+ * (#563), each attempt carrying what it changed for the parse to report or
+ * record. Emits nothing itself.
  * @module src/mcp-server/tools/utils/arguments/prevalidation
  */
 
@@ -25,9 +26,9 @@ import type { AnyToolDefinition, ToolInputSchema } from '../toolDefinition.js';
 export interface InputHandlingOptions {
   /**
    * Rewrite an undeclared root key whose case-folded form (`-`/`_` stripped,
-   * lowercased) matches exactly one declared key. `false` leaves declared
-   * `inputAliases` working and restores rejection for undeclared variants.
-   * Default `true`.
+   * lowercased) matches exactly one declared key, or, where it matches none,
+   * a declared `inputAliases` name. `false` leaves declared aliases working as
+   * spelled and restores rejection for undeclared variants. Default `true`.
    */
   caseStyleAliases?: boolean;
   /**
@@ -44,9 +45,12 @@ export interface InputHandlingOptions {
   coerce?: boolean;
   /**
    * Additional root keys to drop when the tool does not declare them, on top of
-   * the built-in client artifacts (`_meta`, `tool_call_description`,
-   * `toolCallId`). `false` disables the stage, so every undeclared key is
-   * rejected by name as it was before. Default: the built-in list only.
+   * the built-in client artifacts: `_meta`, `tool_call_description`, and
+   * `toolCallId`, plus `intent` and `toolName` on a tool that gives the name no
+   * meaning of its own (no declared key and no `inputAliases` entry case-folds
+   * to it). A key listed here is dropped without that condition.
+   * `false` disables the stage, so every undeclared key is rejected by name as
+   * it was before. Default: the built-in list only.
    */
   ignoreKeys?: readonly string[] | false;
 }
@@ -57,6 +61,15 @@ export interface InputHandlingOptions {
  * on `params`, not inside `arguments`; the other two are call bookkeeping.
  */
 const BUILT_IN_IGNORED_KEYS: readonly string[] = ['_meta', 'tool_call_description', 'toolCallId'];
+
+/**
+ * Client bookkeeping whose names are also ordinary argument names: the
+ * client's own name for the tool (#942), and the model's one-line purpose for
+ * the call (#951). Dropped only where {@link namesArgument} says the tool gives
+ * the name no meaning, since a tool declaring `tool_name`, or aliasing `intent`
+ * to `purpose`, reads the value.
+ */
+const ORDINARY_IGNORED_KEYS: readonly string[] = ['intent', 'toolName'];
 
 /**
  * What the ignored-key counter reports for a key the underscore heuristic
@@ -78,7 +91,7 @@ interface PrevalidationReport {
   /**
    * Undeclared underscore-prefixed root keys the drop stage discarded, in
    * argument order. An ignore-list drop is never listed: it is a client
-   * artifact the model did not write and cannot remove.
+   * artifact, so no correction to it would change the outcome.
    */
   readonly ignored: readonly string[];
 }
@@ -154,7 +167,7 @@ interface VariantPlan {
 
 /** Everything the step needs about a definition's `input`, derived once. */
 interface InputPlan {
-  /** Every variant's root keys. The drop stage's "declared" set — see {@link dropIgnoredKeys}. */
+  /** Every variant's root keys. The drop stage's "declared" set — see {@link discardsIn}. */
   readonly allKeys: ReadonlySet<string>;
   /** Any variant left open by its author. */
   readonly anyOpen: boolean;
@@ -168,6 +181,11 @@ interface InputPlan {
 
 const plans = new WeakMap<object, InputPlan>();
 
+/** Case-folded alias name → the declared key its aliases name, or `null` when they name different ones. */
+type AliasFolds = ReadonlyMap<string, string | null>;
+
+const aliasFolds = new WeakMap<object, AliasFolds>();
+
 /**
  * `Max-Results`, `max_results`, and `maxResults` all fold to `maxresults`.
  *
@@ -178,6 +196,22 @@ const plans = new WeakMap<object, InputPlan>();
 export function foldArgumentKey(key: string): string {
   return key.replaceAll(/[-_]/g, '').toLowerCase();
 }
+
+/** The {@link AliasFolds} of a definition's `inputAliases`, memoized on that object. */
+function aliasFoldsFor({ inputAliases = NO_ALIASES }: AnyToolDefinition): AliasFolds {
+  const cached = aliasFolds.get(inputAliases);
+  if (cached) return cached;
+  const folds = new Map<string, string | null>();
+  for (const [alias, target] of Object.entries(inputAliases)) {
+    const fold = foldArgumentKey(alias);
+    folds.set(fold, folds.has(fold) && folds.get(fold) !== target ? null : target);
+  }
+  aliasFolds.set(inputAliases, folds);
+  return folds;
+}
+
+/** The aliases of a definition that declares none. */
+const NO_ALIASES: Record<string, string> = {};
 
 /**
  * True when the author opened the object themselves. `.strict()` also records a
@@ -266,23 +300,48 @@ function selectVariant(plan: InputPlan, args: Record<string, unknown>): VariantP
 }
 
 /**
- * The keys the drop stage discards whenever the tool does not declare them: the
- * built-in client artifacts plus the server's own `input.ignoreKeys`. Empty
- * when the stage is off, since nothing is then treated as a client artifact.
+ * Whether the tool gives `key` a meaning: some variant declares a key it
+ * case-folds to, or `inputAliases` names it in any spelling. A fold two keys
+ * share counts too: which one was meant is for the rejection to ask.
  */
-function ignoreListFor(options: InputHandlingOptions | undefined): ReadonlySet<string> {
-  if (options?.ignoreKeys === false) return new Set();
-  return new Set([...BUILT_IN_IGNORED_KEYS, ...(options?.ignoreKeys ?? [])]);
+function namesArgument(def: AnyToolDefinition, plan: InputPlan, key: string): boolean {
+  const fold = foldArgumentKey(key);
+  return (
+    plan.variants.some((variant) => variant.plan.folded.has(fold)) || aliasFoldsFor(def).has(fold)
+  );
+}
+
+/**
+ * The keys the drop stage discards whenever the tool does not declare them: the
+ * built-in client artifacts, the {@link ORDINARY_IGNORED_KEYS} this tool gives
+ * no meaning, and the server's own `input.ignoreKeys`.
+ */
+function ignoreListFor(
+  def: AnyToolDefinition,
+  plan: InputPlan,
+  ignoreKeys: readonly string[] = [],
+): ReadonlySet<string> {
+  return new Set([
+    ...BUILT_IN_IGNORED_KEYS,
+    ...ORDINARY_IGNORED_KEYS.filter((key) => !namesArgument(def, plan, key)),
+    ...ignoreKeys,
+  ]);
 }
 
 // ---------------------------------------------------------------------------
 // Stage — key aliases (#452)
 // ---------------------------------------------------------------------------
 
+/** Which pre-parse stage claims a key both would act on — see {@link applyAliases}. */
+type StageOrder = 'alias-first' | 'drop-first' | 'fill-dropped';
+
 /**
- * Rewrites root keys to their canonical spelling in two passes: the definition's
- * declared `inputAliases`, then — unless `caseStyleAliases: false` — any
- * undeclared key whose case-folded form names exactly one declared key.
+ * Rewrites root keys to their canonical spelling in passes: the definition's
+ * declared `inputAliases`, then — unless `caseStyleAliases: false` — each
+ * undeclared key whose case-folded form names exactly one declared key, then
+ * each that folds to no declared key and to an alias (#952). A key's own
+ * spelling so comes before an alias's, whatever order the caller sent them in.
+ * A fold two aliases share is read only when both name the same key.
  *
  * A rewrite applies only when the target key is absent. With both present the
  * arguments pass through and the strict rejection fires, and the alias is
@@ -293,15 +352,22 @@ function ignoreListFor(options: InputHandlingOptions | undefined): ReadonlySet<s
  * against the raw body before dispatch, so a later rewrite would hand the
  * handler a value no intermediary attested.
  *
- * `unfolded` names keys the case-style pass never folds. The alias-first retry
- * passes the ignore list, since there the drop has not yet removed a client
- * artifact: `_meta` stays the client's, whatever a tool declares as `meta`. A
- * declared alias still fires for one — naming it is the author's call, as
- * declaring the key itself is (#563).
+ * `discards` are the keys the drop stage takes, and `order` says which of them
+ * this stage may rewrite first:
+ *
+ * - **`drop-first`** — none.
+ * - **`fill-dropped`** — a declared alias only the underscore rule takes (`_q`),
+ *   after every other pass, so it fills its target only if nothing else the
+ *   caller sent did (#717).
+ * - **`alias-first`** — every declared alias, an ignore-listed one included,
+ *   since naming it is the author's call, as declaring the key itself is (#563),
+ *   and an underscore spelling of a declared key. An ignore-listed key is never
+ *   folded: `_meta` stays the client's, whatever a tool declares as `meta`. Nor
+ *   is an underscore spelling of an alias, which stays a client artifact.
  *
  * Returns the rewrites in the order they were made, and again in argument order
  * for the rejection report, with each declined alias mapped to its target.
- * `heldTarget` reads the same rules for a key that never reached this stage —
+ * `heldTarget` reads the same rules for a key this stage left for the drop —
  * an underscore-rule drop of the drop-first order — and names the target the
  * key stands for when the arguments already hold it: such a key is an alias
  * sent beside its target, which the alias-first order would decline. It runs
@@ -313,11 +379,13 @@ function applyAliases(
   args: Record<string, unknown>,
   plan: InputPlan,
   options: InputHandlingOptions | undefined,
-  unfolded: ReadonlySet<string>,
+  order: StageOrder,
+  discards: Discards,
 ): AliasRewrite {
   const changes: PrevalidationChange[] = [];
   const declared = def.inputAliases;
   const caseStyle = options?.caseStyleAliases !== false;
+  const aliasFirst = order === 'alias-first';
   const variant = plan.anyOpen || (!declared && !caseStyle) ? undefined : selectVariant(plan, args);
   if (!variant) {
     return { args, aliased: [], changes, declined: NO_DECLINES, heldTarget: NO_TARGET };
@@ -359,27 +427,48 @@ function applyAliases(
     else move(alias, target, kind);
   };
 
-  for (const [alias, target] of Object.entries(declared ?? {})) resolve(alias, target, 'declared');
+  /** The declared key `key` spells in another case style. */
+  const foldedTarget = (key: string): string | undefined =>
+    variant.folded.get(foldArgumentKey(key)) ?? undefined;
+
+  const aliases = Object.entries(declared ?? {});
+  for (const [alias, target] of aliases) {
+    if (aliasFirst || !discards.has(alias)) resolve(alias, target, 'declared');
+  }
 
   if (caseStyle) {
     /**
      * Snapshot first: `move` only ever removes an undeclared key and adds a
      * declared one, so the remaining candidates are unaffected.
      */
-    for (const key of Object.keys(current())) {
-      if (variant.keys.has(key) || unfolded.has(key)) continue;
-      const target = variant.folded.get(foldArgumentKey(key));
+    const undeclared = Object.keys(current()).filter((key) => !variant.keys.has(key));
+    for (const key of undeclared) {
+      const rule = discards.get(key);
+      if (rule !== undefined && !(aliasFirst && rule === UNDERSCORE_RULE)) continue;
+      const target = foldedTarget(key);
       if (target) resolve(key, target, 'case_style');
+    }
+    if (declared) {
+      const folds = aliasFoldsFor(def);
+      for (const key of undeclared) {
+        const fold = foldArgumentKey(key);
+        const target = variant.folded.has(fold) ? undefined : folds.get(fold);
+        if (target && !discards.has(key)) resolve(key, target, 'case_style');
+      }
+    }
+  }
+
+  if (order === 'fill-dropped') {
+    for (const [alias, target] of aliases) {
+      if (discards.get(alias) === UNDERSCORE_RULE) resolve(alias, target, 'declared');
     }
   }
 
   const heldTarget = (key: string): string | undefined => {
     // The alias-first order tries a declared alias first, then the case fold.
     const named = declared && Object.hasOwn(declared, key) ? declared[key] : undefined;
-    const target =
-      named !== undefined && reaches(key, named)
-        ? named
-        : (caseStyle && variant.folded.get(foldArgumentKey(key))) || undefined;
+    const folded = caseStyle ? foldedTarget(key) : undefined;
+    const target = named !== undefined && reaches(key, named) ? named : folded;
     return target !== undefined && reaches(key, target) && Object.hasOwn(current(), target)
       ? target
       : undefined;
@@ -405,7 +494,7 @@ interface AliasRewrite {
   changes: PrevalidationChange[];
   /** Each alias left in place because its target was present, mapped to that target. */
   declined: ReadonlyMap<string, string>;
-  /** The target a key the stage never saw stands for, when the arguments hold it. */
+  /** The target a key the stage left for the drop stands for, when the arguments hold it. */
   heldTarget: (key: string) => string | undefined;
 }
 
@@ -419,8 +508,8 @@ const NO_TARGET = (): undefined => undefined;
  * Groups an attempt's declined aliases by target, each with every key the
  * caller sent for that target in argument order — `undefined` when none was
  * declined. `args` is the caller's own object, so a key the drop discarded
- * keeps its place. `dropped` are the underscore-rule drops that ran before the
- * alias stage, each declined when it stands for a target the arguments hold.
+ * keeps its place. `dropped` are the attempt's underscore-rule drops, each
+ * declined when it stands for a target the arguments hold.
  */
 function collisionsIn(
   args: Record<string, unknown>,
@@ -451,8 +540,14 @@ function collisionsIn(
 // ---------------------------------------------------------------------------
 
 /**
- * Drops a root key the tool does not declare when it is either underscore-
- * prefixed or on the ignore list. Three boundaries:
+ * Root keys the drop stage takes, in argument order, each with the rule it
+ * reports: the ignore-list entry that matched, or {@link UNDERSCORE_RULE}.
+ */
+type Discards = ReadonlyMap<string, string>;
+
+/**
+ * The root keys the drop stage takes: those the tool does not declare that are
+ * either underscore-prefixed or on the ignore list. Three boundaries:
  *
  * - **A declared key is never dropped**, including a declared underscore-prefixed
  *   one. On a union root "declared" is every variant's root keys, since the
@@ -463,31 +558,42 @@ function collisionsIn(
  *   key.** Otherwise a misspelled `_cursor` would be silently dropped instead of
  *   rejected by name, which is the failure #232 removed. The ignore list still
  *   applies there.
- *
- * A key the alias stage would have rewritten is dropped here like any other on
- * the first attempt; the alias-first retry is what reaches it (#563).
+ */
+function discardsIn(
+  def: AnyToolDefinition,
+  args: Record<string, unknown>,
+  plan: InputPlan,
+  options: InputHandlingOptions | undefined,
+): Discards {
+  const discards = new Map<string, string>();
+  const ignoreKeys = options?.ignoreKeys;
+  if (ignoreKeys === false || plan.anyOpen) return discards;
+
+  const ignoreList = ignoreListFor(def, plan, ignoreKeys);
+  for (const key of Object.keys(args)) {
+    if (plan.allKeys.has(key)) continue;
+    if (ignoreList.has(key)) discards.set(key, key);
+    else if (!plan.underscoreDeclared && key.startsWith('_')) discards.set(key, UNDERSCORE_RULE);
+  }
+  return discards;
+}
+
+/**
+ * Drops each of `discards` the alias stage left in `args`.
  *
  * Returns every drop in argument order, and the underscore-rule drops again for
  * the rejection report — an ignore-list drop is a client artifact and is never
  * reported.
  */
-function dropIgnoredKeys(
+function dropKeys(
   args: Record<string, unknown>,
-  plan: InputPlan,
-  options: InputHandlingOptions | undefined,
-  ignoreList: ReadonlySet<string>,
+  discards: Discards,
 ): { args: Record<string, unknown>; changes: PrevalidationChange[]; ignored: string[] } {
   const changes: PrevalidationChange[] = [];
   const ignored: string[] = [];
-  if (options?.ignoreKeys === false || plan.anyOpen) return { args, changes, ignored };
-
-  const underscoreRule = !plan.underscoreDeclared;
-
   let kept: Record<string, unknown> | undefined;
-  for (const key of Object.keys(args)) {
-    if (plan.allKeys.has(key)) continue;
-    const listed = ignoreList.has(key);
-    if (!listed && !(underscoreRule && key.startsWith('_'))) continue;
+  for (const [key, rule] of discards) {
+    if (!Object.hasOwn(args, key)) continue;
     /**
      * Spread copies own properties by definition, so a caller's own `__proto__`
      * survives as a key instead of re-prototyping the copy; `delete` on that own
@@ -495,8 +601,8 @@ function dropIgnoredKeys(
      */
     kept ??= { ...args };
     delete kept[key];
-    if (!listed) ignored.push(key);
-    changes.push({ kind: 'dropped', key, rule: listed ? key : UNDERSCORE_RULE });
+    if (rule === UNDERSCORE_RULE) ignored.push(key);
+    changes.push({ kind: 'dropped', key, rule });
   }
   return { args: kept ?? args, changes, ignored };
 }
@@ -505,19 +611,17 @@ function dropIgnoredKeys(
 // Public entry points
 // ---------------------------------------------------------------------------
 
-/** No key the case-style pass declines to fold. */
-const NO_KEYS: ReadonlySet<string> = new Set();
-
 /**
- * Runs both pre-parse stages in one order and collects what they changed.
- * Emits nothing: the parse has not yet decided which attempt the handler
- * receives.
+ * Runs both pre-parse stages under one order and collects what they changed.
+ * The keys the drop takes are settled first, so the alias stage can leave them
+ * to it, or claim them, as `order` says ({@link applyAliases}). Emits nothing:
+ * the parse has not yet decided which attempt the handler receives.
  */
 function runStages(
   def: AnyToolDefinition,
   args: unknown,
   options: InputHandlingOptions | undefined,
-  order: 'alias-first' | 'drop-first',
+  order: StageOrder,
 ): PrevalidatedArguments {
   if (args === null || typeof args !== 'object' || Array.isArray(args)) {
     return { args, changes: [] };
@@ -528,25 +632,13 @@ function runStages(
 
   const record = args as Record<string, unknown>;
   if (namesOnlyDeclaredKeys(plan, record)) return { args, changes: NO_CHANGES };
-  const ignoreList = ignoreListFor(options);
 
-  if (order === 'drop-first') {
-    /**
-     * The drop has already removed every undeclared ignore-listed key, so the
-     * case-style pass folds whatever is left.
-     */
-    const drop = dropIgnoredKeys(record, plan, options, ignoreList);
-    const rewrite = applyAliases(def, drop.args, plan, options, NO_KEYS);
-    const changes = [...drop.changes, ...rewrite.changes];
-    return attempt(rewrite.args, changes, rewrite.aliased, drop.ignored, () =>
-      collisionsIn(record, rewrite, drop.ignored),
-    );
-  }
-  const rewrite = applyAliases(def, record, plan, options, ignoreList);
-  const drop = dropIgnoredKeys(rewrite.args, plan, options, ignoreList);
+  const discards = discardsIn(def, record, plan, options);
+  const rewrite = applyAliases(def, record, plan, options, order, discards);
+  const drop = dropKeys(rewrite.args, discards);
   const changes = [...rewrite.changes, ...drop.changes];
   return attempt(drop.args, changes, rewrite.aliased, drop.ignored, () =>
-    collisionsIn(record, rewrite, []),
+    collisionsIn(record, rewrite, drop.ignored),
   );
 }
 
@@ -583,9 +675,9 @@ function attempt(
 }
 
 /**
- * Runs the pre-parse half of the step in its first order — drop client-added
- * keys, then rewrite key aliases — and returns the arguments to parse, with
- * what the two stages changed that the caller wrote.
+ * Runs the pre-parse half of the step in its first order — a key the drop takes
+ * is dropped, and the rest are read as aliases — and returns the arguments to
+ * parse, with what the two stages changed.
  *
  * `args` is the caller's own object when nothing applied. Non-object arguments
  * are handed straight back: the schema's own rejection already says what
@@ -600,30 +692,71 @@ export function prevalidateToolArguments(
 }
 
 /**
- * The retry for a call whose first attempt failed (#563): the same stages with
- * the alias stage first, so a key the drop discarded — an underscore spelling
- * of a declared key, a declared `_q` alias, an ignore-listed key a declared
- * alias names — reaches the rewrite. An underscore-prefixed key the alias stage
- * cannot resolve is still dropped after it.
+ * The attempt that replaces one the parse accepted after dropping a declared
+ * `_q` alias (#717): the same stages, with that alias filling its target. The
+ * value would otherwise be lost without a word, since the call validates
+ * without it. Every other key the first order dropped stays dropped, as the
+ * call never needed it.
  *
- * `undefined` when there is nothing to retry: the first attempt dropped no key,
- * or this order hands the parse the same arguments, which would only repeat
- * the first attempt's failure.
+ * `undefined` when the first attempt dropped no such alias, or none that this
+ * order fills: something else the caller sent holds the target, or the selected
+ * variant declares none.
  */
-export function prevalidateAliasFirst(
+export function prevalidateFillingDropped(
   def: AnyToolDefinition,
   args: unknown,
   first: PrevalidatedArguments,
   options: InputHandlingOptions | undefined,
 ): PrevalidatedArguments | undefined {
-  if (!first.changes.some((change) => change.kind === 'dropped')) return undefined;
-  const retry = runStages(def, args, options, 'alias-first');
-  // A drop means the arguments were an object, and both orders hand back one.
+  const { inputAliases } = def;
+  const dropsAlias =
+    inputAliases !== undefined &&
+    first.changes.some(
+      (change) =>
+        change.kind === 'dropped' &&
+        change.rule === UNDERSCORE_RULE &&
+        Object.hasOwn(inputAliases, change.key),
+    );
+  return dropsAlias ? rerun(def, args, first, options, 'fill-dropped') : undefined;
+}
+
+/**
+ * The retry for a call whose attempt failed (#563): the same stages with the
+ * alias stage first, so a key the drop discarded — an underscore spelling of a
+ * declared key, a key a declared alias names — reaches the rewrite. An
+ * underscore-prefixed key the alias stage cannot resolve is still dropped after
+ * it.
+ *
+ * `undefined` when there is nothing to retry: the attempt dropped no key, or
+ * this order hands the parse the same arguments, which would only repeat the
+ * attempt's failure.
+ */
+export function prevalidateAliasFirst(
+  def: AnyToolDefinition,
+  args: unknown,
+  failed: PrevalidatedArguments,
+  options: InputHandlingOptions | undefined,
+): PrevalidatedArguments | undefined {
+  return failed.changes.some((change) => change.kind === 'dropped')
+    ? rerun(def, args, failed, options, 'alias-first')
+    : undefined;
+}
+
+/** The stages run again in `order`, or `undefined` when that hands the parse the arguments `previous` did. */
+function rerun(
+  def: AnyToolDefinition,
+  args: unknown,
+  previous: PrevalidatedArguments,
+  options: InputHandlingOptions | undefined,
+  order: StageOrder,
+): PrevalidatedArguments | undefined {
+  const next = runStages(def, args, options, order);
+  // `previous` dropped a key, so the arguments were an object, and every order hands back one.
   const same = sameArguments(
-    retry.args as Record<string, unknown>,
-    first.args as Record<string, unknown>,
+    next.args as Record<string, unknown>,
+    previous.args as Record<string, unknown>,
   );
-  return same ? undefined : retry;
+  return same ? undefined : next;
 }
 
 /**

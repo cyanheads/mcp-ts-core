@@ -6,7 +6,7 @@
  */
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -24,9 +24,6 @@ import {
 import { CPU_COST_TIMEOUT_MS, expectLinearCost } from '../../../helpers/cpu-time.js';
 
 const PRESETS: CommonMarkPreset[] = ['commonmark', 'gfm'];
-
-/** What a parse must yield: the input with CR and CRLF read as LF. */
-const asParsed = (text: string) => text.replace(/\r\n?/g, '\n');
 
 /**
  * Text drawn from printable ASCII, whitespace of every kind, non-BMP and
@@ -162,7 +159,7 @@ function expectSlotReadBack(slot: Slot, text: string, preset: CommonMarkPreset):
   const { wrap, block, runs } = SLOTS[slot];
   const { blocks, inlines } = readCommonMarkInlines(wrap(escapeMarkdownInline(text)), preset);
   expect(blocks, JSON.stringify(text)).toContain(block);
-  expect(inlines, JSON.stringify(text)).toEqual(runs(asParsed(text)));
+  expect(inlines, JSON.stringify(text)).toEqual(runs(text));
 }
 
 /** Slots holding a value of one line, and the presets each is read under; a table is GFM only. */
@@ -235,8 +232,30 @@ describe('escapeMarkdownInline', () => {
     }
   });
 
-  it('reads CR and CRLF line breaks back as LF', () => {
-    expect(readCommonMark(escapeMarkdownInline('a\r\nb\rc'))).toBe('a\nb\nc');
+  it.each(PRESETS)('preserves CR and CRLF line breaks verbatim under %s (#930)', (preset) => {
+    expect(escapeMarkdownInline('a\r\nb')).toBe('a&#13;\\\nb');
+    expect(escapeMarkdownInline('a\rb')).toBe('a&#13;b');
+    expect(escapeMarkdownInline('a\r\n')).toBe('a&#13;&#10;');
+    expect(escapeMarkdownInline('a\r')).toBe('a&#13;');
+    expect(escapeMarkdownInline('\r\n')).toBe('&#13;&#10;');
+    expect(escapeMarkdownInline('\r')).toBe('&#13;');
+    for (const text of [
+      'a\nb',
+      'a\r\nb',
+      'a\rb',
+      'a\r\nb\rc',
+      'a\r\n',
+      'a\r',
+      '\r\n',
+      '\r',
+      'a  \r\nb',
+      'a\r  ',
+      '  \r  ',
+      'a\\\rb',
+      'a\\\r\nb',
+    ]) {
+      expect(readCommonMark(escapeMarkdownInline(text), preset), JSON.stringify(text)).toBe(text);
+    }
   });
 
   it('leaves text with no syntax-forming run unchanged', () => {
@@ -262,10 +281,15 @@ describe('escapeMarkdownInline', () => {
     expect(escapeMarkdownInline('>=1')).toBe('\\>=1');
   });
 
-  it('encodes edge whitespace and line breaks as references and hard breaks', () => {
-    expect(escapeMarkdownInline('  padded\t')).toBe('&#32;&#32;padded&#9;');
+  it('encodes only the outermost edge whitespace character as a reference (#957)', () => {
+    expect(escapeMarkdownInline('  padded\t')).toBe('&#32; padded&#9;');
     expect(escapeMarkdownInline('a\nb')).toBe('a\\\nb');
     expect(escapeMarkdownInline('a\n')).toBe('a&#10;');
+    expect(escapeMarkdownInline(`${' '.repeat(40)}^^^^^`)).toBe(`&#32;${' '.repeat(39)}^^^^^`);
+    expect(escapeMarkdownInline(`abc${' '.repeat(5)}`)).toBe('abc    &#32;');
+    expect(escapeMarkdownInline(' ')).toBe('&#32;');
+    expect(escapeMarkdownInline('  ')).toBe('&#32;&#32;');
+    expect(escapeMarkdownInline('     ')).toBe('&#32;   &#32;');
   });
 
   it('is the identity on the empty string', () => {
@@ -296,11 +320,16 @@ describe('escapeMarkdownInline', () => {
     expect(escapeMarkdownInline('#######')).toBe('\\#######');
     expect(escapeMarkdownInline('#######\t')).toBe('\\#######&#9;');
     expect(escapeMarkdownInline('a\n########')).toBe('a\\\n\\########');
-    // Text after the run, or edge whitespace before it, already keeps it out of a closing sequence.
+    // Text after the run, or single-char edge whitespace before it, keeps it out of a closing
+    // sequence; an indent of 2+ chars ending in a literal space/tab needs the last # escaped (#957).
     for (const [text, expected] of [
       ['####### foo', '####### foo'],
       ['####### #', '####### \\#'],
       [' #######', '&#32;#######'],
+      ['  #', '&#32; \\#'],
+      ['  ##', '&#32; #\\#'],
+      ['\t ##', '&#9; #\\#'],
+      [' \t##', '&#32;\t#\\#'],
       ['a #######', 'a ######\\#'],
     ] as const) {
       expect(escapeMarkdownInline(text), JSON.stringify(text)).toBe(expected);
@@ -308,10 +337,11 @@ describe('escapeMarkdownInline', () => {
   });
 
   it.each(PRESETS)(
-    'reads a value made only of # back in a heading, bare and after a label, under %s',
+    'reads a value made only of # (bare, indented, and after a label) back in a heading under %s',
     (preset) => {
-      for (const length of [1, 6, 7, 8, 12, 40]) {
+      for (const length of [1, 2, 6, 7, 8, 12, 40]) {
         expectSlotReadBack('heading', '#'.repeat(length), preset);
+        expectSlotReadBack('heading', `  ${'#'.repeat(length)}`, preset);
         expectSlotReadBack('heading after a label', '#'.repeat(length), preset);
       }
     },
@@ -337,10 +367,10 @@ describe('escapeMarkdownInline', () => {
       ['a  \v', 'a  \v'],
       ['a \v ', 'a \v&#32;'],
       ['　a\tb\t', '&#12288;a\tb&#9;'],
-      ['a  b\n  c \t', 'a  b\\\n&#32;&#8195;c&#32;&#9;'],
+      ['a  b\n  c \t', 'a  b\\\n&#32; c &#9;'],
       ['\v \va b\v \v', '\v \va b\v \v'],
       ['x  #', 'x  \\#'],
-      ['x # \t', 'x #&#32;&#9;'],
+      ['x # \t', 'x # &#9;'],
     ] as const) {
       expect(escapeMarkdownInline(text), JSON.stringify(text)).toBe(expected);
     }
@@ -358,7 +388,7 @@ describe('escapeMarkdownInline', () => {
       expect(escapeMarkdownInline(`a${ch}`), label).toBe(`a${reference}`);
       expect(escapeMarkdownInline(`${ch}a`), label).toBe(`${reference}a`);
       expect(escapeMarkdownInline(`a${ch}${ch}*`), label).toBe(`a${ch}${ch}\\*`);
-      expect(escapeMarkdownInline(`*${ch}${ch}`), label).toBe(`\\*${reference}${reference}`);
+      expect(escapeMarkdownInline(`*${ch}${ch}`), label).toBe(`\\*${ch}${reference}`);
       expect(escapeMarkdownInline(`${ch}\v${ch}`), label).toBe(`${reference}\v${reference}`);
     }
   });
@@ -393,12 +423,13 @@ describe('escapeMarkdownInline', () => {
         'A*p* <b>x</b> [a](b) &copy; _c_ # '.repeat(length / 34),
       ];
       expectLinearCost((length) => {
-        // The edge-whitespace runs at this size, each a reference.
+        // The edge-whitespace runs at this size: only the outermost character becomes a reference.
         for (const unit of EDGE) {
           const run = unit.repeat(length);
-          const references = `&#${unit.codePointAt(0)};`.repeat(length);
-          expect(escapeMarkdownInline(`x${run}`)).toBe(`x${references}`);
-          expect(escapeMarkdownInline(`${run}x`)).toBe(`${references}x`);
+          const ref = `&#${unit.codePointAt(0)};`;
+          const inner = unit.repeat(length - 1);
+          expect(escapeMarkdownInline(`x${run}`)).toBe(`x${inner}${ref}`);
+          expect(escapeMarkdownInline(`${run}x`)).toBe(`${ref}${inner}x`);
         }
         const batch = inputs(length);
         return () => {
@@ -441,8 +472,8 @@ describe('escapeMarkdownInline', () => {
 
   it.each(SINGLE_LINE_SLOTS)(
     'reads arbitrary single-line text back exactly in a %s under %s',
-    (slot, preset) => {
-      fc.assert(
+    async (slot, preset) => {
+      await fc.assert(
         fc.property(slotLine, (text) => {
           fc.pre(text !== '');
           expectSlotReadBack(slot, text, preset);
@@ -454,8 +485,8 @@ describe('escapeMarkdownInline', () => {
 
   it.each(MULTI_LINE_SLOTS)(
     'reads arbitrary multi-line text back exactly in a %s under %s',
-    (slot, preset) => {
-      fc.assert(
+    async (slot, preset) => {
+      await fc.assert(
         fc.property(slotText, (text) => {
           fc.pre(text !== '');
           expectSlotReadBack(slot, text, preset);
@@ -465,10 +496,10 @@ describe('escapeMarkdownInline', () => {
     },
   );
 
-  it.each(PRESETS)('reads back arbitrary text exactly under %s', (preset) => {
-    fc.assert(
+  it.each(PRESETS)('reads back arbitrary text exactly under %s', async (preset) => {
+    await fc.assert(
       fc.property(markdownishText, (text) => {
-        expect(readCommonMark(escapeMarkdownInline(text), preset)).toBe(asParsed(text));
+        expect(readCommonMark(escapeMarkdownInline(text), preset)).toBe(text);
       }),
       { numRuns: 2000 },
     );
@@ -526,7 +557,8 @@ describe('encoder working memory', () => {
     ['escapeMarkdownInline', 'one line, every character escaped', '*', 2 * LENGTH],
     // Each `*` line becomes `\*`, each break a hard break, and the final break `&#10;`.
     ['escapeMarkdownInline', 'one-character lines, each escaped', '*\n', 2 * LENGTH + 3],
-    ['escapeMarkdownInline', 'one line of whitespace, each a reference', ' ', 5 * LENGTH],
+    // A whitespace-only line gets one reference at each end (`&#32;` + middle + `&#32;`).
+    ['escapeMarkdownInline', 'one line of whitespace, edge references only', ' ', LENGTH + 8],
     ['escapeMarkdownInlineWithLiterals', 'one line, nothing escaped', JSON_UNIT, LENGTH],
     ['escapeMarkdownInlineWithLiterals', 'one line, every character escaped', '*', 2 * LENGTH],
   ] as const)(
@@ -592,11 +624,11 @@ describe('markdownLink / markdownImage', () => {
     expect(readCommonMark(markdownLink('', 'javascript:void(0)'))).toBe('javascript:void(0)');
   });
 
-  it('reads back arbitrary labels, titles, and http(s) URLs exactly', () => {
+  it('reads back arbitrary labels, titles, and http(s) URLs exactly', async () => {
     const url = fc
       .tuple(fc.constantFrom('http://', 'https://', 'HTTPS://'), markdownishText)
       .map(([scheme, rest]) => `${scheme}x.io/${rest.replace(/[\r\n]/g, '')}`);
-    fc.assert(
+    await fc.assert(
       fc.property(
         markdownishText,
         url,
@@ -605,14 +637,14 @@ describe('markdownLink / markdownImage', () => {
           for (const preset of PRESETS) {
             expect(readCommonMarkTarget(markdownLink(label, href), preset)).toEqual({
               kind: 'link',
-              text: asParsed(label),
+              text: label,
               title: null,
               url: href,
             });
             expect(readCommonMarkTarget(markdownImage(label, href, title), preset)).toEqual({
               kind: 'image',
-              text: asParsed(label),
-              title: title ? asParsed(title) : null,
+              text: label,
+              title: title || null,
               url: href,
             });
           }

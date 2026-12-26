@@ -42,7 +42,6 @@
 /bun.lock
 /bunfig.toml
 /devcheck.config.json
-/repomix.config.json
 /tsconfig*.json
 /vitest*.config.ts
 /wrangler.jsonc

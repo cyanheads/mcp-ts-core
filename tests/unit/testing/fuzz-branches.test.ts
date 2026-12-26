@@ -3,7 +3,7 @@
  * @module tests/unit/testing/fuzz-branches.test
  */
 
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 
@@ -28,9 +28,9 @@ describe('zodToArbitrary public contract', () => {
     await isolated.loadFc();
   });
 
-  it('honors array minimums larger than the default maximum', () => {
+  it('honors array minimums larger than the default maximum', async () => {
     const schema = z.array(z.string()).min(7);
-    const values = fc.sample(zodToArbitrary(schema), 20);
+    const values = await fc.sample(zodToArbitrary(schema), { numRuns: 20 });
 
     expect(values).toHaveLength(20);
     for (const value of values) {
@@ -44,22 +44,22 @@ describe('zodToArbitrary public contract', () => {
     ['length', z.array(z.string()).length(4)],
     ['nonempty', z.array(z.string()).nonempty()],
     ['min and max', z.array(z.string()).min(2).max(3)],
-  ])('honors the %s array length constraint', (_label, schema) => {
-    const values = fc.sample(zodToArbitrary(schema), 20);
+  ])('honors the %s array length constraint', async (_label, schema) => {
+    const values = await fc.sample(zodToArbitrary(schema), { numRuns: 20 });
 
     expect(values.every((value) => schema.safeParse(value).success)).toBe(true);
   });
 
-  it('generates unconstrained arrays without inventing bounds', () => {
+  it('generates unconstrained arrays without inventing bounds', async () => {
     const schema = z.array(z.string());
-    const values = fc.sample(zodToArbitrary(schema), 40) as string[][];
+    const values = (await fc.sample(zodToArbitrary(schema), { numRuns: 40 })) as string[][];
 
     expect(values.every((value) => value.length <= 5)).toBe(true);
     expect(values.some((value) => value.length > 0)).toBe(true);
   });
 
-  it('falls back to JSON-safe primitives for unsupported schema metadata', () => {
-    const values = fc.sample(zodToArbitrary({}), 40);
+  it('falls back to JSON-safe primitives for unsupported schema metadata', async () => {
+    const values = await fc.sample(zodToArbitrary({}), { numRuns: 40 });
 
     expect(values).toHaveLength(40);
     for (const value of values) {
@@ -72,27 +72,27 @@ describe('zodToArbitrary public contract', () => {
     }
   });
 
-  it('generates schema-valid samples for finite object nesting beyond depth six', () => {
+  it('generates schema-valid samples for finite object nesting beyond depth six', async () => {
     let schema: z.ZodType = z.string();
     for (let depth = 0; depth < 8; depth++) {
       schema = z.object({ child: schema });
     }
 
-    const values = fc.sample(zodToArbitrary(schema), 20);
+    const values = await fc.sample(zodToArbitrary(schema), { numRuns: 20 });
     expect(values.every((value) => schema.safeParse(value).success)).toBe(true);
   });
 
-  it('generates schema-valid samples for finite array nesting beyond depth six', () => {
+  it('generates schema-valid samples for finite array nesting beyond depth six', async () => {
     let schema: z.ZodType = z.string();
     for (let depth = 0; depth < 8; depth++) {
       schema = z.array(schema);
     }
 
-    const values = fc.sample(zodToArbitrary(schema), 10);
+    const values = await fc.sample(zodToArbitrary(schema), { numRuns: 10 });
     expect(values.every((value) => schema.safeParse(value).success)).toBe(true);
   });
 
-  it('terminates a self-referential schema with an empty array', () => {
+  it('terminates a self-referential schema with an empty array', async () => {
     const category: z.ZodType = z.object({
       name: z.string().describe('Name'),
       get children() {
@@ -100,7 +100,7 @@ describe('zodToArbitrary public contract', () => {
       },
     });
 
-    const values = fc.sample(zodToArbitrary(category), 10);
+    const values = await fc.sample(zodToArbitrary(category), { numRuns: 10 });
 
     expect(values.every((value) => category.safeParse(value).success)).toBe(true);
     expect(values.every((value) => (value as { children: unknown[] }).children.length === 0)).toBe(
@@ -108,7 +108,7 @@ describe('zodToArbitrary public contract', () => {
     );
   });
 
-  it('terminates mutually recursive schemas', () => {
+  it('terminates mutually recursive schemas', async () => {
     const author: z.ZodType = z.object({
       name: z.string().describe('Name'),
       get books() {
@@ -122,29 +122,29 @@ describe('zodToArbitrary public contract', () => {
       },
     });
 
-    const values = fc.sample(zodToArbitrary(author), 10);
+    const values = await fc.sample(zodToArbitrary(author), { numRuns: 10 });
     expect(values.every((value) => author.safeParse(value).success)).toBe(true);
   });
 
-  it('treats a node reused in sibling positions as finite, not recursive', () => {
+  it('treats a node reused in sibling positions as finite, not recursive', async () => {
     const shared = z.string().min(2);
     const schema = z.object({ left: shared, right: z.object({ nested: shared }) });
 
-    const values = fc.sample(zodToArbitrary(schema), 20);
+    const values = await fc.sample(zodToArbitrary(schema), { numRuns: 20 });
     expect(values.every((value) => schema.safeParse(value).success)).toBe(true);
   });
 
-  it('yields a finite arbitrary for an unsatisfiable required self-reference', () => {
+  it('yields a finite arbitrary for an unsatisfiable required self-reference', async () => {
     const unsatisfiable: z.ZodType = z.object({
       get self() {
         return unsatisfiable;
       },
     });
 
-    expect(() => fc.sample(zodToArbitrary(unsatisfiable), 3)).not.toThrow();
+    expect(await fc.sample(zodToArbitrary(unsatisfiable), { numRuns: 3 })).toHaveLength(3);
   });
 
-  it('omits a recursive optional field rather than nesting forever', () => {
+  it('omits a recursive optional field rather than nesting forever', async () => {
     const node: z.ZodType = z.object({
       id: z.string().describe('Identifier'),
       get parent() {
@@ -152,13 +152,15 @@ describe('zodToArbitrary public contract', () => {
       },
     });
 
-    const values = fc.sample(zodToArbitrary(node), 10) as Array<{ parent?: unknown }>;
+    const values = (await fc.sample(zodToArbitrary(node), { numRuns: 10 })) as Array<{
+      parent?: unknown;
+    }>;
 
     expect(values.every((value) => node.safeParse(value).success)).toBe(true);
     expect(values.every((value) => value.parent === undefined)).toBe(true);
   });
 
-  it('nulls a recursive nullable field rather than nesting forever', () => {
+  it('nulls a recursive nullable field rather than nesting forever', async () => {
     const node: z.ZodType = z.object({
       id: z.string().describe('Identifier'),
       get parent() {
@@ -166,13 +168,15 @@ describe('zodToArbitrary public contract', () => {
       },
     });
 
-    const values = fc.sample(zodToArbitrary(node), 10) as Array<{ parent: unknown }>;
+    const values = (await fc.sample(zodToArbitrary(node), { numRuns: 10 })) as Array<{
+      parent: unknown;
+    }>;
 
     expect(values.every((value) => node.safeParse(value).success)).toBe(true);
     expect(values.every((value) => value.parent === null)).toBe(true);
   });
 
-  it('drops a recursive defaulted field so the schema resolves its default', () => {
+  it('drops a recursive defaulted field so the schema resolves its default', async () => {
     const node: z.ZodType = z.object({
       id: z.string().describe('Identifier'),
       get parent() {
@@ -180,13 +184,15 @@ describe('zodToArbitrary public contract', () => {
       },
     });
 
-    const values = fc.sample(zodToArbitrary(node), 10) as Array<{ parent: unknown }>;
+    const values = (await fc.sample(zodToArbitrary(node), { numRuns: 10 })) as Array<{
+      parent: unknown;
+    }>;
 
     expect(values.every((value) => value.parent === undefined)).toBe(true);
     expect(node.safeParse(values[0]).success).toBe(true);
   });
 
-  it('drops union members that cannot terminate and keeps the ones that can', () => {
+  it('drops union members that cannot terminate and keeps the ones that can', async () => {
     const branching: z.ZodType = z.object({
       id: z.string().describe('Identifier'),
       get next() {
@@ -194,13 +200,15 @@ describe('zodToArbitrary public contract', () => {
       },
     });
 
-    const values = fc.sample(zodToArbitrary(branching), 10) as Array<{ next: unknown }>;
+    const values = (await fc.sample(zodToArbitrary(branching), { numRuns: 10 })) as Array<{
+      next: unknown;
+    }>;
 
     expect(values.every((value) => branching.safeParse(value).success)).toBe(true);
     expect(values.every((value) => typeof value.next === 'string')).toBe(true);
   });
 
-  it('stops expanding a schema whose getters mint a fresh node on every access', () => {
+  it('stops expanding a schema whose getters mint a fresh node on every access', async () => {
     const makeFresh = (): z.ZodType =>
       z.object({
         get child() {
@@ -208,21 +216,21 @@ describe('zodToArbitrary public contract', () => {
         },
       });
 
-    expect(() => fc.sample(zodToArbitrary(makeFresh()), 1)).not.toThrow();
+    expect(await fc.sample(zodToArbitrary(makeFresh()), { numRuns: 1 })).toHaveLength(1);
   });
 
-  it('resolves the tightest bound when array constraints are declared twice', () => {
+  it('resolves the tightest bound when array constraints are declared twice', async () => {
     const schema = z.array(z.string()).min(2).min(4).max(9).max(6);
-    const values = fc.sample(zodToArbitrary(schema), 20) as string[][];
+    const values = (await fc.sample(zodToArbitrary(schema), { numRuns: 20 })) as string[][];
 
     expect(values.every((value) => value.length >= 4 && value.length <= 6)).toBe(true);
     expect(values.every((value) => schema.safeParse(value).success)).toBe(true);
   });
 
-  it('yields an arbitrary for an array whose bounds cannot be satisfied', () => {
+  it('yields an arbitrary for an array whose bounds cannot be satisfied', async () => {
     const schema = z.array(z.string()).min(6).max(2);
 
-    expect(() => fc.sample(zodToArbitrary(schema), 3)).not.toThrow();
+    expect(await fc.sample(zodToArbitrary(schema), { numRuns: 3 })).toHaveLength(3);
   });
 });
 

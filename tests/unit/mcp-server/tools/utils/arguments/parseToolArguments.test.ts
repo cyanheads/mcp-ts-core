@@ -229,6 +229,78 @@ const declaresListed = tool('prevalidation_declares_listed', {
   handler: record,
 });
 
+/** One tool per way an author gives a client's bookkeeping name a meaning. */
+const query = z.string().describe('Search query.');
+const readsClientName = {
+  declared: tool('prevalidation_names_declared', {
+    description: 'Declares the names themselves.',
+    input: z.object({
+      query,
+      intent: z.string().optional().describe('Intent label.'),
+      toolName: z.string().optional().describe('Tool to look up.'),
+    }),
+    output: ok,
+    handler: record,
+  }),
+  folded: tool('prevalidation_names_folded', {
+    description: 'Declares other spellings of the names.',
+    input: z.object({
+      query,
+      Intent: z.string().optional().describe('Intent label.'),
+      tool_name: z.string().optional().describe('Tool to look up.'),
+    }),
+    output: ok,
+    handler: record,
+  }),
+  aliased: tool('prevalidation_names_aliased', {
+    description: 'Declares aliases for the names.',
+    input: z.object({
+      query,
+      purpose: z.string().optional().describe('Purpose.'),
+      target: z.string().optional().describe('Tool to look up.'),
+    }),
+    inputAliases: { intent: 'purpose', toolName: 'target' },
+    output: ok,
+    handler: record,
+  }),
+  aliasedFolded: tool('prevalidation_names_aliased_folded', {
+    description: 'Declares aliases that are other spellings of the names.',
+    input: z.object({
+      query,
+      purpose: z.string().optional().describe('Purpose.'),
+      target: z.string().optional().describe('Tool to look up.'),
+    }),
+    inputAliases: { Intent: 'purpose', tool_name: 'target' },
+    output: ok,
+    handler: record,
+  }),
+  ambiguous: tool('prevalidation_names_ambiguous', {
+    description: 'Declares two keys each name folds to.',
+    input: z.object({
+      query,
+      Intent: z.string().optional().describe('Intent label.'),
+      INTENT: z.string().optional().describe('Intent code.'),
+      tool_name: z.string().optional().describe('Tool to look up.'),
+      'tool-name': z.string().optional().describe('Tool to skip.'),
+    }),
+    output: ok,
+    handler: record,
+  }),
+  otherVariant: tool('prevalidation_names_variant', {
+    description: 'Declares other spellings of the names on one variant.',
+    input: z.discriminatedUnion('mode', [
+      z.object({ mode: z.literal('search').describe('Search.'), query }),
+      z.object({
+        mode: z.literal('lookup').describe('Look up.'),
+        Intent: z.string().describe('Intent label.'),
+        tool_name: z.string().describe('Tool to look up.'),
+      }),
+    ]),
+    output: ok,
+    handler: record,
+  }),
+};
+
 const openRoot = tool('prevalidation_open', {
   description: 'Open root accepting unknown keys outright.',
   input: z.object({ query: z.string().describe('Search query.') }).passthrough(),
@@ -263,6 +335,78 @@ const aliased = tool('prevalidation_aliased', {
   description: 'Declares argument aliases.',
   input: z.object({ drug: z.string().describe('Drug name.') }),
   inputAliases: { drug_name: 'drug', substance: 'drug' },
+  output: ok,
+  handler: record,
+});
+
+/** Declares an alias of an optional key beside a required one, so an underscore key can need the retry. */
+const capped = tool('prevalidation_capped', {
+  description: 'Searches, with a result cap an alias names.',
+  input: z.object({
+    query: z.string().describe('Search query.'),
+    maxResults: z.number().optional().describe('Most results.'),
+  }),
+  inputAliases: { cap: 'maxResults', _q: 'query' },
+  output: ok,
+  handler: record,
+});
+
+/** Every way a call can spell an alias, beside each boundary a rewrite keeps (#952). */
+const aliasVariants = tool('prevalidation_alias_variants', {
+  description: 'Declares aliases a caller spells in other case styles.',
+  input: z.object({
+    minpowerkw: z.number().optional().describe('Minimum power in kW.'),
+    query: z.string().optional().describe('Search query.'),
+    code: z.string().optional().describe('Code.'),
+    meta: z.string().optional().describe('Caller-supplied metadata.'),
+  }),
+  inputAliases: {
+    min_power: 'minpowerkw',
+    // Folds to the declared `code`, which wins: only the exact `CODE` names `query`.
+    CODE: 'query',
+    // Two aliases of one fold that name different keys.
+    'search-term': 'query',
+    search_term: 'code',
+    // Two aliases of one fold that name one key.
+    free_text: 'query',
+    'free-text': 'query',
+  },
+  output: ok,
+  handler: record,
+});
+
+const headerAliased = tool('prevalidation_header_aliased', {
+  description: 'Aliases a routing argument mirrored into a request header.',
+  input: z.object({
+    query: z.string().describe('Search query.'),
+    regionCode: headerParam(z.string(), 'Region').describe('Deployment region.'),
+  }),
+  inputAliases: { deploy_region: 'regionCode' },
+  output: ok,
+  handler: record,
+});
+
+const unionAliased = tool('prevalidation_union_aliased', {
+  description: 'Aliases one key of each variant.',
+  input: z.discriminatedUnion('mode', [
+    z.object({
+      mode: z.literal('byId').describe('By ID.'),
+      recordId: z.string().describe('Record ID.'),
+    }),
+    z.object({
+      mode: z.literal('byName').describe('By name.'),
+      fullName: z.string().describe('Name.'),
+    }),
+  ]),
+  inputAliases: { accession_no: 'recordId', person_name: 'fullName' },
+  output: ok,
+  handler: record,
+});
+
+const openAliased = tool('prevalidation_open_aliased', {
+  description: 'Declares an alias on a root that accepts any key.',
+  input: z.object({ query: z.string().optional().describe('Search query.') }).passthrough(),
+  inputAliases: { free_text: 'query' },
   output: ok,
   handler: record,
 });
@@ -359,6 +503,29 @@ const unionList = tool('prevalidation_union_list', {
 const underscoreAliased = tool('prevalidation_underscore_alias', {
   description: 'Declares an underscore-prefixed alias.',
   input: z.object({ query: z.string().describe('Search query.') }),
+  inputAliases: { _q: 'query' },
+  output: ok,
+  handler: record,
+});
+
+/** The reproduction of #717: the target of an underscore alias is optional. */
+const underscoreOptional = tool('prevalidation_underscore_optional', {
+  description: 'Declares underscore-prefixed aliases of an optional key.',
+  input: z.object({
+    query: z.string().optional().describe('Search query.'),
+    limit: z.number().optional().describe('Most results.'),
+  }),
+  inputAliases: { _q: 'query', _search: 'query', text: 'query' },
+  output: ok,
+  handler: record,
+});
+
+const underscoreUnion = tool('prevalidation_underscore_union', {
+  description: 'Declares an underscore-prefixed alias of a key one variant takes.',
+  input: z.discriminatedUnion('mode', [
+    z.object({ mode: z.literal('byName'), query: z.string().optional().describe('Name.') }),
+    z.object({ mode: z.literal('byId'), id: z.string().optional().describe('ID.') }),
+  ]),
   inputAliases: { _q: 'query' },
   output: ok,
   handler: record,
@@ -1090,6 +1257,95 @@ describe('tool argument pre-validation', () => {
       expect(seen).toEqual({ query: 'x', _meta: 'kept', toolCallId: 'kept' });
     });
 
+    describe.each(['intent', 'toolName'])(
+      '%s, also an ordinary argument name (#942, #951)',
+      (key) => {
+        it('is dropped from a tool that gives the name no meaning, on the built-in rule', async () => {
+          const result = await call(search, { query: 'x', [key]: 'v' });
+
+          expect(result.isError).toBeUndefined();
+          expect(seen).toEqual({ query: 'x' });
+          expect(adds('mcp.input.ignored_key')).toEqual([
+            { 'mcp.tool.name': 'prevalidation_search', 'mcp.input.ignore_rule': key },
+          ]);
+        });
+
+        it('goes unmentioned when the call fails on something else', async () => {
+          const result = await call(search, { [key]: 'v' });
+
+          expect(envelope(result).message).toBe(
+            'Input validation error: Invalid arguments for tool prevalidation_search: query: Invalid input: expected string, received undefined',
+          );
+          expect(envelope(result).data?.input).toBeUndefined();
+          expect(text(result)).not.toContain(key);
+        });
+
+        it('reaches a tool that declares the name, another spelling of it, or an alias for either', async () => {
+          const folded = { intent: 'Intent', toolName: 'tool_name' }[key] as string;
+          const target = { intent: 'purpose', toolName: 'target' }[key] as string;
+
+          await call(readsClientName.declared, { query: 'x', [key]: 'v' });
+          expect(seen).toEqual({ query: 'x', [key]: 'v' });
+          await call(readsClientName.folded, { query: 'x', [key]: 'v' });
+          expect(seen).toEqual({ query: 'x', [folded]: 'v' });
+          await call(readsClientName.aliased, { query: 'x', [key]: 'v' });
+          expect(seen).toEqual({ query: 'x', [target]: 'v' });
+          seen = undefined;
+          await call(readsClientName.aliasedFolded, { query: 'x', [key]: 'v' });
+          expect(seen).toEqual({ query: 'x', [target]: 'v' });
+          expect(adds('mcp.input.ignored_key')).toEqual([]);
+        });
+
+        it.each([
+          ['two declared keys share its spelling', readsClientName.ambiguous, { query: 'x' }, {}],
+          [
+            'case-style rewriting is off beside an alias for another spelling of it',
+            readsClientName.aliasedFolded,
+            { query: 'x' },
+            { caseStyleAliases: false },
+          ],
+          [
+            'only another variant declares a spelling of it',
+            readsClientName.otherVariant,
+            { mode: 'search', query: 'x' },
+            {},
+          ],
+          [
+            'case-style rewriting is off beside a declared spelling',
+            readsClientName.folded,
+            { query: 'x' },
+            { caseStyleAliases: false },
+          ],
+          ['the drop stage is off', search, { query: 'x' }, { ignoreKeys: false as const }],
+        ])('is rejected by name when %s', async (_label, def, args, input) => {
+          const result = await call(def, { ...args, [key]: 'v' }, input);
+
+          expect(seen).toBeUndefined();
+          expect(envelope(result).message).toContain(`Unrecognized key: "${key}"`);
+        });
+
+        it('is dropped whatever the tool declares when the server lists it itself', async () => {
+          const result = await call(
+            readsClientName.folded,
+            { query: 'x', [key]: 'v' },
+            { ignoreKeys: [key] },
+          );
+
+          expect(result.isError).toBeUndefined();
+          expect(seen).toEqual({ query: 'x' });
+        });
+      },
+    );
+
+    it.each(['purpose', 'reason', 'Intent', 'tool_name', 'tool'])(
+      'still rejects the undeclared key %s, which is on no list',
+      async (key) => {
+        const result = await call(search, { query: 'x', [key]: 'v' });
+
+        expect(envelope(result).message).toContain(`Unrecognized key: "${key}"`);
+      },
+    );
+
     it('drops a server-configured extra key', async () => {
       const result = await call(
         search,
@@ -1292,6 +1548,118 @@ describe('tool argument pre-validation', () => {
       );
 
       expect(envelope(result).message).toContain('Unrecognized key: "max_results"');
+    });
+
+    it.each([['minPower'], ['min-power'], ['MIN_POWER'], ['minpower']])(
+      'rewrites the case-style variant %s of a declared alias to the key it names (#952)',
+      async (key) => {
+        const result = await call(aliasVariants, { [key]: 50 });
+
+        expect(result.isError).toBeUndefined();
+        expect(seen).toEqual({ minpowerkw: 50 });
+        expect(adds('mcp.input.aliased')).toEqual([
+          {
+            'mcp.tool.name': 'prevalidation_alias_variants',
+            'mcp.input.target': 'minpowerkw',
+            'mcp.input.alias_kind': 'case_style',
+          },
+        ]);
+      },
+    );
+
+    it('counts the alias as the author spelled it as declared', async () => {
+      await call(aliasVariants, { min_power: 50 });
+
+      expect(seen).toEqual({ minpowerkw: 50 });
+      expect(adds('mcp.input.aliased')).toEqual([
+        expect.objectContaining({ 'mcp.input.alias_kind': 'declared' }),
+      ]);
+    });
+
+    it('reads a fold a declared key and an alias share as the declared key (#952)', async () => {
+      await call(aliasVariants, { Code: 'c' });
+      expect(seen).toEqual({ code: 'c' });
+
+      await call(aliasVariants, { CODE: 'c' });
+      expect(seen).toEqual({ query: 'c' });
+    });
+
+    it('rewrites a fold two aliases share only where both name one key (#952)', async () => {
+      const agree = await call(aliasVariants, { freeText: 'x' });
+      expect(agree.isError).toBeUndefined();
+      expect(seen).toEqual({ query: 'x' });
+
+      seen = undefined;
+      const differ = await call(aliasVariants, { searchTerm: 'x' });
+      expect(seen).toBeUndefined();
+      expect(envelope(differ).message).toContain('Unrecognized key: "searchTerm"');
+    });
+
+    it('matches a declared alias only as spelled under caseStyleAliases: false (#952)', async () => {
+      const off = { caseStyleAliases: false };
+      const variant = await call(aliasVariants, { minPower: 50 }, off);
+      expect(envelope(variant).message).toContain('Unrecognized key: "minPower"');
+
+      const exact = await call(aliasVariants, { min_power: 50 }, off);
+      expect(exact.isError).toBeUndefined();
+      expect(seen).toEqual({ minpowerkw: 50 });
+    });
+
+    it("names an alias's variant beside its target as an alias (#952)", async () => {
+      const result = await call(aliasVariants, { minPower: 50, minpowerkw: 60 });
+
+      expect(envelope(result).data?.recovery?.hint).toBe(
+        'minPower is an alias of minpowerkw; send one of them, not both.',
+      );
+    });
+
+    it("resolves an alias's variant against the selected union variant (#952)", async () => {
+      const selected = await call(unionAliased, { mode: 'byId', accessionNo: 'r1' });
+      expect(selected.isError).toBeUndefined();
+      expect(seen).toEqual({ mode: 'byId', recordId: 'r1' });
+
+      const other = await call(unionAliased, { mode: 'byId', recordId: 'r1', personName: 'x' });
+      expect(envelope(other).message).toContain('Unrecognized key: "personName"');
+    });
+
+    it("never rewrites an alias's variant to a headerParam target or on an open root (#952)", async () => {
+      const header = await call(headerAliased, { query: 'x', deployRegion: 'us-west' });
+      expect(envelope(header).message).toContain('Unrecognized key: "deployRegion"');
+
+      const open = await call(openAliased, { freeText: 'x' });
+      expect(open.isError).toBeUndefined();
+      expect(seen).toEqual({ freeText: 'x' });
+    });
+
+    it('leaves an underscore spelling of an alias a client artifact, in either order (#952)', async () => {
+      await call(aliasVariants, { query: 'x', _minPower: 50 });
+      expect(seen).toEqual({ query: 'x' });
+      expect(adds('mcp.input.ignored_key')).toHaveLength(1);
+
+      // The alias-first retry runs for `_query`, and reads no more of `_cap` than the first order.
+      const retried = await call(capped, { _query: 'x', _Cap: 'lots' });
+      expect(retried.isError).toBeUndefined();
+      expect(seen).toEqual({ query: 'x' });
+    });
+
+    it("fills a key from its own spelling before an alias's, whichever came first (#952)", async () => {
+      for (const args of [
+        { _query: 'x', Cap: 3, max_results: 5 },
+        { _query: 'x', max_results: 5, Cap: 3 },
+      ]) {
+        const result = await call(capped, args);
+        expect(envelope(result).message).toContain('Unrecognized key: "Cap"');
+        expect(envelope(result).data?.input).toEqual({
+          aliased: expect.arrayContaining([{ alias: 'max_results', target: 'maxResults' }]),
+          ignored: [],
+        });
+      }
+    });
+
+    it('never folds an ignore-listed key onto an alias or a declared key (#952)', async () => {
+      await call(aliasVariants, { query: 'x', _meta: 'y' });
+
+      expect(seen).toEqual({ query: 'x' });
     });
 
     it('emits one counter increment and one debug log per rewrite', async () => {
@@ -1826,6 +2194,103 @@ describe('tool argument pre-validation', () => {
   });
 
   // -----------------------------------------------------------------------
+  // #717 — a declared underscore alias reaches an optional target
+  // -----------------------------------------------------------------------
+
+  describe('a declared underscore alias of an optional key (#717)', () => {
+    it.each([
+      ['alone', { _q: 'x' }, { query: 'x' }],
+      ['beside another key', { _q: 'x', limit: 5 }, { query: 'x', limit: 5 }],
+      ['beside a client artifact', { _q: 'x', _meta: {}, _page: 2 }, { query: 'x' }],
+    ])('reaches the handler sent %s', async (_label, args, expected) => {
+      const result = await call(underscoreOptional, args);
+
+      expect(result.isError).toBeUndefined();
+      expect(seen).toEqual(expected);
+      expect(adds('mcp.input.aliased')).toEqual([
+        {
+          'mcp.tool.name': 'prevalidation_underscore_optional',
+          'mcp.input.target': 'query',
+          'mcp.input.alias_kind': 'declared',
+        },
+      ]);
+      expect(debugLines("dropped client-added argument key '_q'")).toEqual([]);
+    });
+
+    it.each([
+      ['its target', { _q: 'x', query: 'y' }],
+      ['a case variant of its target', { _q: 'x', QUERY: 'y' }],
+      ['another alias of its target', { _q: 'x', text: 'y' }],
+    ])('is still dropped beside %s, which validates as before', async (_label, args) => {
+      const result = await call(underscoreOptional, args);
+
+      expect(result.isError).toBeUndefined();
+      expect(seen).toEqual({ query: 'y' });
+      expect(adds('mcp.input.ignored_key')).toEqual([
+        {
+          'mcp.tool.name': 'prevalidation_underscore_optional',
+          'mcp.input.ignore_rule': 'underscore_prefix',
+        },
+      ]);
+    });
+
+    it('drops the second of two underscore aliases of one key', async () => {
+      const result = await call(underscoreOptional, { _search: 'y', _q: 'x' });
+
+      expect(result.isError).toBeUndefined();
+      expect(seen).toEqual({ query: 'x' });
+      expect(debugLines("dropped client-added argument key '_search'")).toHaveLength(1);
+    });
+
+    it('still drops an undeclared underscore spelling of the key', async () => {
+      const result = await call(underscoreOptional, { _query: 'x', limit: 5 });
+
+      expect(result.isError).toBeUndefined();
+      expect(seen).toEqual({ limit: 5 });
+    });
+
+    it("reports the alias under its target when the target refuses the value, as a required key's is", async () => {
+      const result = await call(underscoreOptional, { _q: true, limit: 5 });
+
+      expect(seen).toBeUndefined();
+      expect(envelope(result).data?.recovery?.hint).toBe(
+        'Send query as a string, not a boolean. Validated _q as query.',
+      );
+    });
+
+    it('keeps what the alias-first retry rescues beside it when its target is required', async () => {
+      const result = await call(capped, { _q: 'x', _max_results: 5 });
+
+      expect(result.isError).toBeUndefined();
+      expect(seen).toEqual({ query: 'x', maxResults: 5 });
+      expect(adds('mcp.input.ignored_key')).toEqual([]);
+    });
+
+    it('fills its target in a call that validates only once repaired', async () => {
+      const result = await call(underscoreOptional, { _q: 7, limit: '5' });
+
+      expect(result.isError).toBeUndefined();
+      expect(seen).toEqual({ query: '7', limit: 5 });
+    });
+
+    it('is dropped where the selected union variant declares no such key', async () => {
+      const other = await call(underscoreUnion, { mode: 'byId', _q: 'x' });
+      expect(other.isError).toBeUndefined();
+      expect(seen).toEqual({ mode: 'byId' });
+
+      await call(underscoreUnion, { mode: 'byName', _q: 'x' });
+      expect(seen).toEqual({ mode: 'byName', query: 'x' });
+    });
+
+    it('is dropped when the server lists it as a client key', async () => {
+      const result = await call(underscoreOptional, { _q: 'x' }, { ignoreKeys: ['_q'] });
+
+      expect(result.isError).toBeUndefined();
+      expect(seen).toEqual({});
+    });
+  });
+
+  // -----------------------------------------------------------------------
   // #639 — an alias sent beside its target is named as one, not as unknown
   // -----------------------------------------------------------------------
 
@@ -1993,6 +2458,18 @@ describe('tool argument pre-validation', () => {
       expect(envelope(result).data?.recovery?.hint).toBe(
         'Send pageSize as a number, not a string. ' +
           '_query is an alias of query; send one of them, not both.',
+      );
+    });
+
+    it('names no case-style variant as an alias under caseStyleAliases: false', async () => {
+      const result = await call(
+        paged,
+        { _query: 'x', query: 'y', pageSize: 'z' },
+        { caseStyleAliases: false },
+      );
+
+      expect(envelope(result).data?.recovery?.hint).toBe(
+        'Send pageSize as a number, not a string. Dropped undeclared key _query.',
       );
     });
 
@@ -6469,6 +6946,87 @@ describe('tool argument pre-validation', () => {
         expect(envelope(result).data?.recovery?.hint).toBe(expected);
         expect(text(result)).toContain(`Recovery: ${expected}`);
       }
+    });
+  });
+
+  // -----------------------------------------------------------------------
+  // #917 — a rule that reports on an absent key speaks for itself
+  // -----------------------------------------------------------------------
+
+  describe('a custom issue on an absent key (#917)', () => {
+    const optionalText = (description: string) => z.string().optional().describe(description);
+    /** The reproduction: one of two keys, reported on the first. */
+    const oneOfTwo = tool('prevalidation_one_of_two', {
+      description: 'Takes a query or a filter.',
+      input: z
+        .object({ q: optionalText('Query.'), a: optionalText('Filter.') })
+        .superRefine((value, ctx) => {
+          if (value.q === undefined && value.a === undefined) {
+            ctx.addIssue({ code: 'custom', path: ['q'], message: 'Provide q, or a.' });
+          }
+        }),
+      output: ok,
+      handler: record,
+    });
+    /** The same rule with no words of its own, which Zod reports as `Invalid input`. */
+    const unexplained = tool('prevalidation_unexplained', {
+      description: 'Takes a query or a filter, and does not say so.',
+      input: z
+        .object({ q: optionalText('Query.'), a: optionalText('Filter.') })
+        .refine((value) => value.q !== undefined || value.a !== undefined, { path: ['q'] }),
+      output: ok,
+      handler: record,
+    });
+    /** Every other code an absent key can carry. */
+    const required = tool('prevalidation_required_kinds', {
+      description: 'Requires a string, an enum, and a union.',
+      input: z.object({
+        name: z.string().describe('Name.'),
+        kind: z.enum(['a', 'b']).describe('Kind.'),
+        ids: z.union([z.string(), z.array(z.string())]).describe('IDs.'),
+      }),
+      output: ok,
+      handler: record,
+    });
+
+    it("restates the rule's own message, on both client surfaces", async () => {
+      for (const result of [await call(oneOfTwo, {}), await runToolContract(oneOfTwo, {})]) {
+        expect(envelope(result).message).toBe(
+          'Input validation error: Invalid arguments for tool prevalidation_one_of_two: q: Provide q, or a.',
+        );
+        expect(envelope(result).data?.recovery?.hint).toBe('q: Provide q, or a.');
+        // The hint only restates the message, so content[] carries no Recovery: line (#459).
+        expect(text(result)).not.toContain('Recovery:');
+      }
+    });
+
+    it('keeps the restatement beside what the pre-validation step reports', async () => {
+      const result = await call(oneOfTwo, { _page: 2 });
+
+      expect(envelope(result).data?.recovery?.hint).toBe(
+        'q: Provide q, or a. Dropped undeclared key _page.',
+      );
+    });
+
+    it('asks for the key when the rule gives no message, in whatever locale the server set', async () => {
+      const result = await call(unexplained, {});
+      expect(envelope(result).data?.recovery?.hint).toBe('Provide q.');
+
+      const { localeError } = z.config();
+      try {
+        z.config(z.locales.fr());
+        const french = await call(unexplained, {});
+        expect(envelope(french).message).toContain('q: Entrée invalide');
+        expect(envelope(french).data?.recovery?.hint).toBe('Provide q.');
+      } finally {
+        z.config({ localeError });
+      }
+    });
+
+    it('asks for a missing string, enum, or union', async () => {
+      const result = await call(required, {});
+
+      expect(envelope(result).data?.recovery?.hint).toBe('Provide name, kind and ids.');
     });
   });
 

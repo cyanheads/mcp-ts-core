@@ -5,7 +5,7 @@
  * @module tests/utils/security/sanitization.property
  */
 
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import { McpError } from '@/types-global/errors.js';
 import { sanitization } from '@/utils/security/sanitization.js';
@@ -41,7 +41,7 @@ describe('Sanitization Property-Based Tests', () => {
   describe('sanitizeHtml', () => {
     it('output should never contain <script> tags', async () => {
       await fc.assert(
-        fc.asyncProperty(scriptMarkup, async (input) => {
+        fc.property(scriptMarkup, async (input) => {
           const result = await sanitization.sanitizeHtml(input);
           expect(typeof result).toBe('string');
           expect(result.toLowerCase()).not.toContain('<script');
@@ -55,7 +55,7 @@ describe('Sanitization Property-Based Tests', () => {
 
     it('should be idempotent — sanitizing twice gives same result', async () => {
       await fc.assert(
-        fc.asyncProperty(fc.string(), async (input) => {
+        fc.property(fc.string(), async (input) => {
           const once = await sanitization.sanitizeHtml(input);
           const twice = await sanitization.sanitizeHtml(once);
           expect(twice).toBe(once);
@@ -66,7 +66,7 @@ describe('Sanitization Property-Based Tests', () => {
 
     it('output should never contain event handler attributes', async () => {
       await fc.assert(
-        fc.asyncProperty(fc.string(), async (input) => {
+        fc.property(fc.string(), async (input) => {
           const result = await sanitization.sanitizeHtml(input);
           /**
            * Inside a tag only — `on0=` as text content is inert, and a literal
@@ -82,7 +82,7 @@ describe('Sanitization Property-Based Tests', () => {
   describe('sanitizeString (text context)', () => {
     it('output should contain no HTML tags in text mode', async () => {
       await fc.assert(
-        fc.asyncProperty(fc.string(), async (input) => {
+        fc.property(fc.string(), async (input) => {
           const result = await sanitization.sanitizeString(input, {
             context: 'text',
           });
@@ -94,7 +94,7 @@ describe('Sanitization Property-Based Tests', () => {
 
     it('should be idempotent in text mode', async () => {
       await fc.assert(
-        fc.asyncProperty(fc.string(), async (input) => {
+        fc.property(fc.string(), async (input) => {
           const once = await sanitization.sanitizeString(input, { context: 'text' });
           const twice = await sanitization.sanitizeString(once, { context: 'text' });
           expect(twice).toBe(once);
@@ -107,7 +107,7 @@ describe('Sanitization Property-Based Tests', () => {
   describe('sanitizeUrl', () => {
     it('should throw McpError for javascript: URLs', async () => {
       await fc.assert(
-        fc.asyncProperty(fc.string(), async (suffix) => {
+        fc.property(fc.string(), async (suffix) => {
           const input = `javascript:${suffix}`;
           await expect(sanitization.sanitizeUrl(input)).rejects.toThrow(McpError);
         }),
@@ -117,7 +117,7 @@ describe('Sanitization Property-Based Tests', () => {
 
     it('should throw McpError for invalid/empty URLs', async () => {
       await fc.assert(
-        fc.asyncProperty(
+        fc.property(
           fc.string().filter((s) => {
             // Keep only strings that are clearly not valid http(s) URLs — `http:host`
             // without slashes is a valid special-scheme URL, so the scheme alone disqualifies
@@ -134,20 +134,17 @@ describe('Sanitization Property-Based Tests', () => {
 
     it('should preserve valid https URLs', async () => {
       await fc.assert(
-        fc.asyncProperty(
-          fc.webUrl({ withFragments: true, withQueryParameters: true }),
-          async (url) => {
-            expect(await sanitization.sanitizeUrl(url)).toBe(url);
-          },
-        ),
+        fc.property(fc.webUrl({ withFragments: true, withQueryParameters: true }), async (url) => {
+          expect(await sanitization.sanitizeUrl(url)).toBe(url);
+        }),
         { numRuns: 100 },
       );
     });
   });
 
   describe('sanitizeJson', () => {
-    it('should round-trip valid JSON objects', () => {
-      fc.assert(
+    it('should round-trip valid JSON objects', async () => {
+      await fc.assert(
         fc.property(
           fc.record({
             key: fc.string(),
@@ -163,8 +160,8 @@ describe('Sanitization Property-Based Tests', () => {
       );
     });
 
-    it('should throw on invalid JSON strings', () => {
-      fc.assert(
+    it('should throw on invalid JSON strings', async () => {
+      await fc.assert(
         fc.property(
           fc.string().filter((s) => {
             try {
@@ -186,7 +183,7 @@ describe('Sanitization Property-Based Tests', () => {
   describe('sanitizeNumber', () => {
     it('should clamp numbers to min/max range', async () => {
       await fc.assert(
-        fc.asyncProperty(
+        fc.property(
           // Use integer range to avoid subnormal float edge cases
           fc.integer({ min: -1_000_000, max: 1_000_000 }),
           fc.integer({ min: -1_000_000, max: 1_000_000 }),
@@ -207,7 +204,7 @@ describe('Sanitization Property-Based Tests', () => {
 
     it('should throw for NaN and Infinity', async () => {
       await fc.assert(
-        fc.asyncProperty(fc.constantFrom(NaN, Infinity, -Infinity), async (value) => {
+        fc.property(fc.constantFrom(NaN, Infinity, -Infinity), async (value) => {
           await expect(sanitization.sanitizeNumber(value)).rejects.toThrow(McpError);
         }),
         { numRuns: 10 },
@@ -216,7 +213,7 @@ describe('Sanitization Property-Based Tests', () => {
 
     it('should accept any finite number without min/max', async () => {
       await fc.assert(
-        fc.asyncProperty(fc.double({ noNaN: true, noDefaultInfinity: true }), async (value) => {
+        fc.property(fc.double({ noNaN: true, noDefaultInfinity: true }), async (value) => {
           const result = await sanitization.sanitizeNumber(value);
           expect(typeof result).toBe('number');
           expect(result).toBe(value);
@@ -227,7 +224,7 @@ describe('Sanitization Property-Based Tests', () => {
 
     it('should parse valid numeric strings', async () => {
       await fc.assert(
-        fc.asyncProperty(fc.integer({ min: -1_000_000, max: 1_000_000 }), async (value) => {
+        fc.property(fc.integer({ min: -1_000_000, max: 1_000_000 }), async (value) => {
           const result = await sanitization.sanitizeNumber(String(value));
           expect(result).toBe(value);
         }),
@@ -237,10 +234,10 @@ describe('Sanitization Property-Based Tests', () => {
   });
 
   describe('sanitizeForLogging', () => {
-    it('should redact sensitive fields in objects', () => {
+    it('should redact sensitive fields in objects', async () => {
       const sensitiveKeys = ['password', 'token', 'secret', 'authorization'];
 
-      fc.assert(
+      await fc.assert(
         fc.property(fc.constantFrom(...sensitiveKeys), fc.string(), (key, value) => {
           const obj = { [key]: value, safe: 'visible' };
           const result = sanitization.sanitizeForLogging(obj) as Record<string, unknown>;
@@ -252,8 +249,8 @@ describe('Sanitization Property-Based Tests', () => {
       );
     });
 
-    it('should return primitive values unchanged', () => {
-      fc.assert(
+    it('should return primitive values unchanged', async () => {
+      await fc.assert(
         fc.property(
           fc.oneof(
             fc.string(),
@@ -274,8 +271,8 @@ describe('Sanitization Property-Based Tests', () => {
   describe('serializeForLogging', () => {
     const bytes = (text: string) => new TextEncoder().encode(text).length;
 
-    it('caps at the byte limit on a character boundary, as a prefix of the whole payload', () => {
-      fc.assert(
+    it('caps at the byte limit on a character boundary, as a prefix of the whole payload', async () => {
+      await fc.assert(
         fc.property(
           // `binary` strings include lone surrogates and every plane.
           fc.jsonValue({ maxDepth: 4, stringUnit: 'binary' }),

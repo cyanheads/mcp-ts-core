@@ -20,7 +20,7 @@ import {
   UrlElicitationRequiredError,
 } from '@modelcontextprotocol/server';
 import { AjvJsonSchemaValidator } from '@modelcontextprotocol/server/validators/ajv';
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { JsonRpcErrorCode, McpError } from '@/types-global/errors.js';
@@ -3181,9 +3181,9 @@ describe('createToolHandler', () => {
           )[1];
 
         it.each([
-          [31, 'retry after 31', 'retry after 31'],
-          [0, 'retry after 0', 'retry after 0'],
-          [1.5, 'retry after 1.5', 'retry after 1.5'],
+          [31, 'retry after 31 s', 'retry after 31 s'],
+          [0, 'retry after 0 s', 'retry after 0 s'],
+          [1.5, 'retry after 1.5 s', 'retry after 1.5 s'],
           ['120', 'retry after `120`', 'retry after ⟨code_inline:120⟩'],
           [
             'Wed, 21 Oct 2015 07:28:00 GMT',
@@ -3193,7 +3193,7 @@ describe('createToolHandler', () => {
           ['a`b*_c', 'retry after ``a`b*_c``', 'retry after ⟨code_inline:a`b*_c⟩'],
           [' 7 ', 'retry after `  7  `', 'retry after ⟨code_inline: 7 ⟩'],
         ])(
-          'renders %j between retryable and request, reading back as given',
+          'renders %j between retryable and request, a number in seconds and a string as given',
           (value, term, read) => {
             const data = rateLimitData(value);
             const result = buildToolErrorResult(JsonRpcErrorCode.RateLimited, 'Slow down.', data);
@@ -3263,7 +3263,8 @@ describe('createToolHandler', () => {
 
           expect(rendered(result)).toBe(
             'Error: No upstream request slot is open and the wait queue is full.\n\n' +
-              `(reason pacer_shed · retry after 1 · request ${REQUEST_ID})`,
+              'Recovery: A request limit was reached. Wait 1 second before repeating this call, and send fewer calls at once.\n\n' +
+              `(reason pacer_shed · retry after 1 s · request ${REQUEST_ID})`,
           );
           expect(envelope(result).data).toMatchObject({ reason: 'pacer_shed', retryAfter: 1 });
         });
@@ -3554,8 +3555,8 @@ describe('createToolHandler', () => {
           (literal) => literal !== '' && !/[\r\n]/.test(literal) && literal.isWellFormed(),
         );
         const touches = (ch: string | undefined) => ch !== undefined && /[\p{L}\p{N}_]/u.test(ch);
-        const edge = (ch: string | undefined) => ch !== undefined && /[^\S\v]/u.test(ch);
-        const lines = message.replace(/\r\n?/g, '\n').split('\n');
+        const edge = (ch: string | undefined) => ch !== undefined && /[^\S\v\r]/u.test(ch);
+        const lines = message.split('\n');
         return lines
           .map((line) => {
             let start = 0;
@@ -3852,8 +3853,8 @@ describe('createToolHandler', () => {
           ),
         );
 
-      it('reads back exactly, its spans the ones the rule picks, and byte-identically when it picks none', () => {
-        fc.assert(
+      it('reads back exactly, its spans the ones the rule picks, and byte-identically when it picks none', async () => {
+        await fc.assert(
           fc.property(declaredError, ([literals, message]) => {
             const text = rendered(
               buildToolErrorResult(JsonRpcErrorCode.NotFound, message, undefined, literals),

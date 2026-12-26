@@ -9,7 +9,8 @@
  * @module tests/fuzz/session-store.model.fuzz.test
  */
 
-import fc, { type AsyncCommand } from 'fast-check';
+import type { AsyncCommand } from 'fast-check';
+import * as fc from 'fast-check';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
@@ -242,7 +243,7 @@ const commandArbitraries = [
 describe('SessionStore model-based session lifecycle', () => {
   it('preserves identity binding, reachability, and capacity for generated command sequences', async () => {
     await fc.assert(
-      fc.asyncProperty(
+      fc.property(
         fc.commands(commandArbitraries, { maxCommands: 80, size: 'max' }),
         async (commands) => {
           let real: SessionReal | undefined;

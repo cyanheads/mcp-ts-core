@@ -5,7 +5,7 @@
  * @module tests/fuzz/error-handler.fuzz.test
  */
 
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { JsonRpcErrorCode, McpError } from '@/types-global/errors.js';
@@ -52,8 +52,8 @@ const VALID_CODES = new Set(Object.values(JsonRpcErrorCode).filter((v) => typeof
 
 describe('ErrorHandler Fuzz Tests', () => {
   describe('determineErrorCode', () => {
-    it('always returns a valid JsonRpcErrorCode for random Error messages', () => {
-      fc.assert(
+    it('always returns a valid JsonRpcErrorCode for random Error messages', async () => {
+      await fc.assert(
         fc.property(fc.string(), (message) => {
           const code = ErrorHandler.determineErrorCode(new Error(message));
           expect(VALID_CODES.has(code)).toBe(true);
@@ -95,8 +95,8 @@ describe('ErrorHandler Fuzz Tests', () => {
       }
     });
 
-    it('preserves McpError codes', () => {
-      fc.assert(
+    it('preserves McpError codes', async () => {
+      await fc.assert(
         fc.property(fc.constantFrom(...[...VALID_CODES]), fc.string(), (code, message) => {
           const err = new McpError(code as JsonRpcErrorCode, message);
           expect(ErrorHandler.determineErrorCode(err)).toBe(code);
@@ -127,7 +127,7 @@ describe('ErrorHandler Fuzz Tests', () => {
       }
     });
 
-    it('carries a ZodError’s issues whole within 10, and the first 10 with issuesCount past them (#710)', () => {
+    it('carries a ZodError’s issues whole within 10, and the first 10 with issuesCount past them (#710)', async () => {
       /** Rows whose ids must be digits and whose tags at most 3 characters: issues two arrays deep. */
       const Rows = z.array(
         z.object({
@@ -140,7 +140,7 @@ describe('ErrorHandler Fuzz Tests', () => {
         tags: fc.array(fc.string({ maxLength: 6 }), { maxLength: 6 }),
       });
 
-      fc.assert(
+      await fc.assert(
         fc.property(fc.array(row, { maxLength: 12 }), (rows) => {
           const parsed = Rows.safeParse(rows);
           if (parsed.success) return;
@@ -160,8 +160,8 @@ describe('ErrorHandler Fuzz Tests', () => {
   });
 
   describe('handleError', () => {
-    it('always returns an McpError for random thrown values', () => {
-      fc.assert(
+    it('always returns an McpError for random thrown values', async () => {
+      await fc.assert(
         fc.property(fc.string(), (message) => {
           const result = ErrorHandler.handleError(new Error(message), {
             operation: 'fuzz-test',
@@ -194,7 +194,7 @@ describe('ErrorHandler Fuzz Tests', () => {
       }
     });
 
-    it('returns data carrying no stack, cause chain, root cause, or context for any non-McpError throw', () => {
+    it('returns data carrying no stack, cause chain, root cause, or context for any non-McpError throw', async () => {
       // The returned error's `data` reaches the client verbatim; diagnostics, what
       // the cause chain says (#644), and the caller's context belong in the log
       // record alone.
@@ -216,7 +216,7 @@ describe('ErrorHandler Fuzz Tests', () => {
           ),
       );
 
-      fc.assert(
+      await fc.assert(
         fc.property(thrownValue, (thrown) => {
           const result = ErrorHandler.handleError(thrown, {
             operation: 'fuzz-test',
@@ -230,7 +230,7 @@ describe('ErrorHandler Fuzz Tests', () => {
       );
     });
 
-    it('logs a ZodError at any cause depth as its summary, never its JSON of every issue (#736)', () => {
+    it('logs a ZodError at any cause depth as its summary, never its JSON of every issue (#736)', async () => {
       const Rows = z.array(
         z.object({
           id: z.string().regex(/^\d+$/).describe('Row ID'),
@@ -244,7 +244,7 @@ describe('ErrorHandler Fuzz Tests', () => {
       /** A pretty-printed issue's key, as Zod's own `message` writes every one. */
       const ISSUE_JSON = '"code": "';
 
-      fc.assert(
+      await fc.assert(
         fc.property(
           fc.array(row, { maxLength: 12 }),
           fc.integer({ min: 0, max: 3 }),

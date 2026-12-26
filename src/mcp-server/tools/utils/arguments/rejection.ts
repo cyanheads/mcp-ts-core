@@ -6,7 +6,7 @@
  * @module src/mcp-server/tools/utils/arguments/rejection
  */
 
-import type { ZodError } from 'zod';
+import { type ZodError, z } from 'zod';
 
 import { JsonRpcErrorCode, McpError } from '@/types-global/errors.js';
 import { joinNames, terminateSentence } from '@/utils/formatting/sentence.js';
@@ -38,6 +38,11 @@ import {
   withoutMismeasured,
 } from './issues.js';
 import type { AliasCollision, PrevalidatedArguments } from './prevalidation.js';
+
+/** What Zod says for a custom rule given no message of its own, in the locale the server configured. */
+function unexplainedMessage(): string | undefined {
+  return z.custom(() => false).safeParse(undefined).error?.issues[0]?.message;
+}
 
 /** The framework-owned `data.reason` on every argument rejection (#445). */
 export const INVALID_ARGUMENTS_REASON = 'invalid_arguments';
@@ -312,7 +317,10 @@ function wrongTypeSentence(subject: string, expected: string, at: ArgumentAt): s
  * except that every missing required field collapses into one `Provide …`
  * sentence at the first of their positions. An issue no bucket claims is
  * restated as its message line — `start: Must be …`, path included, so
- * identical constraints on different fields stay distinguishable (#493).
+ * identical constraints on different fields stay distinguishable (#493). So is
+ * a custom rule's issue on an absent key, unless Zod filled in its message
+ * ({@link unexplainedMessage}): the author wrote what the call needs, which naming the
+ * one key it sits on would misstate for a rule that takes either of two (#917).
  *
  * The wrong-type sentence names the type the schema received, which says
  * what to send only where that is the caller's own value. A path that ends on
@@ -394,7 +402,8 @@ function buildArgumentRecoveryHint(
 
     const at = argumentOf(rejected, entry.path);
     const absent = isAbsent(at);
-    if (path.length > 0 && absent) {
+    const explained = () => issue.code === 'custom' && issue.message !== unexplainedMessage();
+    if (path.length > 0 && absent && !explained()) {
       if (missingSlot < 0) {
         missingSlot = sentences.length;
         sentences.push('');

@@ -8,7 +8,7 @@
  * @module tests/unit/scripts/clean-mcpb.test
  */
 
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import {
   AGENT_DOC_ENTRY,
@@ -145,7 +145,7 @@ describe('clean-mcpb · agent-doc entry filter', () => {
     expect(filterAgentDocEntries(entries)).toEqual([]);
   });
 
-  it('selects exactly the entries the package-root rule names, over generated paths', () => {
+  it('selects exactly the entries the package-root rule names, over generated paths', async () => {
     const segment = fc.constantFrom(
       'node_modules',
       '@s',
@@ -178,7 +178,7 @@ describe('clean-mcpb · agent-doc entry filter', () => {
         segments.every((name, i) => name !== 'node_modules' || segments[i + 1] !== 'node_modules'),
       )
       .map((segments) => segments.join('/'));
-    fc.assert(
+    await fc.assert(
       fc.property(entry, (path) => {
         expect(AGENT_DOC_ENTRY.test(path), path).toBe(isAgentDoc(path));
       }),
@@ -487,7 +487,7 @@ describe('clean-mcpb · dependency test-suite filter (#849)', () => {
     expect(filterTestSuiteEntries(entries)).toEqual([]);
   });
 
-  it('selects exactly the entries the test-suite rule names, over generated paths', () => {
+  it('selects exactly the entries the test-suite rule names, over generated paths', async () => {
     const segment = fc.constantFrom(
       'node_modules',
       '@s',
@@ -526,7 +526,7 @@ describe('clean-mcpb · dependency test-suite filter (#849)', () => {
         segments.every((name, i) => name !== 'node_modules' || segments[i + 1] !== 'node_modules'),
       )
       .map((segments) => segments.join('/'));
-    fc.assert(
+    await fc.assert(
       fc.property(entry, (path) => {
         expect(TEST_SUITE_ENTRY.test(path), path).toBe(isTestSuite(path));
       }),

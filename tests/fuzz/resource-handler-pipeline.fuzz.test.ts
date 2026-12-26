@@ -4,7 +4,7 @@
  */
 
 import type { ReadResourceResult } from '@modelcontextprotocol/server';
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import type { AnyResourceDefinition } from '@/mcp-server/resources/utils/resourceDefinition.js';
@@ -130,7 +130,7 @@ describe('resource handler pipeline fuzzing', () => {
     const arbitrary = zodToArbitrary(paramsSchema) as fc.Arbitrary<z.infer<typeof paramsSchema>>;
 
     await fc.assert(
-      fc.asyncProperty(arbitrary, async (raw) => {
+      fc.property(arbitrary, async (raw) => {
         const parsed = paramsSchema.safeParse(raw);
         if (!parsed.success) return;
         const result = (await handler(
@@ -150,7 +150,7 @@ describe('resource handler pipeline fuzzing', () => {
     const arbitrary = adversarialObjectArbitrary(paramsSchema);
 
     await fc.assert(
-      fc.asyncProperty(arbitrary, async (variables) => {
+      fc.property(arbitrary, async (variables) => {
         const read = handler(new URL('fuzz://adversarial'), variables as never, serverContext());
         const parsed = paramsSchema.safeParse(variables);
         if (parsed.success) {
@@ -206,7 +206,7 @@ describe('resource handler pipeline fuzzing', () => {
       const handler = createResourceHandler(def as AnyResourceDefinition, services, {});
 
       await fc.assert(
-        fc.asyncProperty(fc.string({ minLength: 1, maxLength: 40 }), async (id) => {
+        fc.property(fc.string({ minLength: 1, maxLength: 40 }), async (id) => {
           await expect(
             handler(new URL('fuzz://broken/item'), { id }, serverContext()),
           ).rejects.toBeInstanceOf(McpError);
@@ -219,7 +219,7 @@ describe('resource handler pipeline fuzzing', () => {
 
   it('classifies arbitrary handler errors without exposing stack traces', async () => {
     await fc.assert(
-      fc.asyncProperty(fc.string(), async (message) => {
+      fc.property(fc.string(), async (message) => {
         const failing = resource('fuzz://failure', {
           description: 'Throws an upstream-style error.',
           handler: () => {

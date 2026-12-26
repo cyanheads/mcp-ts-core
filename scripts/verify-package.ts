@@ -1185,8 +1185,14 @@ async function verifyCli(
   if (scaffoldPackage.dependencies?.[pkg.name] !== `^${pkg.version}`) {
     throw new Error(`CLI scaffold did not substitute framework version ${pkg.version}.`);
   }
-  if (scaffoldPackage.devDependencies?.['fast-check'] !== dependencyVersion(pkg, 'fast-check')) {
-    throw new Error('CLI scaffold did not declare fast-check as a direct devDependency.');
+  // The dev range, not the peer range: the peer spans every supported major, the scaffold pins the one tested here.
+  if (
+    !pkg.devDependencies?.['fast-check'] ||
+    scaffoldPackage.devDependencies?.['fast-check'] !== pkg.devDependencies['fast-check']
+  ) {
+    throw new Error(
+      "CLI scaffold did not declare fast-check as a direct devDependency at the framework's own dev range.",
+    );
   }
   await access(join(projectDir, 'src', 'index.ts'), constants.R_OK);
   await access(join(projectDir, 'scripts', 'build.ts'), constants.R_OK);

@@ -3,7 +3,7 @@
  * @module tests/utils/internal/jsonByteLength.test
  */
 
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { jsonByteLength } from '../../../../src/utils/internal/jsonByteLength.js';
@@ -202,18 +202,22 @@ describe('jsonByteLength', () => {
     vi.restoreAllMocks();
   });
 
-  it('counts the bytes JSON.stringify writes, for any JSON-shaped value', () => {
-    fc.assert(fc.property(node, countsAsStringify), { numRuns: 2_000 });
+  it('counts the bytes JSON.stringify writes, for any JSON-shaped value', async () => {
+    await fc.assert(fc.property(node, countsAsStringify), { numRuns: 2_000 });
   });
 
-  it('counts the bytes JSON.stringify writes with Buffer absent', () => {
-    withoutBuffer(() => fc.assert(fc.property(node, countsAsStringify), { numRuns: 1_000 }));
+  it('counts the bytes JSON.stringify writes with Buffer absent', async () => {
+    // Per value: `assert` is async, so a wrapper around it would restore Buffer before the first run.
+    await fc.assert(
+      fc.property(node, (value) => withoutBuffer(() => countsAsStringify(value))),
+      { numRuns: 1_000 },
+    );
   });
 
-  it('only passes proper slices of payload strings to JSON.stringify', () => {
+  it('only passes proper slices of payload strings to JSON.stringify', async () => {
     // The surrogate pair shifts the first cut, leaving a final slice equal to the other member.
     const collision = ['é', `${'x'.repeat(127)}😀${'x'.repeat(126)}é`];
-    fc.assert(
+    await fc.assert(
       fc.property(node, (value) => {
         const strings: string[] = [];
         let expected: string | undefined;

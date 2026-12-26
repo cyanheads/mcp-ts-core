@@ -7,7 +7,7 @@
  * @module tests/fuzz/tool-handler-pipeline.fuzz.test
  */
 
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
@@ -110,6 +110,7 @@ import {
  */
 import {
   prevalidateAliasFirst,
+  prevalidateFillingDropped,
   prevalidateToolArguments,
 } from '@/mcp-server/tools/utils/arguments/prevalidation.js';
 import type { AnyToolDefinition } from '@/mcp-server/tools/utils/toolDefinition.js';
@@ -442,7 +443,7 @@ describe('Tool Handler Pipeline Fuzz Tests', () => {
         const arb = zodToArbitrary(def.input) as fc.Arbitrary<Record<string, unknown>>;
 
         await fc.assert(
-          fc.asyncProperty(arb, async (input) => {
+          fc.property(arb, async (input) => {
             const result = await call(handler, input);
             expect(result.isError).toBeUndefined();
             expect(result.structuredContent).toEqual(expect.schemaMatching(def.output));
@@ -486,7 +487,7 @@ describe('Tool Handler Pipeline Fuzz Tests', () => {
         const arb = adversarialObjectArbitrary(def.input);
 
         await fc.assert(
-          fc.asyncProperty(arb, async (input) => {
+          fc.property(arb, async (input) => {
             // Must always return a result (either success or error), never throw
             const result = await call(handler, input);
             expect(Array.isArray(result.content)).toBe(true);
@@ -519,7 +520,8 @@ describe('Tool Handler Pipeline Fuzz Tests', () => {
      * Declares each shape on which dropping first and aliasing first disagree:
      * an optional field an underscore spelling folds onto, a declared
      * underscore alias beside a case variant of its target, and a declared
-     * alias for an ignore-listed key.
+     * alias for an ignore-listed key. `_limit` aliases an optional field, whose
+     * call validates with the value or without it (#717).
      */
     const keyOrderTool = tool('fuzz_key_order', {
       description: 'Takes keys the two pre-validation orders resolve differently.',
@@ -528,7 +530,7 @@ describe('Tool Handler Pipeline Fuzz Tests', () => {
         maxResults: z.number().optional().describe('Maximum results'),
         callId: z.string().optional().describe('Call ID'),
       }),
-      inputAliases: { _q: 'query', toolCallId: 'callId' },
+      inputAliases: { _q: 'query', _limit: 'maxResults', toolCallId: 'callId' },
       output: z.object({ ok: z.boolean().describe('Ok') }),
       handler: () => ({ ok: true }),
     });
@@ -554,6 +556,7 @@ describe('Tool Handler Pipeline Fuzz Tests', () => {
             'QUERY',
             '_max_results',
             'max_results',
+            '_limit',
             'toolCallId',
             '_call_id',
             '_meta',
@@ -572,9 +575,8 @@ describe('Tool Handler Pipeline Fuzz Tests', () => {
           { maxKeys: 4 },
         ),
       )
-      .map(
-        ([query, rest]): Record<string, unknown> =>
-          query === undefined ? rest : { query, ...rest },
+      .map(([query, rest]: [unknown, Record<string, unknown>]) =>
+        query === undefined ? rest : { query, ...rest },
       );
 
     /** The parse of the first attempt — the order every call is tried in first. */
@@ -583,12 +585,59 @@ describe('Tool Handler Pipeline Fuzz Tests', () => {
       return { first, parsed: keyOrderTool.input.safeParse(first.args) };
     }
 
-    it('resolves a call the drop-first order validates exactly as that order does', () => {
-      fc.assert(
+    it('resolves a call the drop-first order validates exactly as that order does, unless it dropped an alias to fill', async () => {
+      await fc.assert(
         fc.property(argumentsArb, (args) => {
-          const { parsed } = dropFirst(args);
+          const { first, parsed } = dropFirst(args);
           fc.pre(parsed.success);
+          const definition = keyOrderTool as AnyToolDefinition;
+          fc.pre(prevalidateFillingDropped(definition, args, first, undefined) === undefined);
           expect(parseToolArguments(keyOrderTool, args)).toEqual(parsed.data);
+        }),
+        { numRuns: 300 },
+      );
+    });
+
+    it('resolves a call only the alias-first order validates exactly as that order does', async () => {
+      // `query` is required and arrives only as `_q`, so the drop-first order always fails.
+      const retriedArb = fc.record(
+        {
+          _q: fc.string({ maxLength: 4 }),
+          _max_results: fc.integer(),
+          _limit: fc.integer(),
+          toolCallId: fc.string({ maxLength: 4 }),
+          _call_id: fc.string({ maxLength: 4 }),
+          _search: fc.string({ maxLength: 4 }),
+        },
+        { requiredKeys: ['_q'] },
+      );
+      await fc.assert(
+        fc.property(retriedArb, (args) => {
+          const { first, parsed } = dropFirst(args);
+          expect(parsed.success).toBe(false);
+          const definition = keyOrderTool as AnyToolDefinition;
+          const retry = prevalidateAliasFirst(definition, args, first, undefined);
+          expect(parseToolArguments(keyOrderTool, args)).toEqual(
+            keyOrderTool.input.parse(retry?.args),
+          );
+        }),
+        { numRuns: 300 },
+      );
+    });
+
+    it('hands the handler the value of a declared underscore alias nothing else fills (#717)', async () => {
+      await fc.assert(
+        fc.property(argumentsArb, fc.integer({ min: 1, max: 99 }), (rest, limit) => {
+          const { maxResults: _declared, max_results: _caseStyle, ...others } = rest;
+          const accepted = (() => {
+            try {
+              return parseToolArguments(keyOrderTool, { ...others, _limit: limit });
+            } catch {
+              return;
+            }
+          })();
+          fc.pre(accepted !== undefined);
+          expect(accepted).toMatchObject({ maxResults: limit });
         }),
         { numRuns: 300 },
       );
@@ -613,8 +662,8 @@ describe('Tool Handler Pipeline Fuzz Tests', () => {
         : { attempt: first, parsed };
     }
 
-    it('rejects a call no order validates with the last order tried, as sent under coerce: false', () => {
-      fc.assert(
+    it('rejects a call no order validates with the last order tried, as sent under coerce: false', async () => {
+      await fc.assert(
         fc.property(argumentsArb, (args) => {
           const data = rejection(keyOrderTool, args, { coerce: false });
           fc.pre(data !== undefined);
@@ -655,8 +704,8 @@ describe('Tool Handler Pipeline Fuzz Tests', () => {
       return held;
     }
 
-    it('rejects a call no order validates with the last order tried, with only the repairs that held', () => {
-      fc.assert(
+    it('rejects a call no order validates with the last order tried, with only the repairs that held', async () => {
+      await fc.assert(
         fc.property(argumentsArb, (args) => {
           const data = rejection(keyOrderTool, args);
           fc.pre(data !== undefined);
@@ -719,8 +768,8 @@ describe('Tool Handler Pipeline Fuzz Tests', () => {
       })
       .map(({ query, items, extra }): Record<string, unknown> => ({ ...extra, query, items }));
 
-    it('carries the first 10 issues and every cut length past the caps, exactly the list within them (#648)', () => {
-      fc.assert(
+    it('carries the first 10 issues and every cut length past the caps, exactly the list within them (#648)', async () => {
+      await fc.assert(
         fc.property(capsArb, (args) => {
           const data = rejection(capsTool, args, { coerce: false });
           fc.pre(data !== undefined);
@@ -783,8 +832,8 @@ describe('Tool Handler Pipeline Fuzz Tests', () => {
       return fc.dictionary(payloadKey, node, { maxKeys: 14 });
     });
 
-    it('carries the caller data a custom issue holds cut to every cap, exactly within them (#648)', () => {
-      fc.assert(
+    it('carries the caller data a custom issue holds cut to every cap, exactly within them (#648)', async () => {
+      await fc.assert(
         fc.property(payloadArb, (payload) => {
           const args = { payload };
           const data = rejection(echoTool, args);
@@ -845,8 +894,8 @@ describe('Tool Handler Pipeline Fuzz Tests', () => {
       ),
     }));
 
-    it('carries at most 30 issues of a clause tree, in document order, and lines of at most 1,025 characters (#648)', () => {
-      fc.assert(
+    it('carries at most 30 issues of a clause tree, in document order, and lines of at most 1,025 characters (#648)', async () => {
+      await fc.assert(
         fc.property(clause, (where) => {
           const args = { where };
           const data = rejection(filterTool, args, { coerce: false });
@@ -891,7 +940,7 @@ describe('Tool Handler Pipeline Fuzz Tests', () => {
         const arb = zodToArbitrary(def.input) as fc.Arbitrary<Record<string, unknown>>;
 
         await fc.assert(
-          fc.asyncProperty(arb, async (input) => {
+          fc.property(arb, async (input) => {
             const result = await call(handler, input);
             expect(result.isError).toBe(true);
             expect(await measuredCallbackRejected()).toBe(true);

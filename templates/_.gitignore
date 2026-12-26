@@ -73,7 +73,6 @@ worker-configuration.d.ts
 repomix-output*
 /data/
 docs/api/
-docs/devdocs.md
 .mcp.json
 .claude/
 .agents/

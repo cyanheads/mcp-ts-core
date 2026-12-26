@@ -11,10 +11,10 @@
  * 1. **Client-added keys (#453)** — a placeholder, a call description, a call
  *    id, or an `arguments`-level `_meta` block the model never wrote and cannot
  *    remove. Dropped before parsing, in `prevalidation.ts`.
- * 2. **Key aliases (#452)** — a declared `inputAliases` entry, or the same name
- *    in another case style (`max_results` for `maxResults`). Rewritten to the
- *    canonical key before parsing, in `prevalidation.ts`. A one-to-one mapping
- *    fixed ahead of time, not the nearest-key guess #232 rejected.
+ * 2. **Key aliases (#452)** — a declared `inputAliases` entry, or a declared key
+ *    or alias in another case style (`max_results` for `maxResults`). Rewritten
+ *    to the canonical key before parsing, in `prevalidation.ts`. A one-to-one
+ *    mapping fixed ahead of time, not the nearest-key guess #232 rejected.
  * 3. **Representation repair (#234, #479, #487, #707, #602, #616, #570, #599,
  *    #714)** — a JSON-stringified array or object where one was declared, an
  *    integer where a string was, a string spelling a number or boolean where
@@ -29,17 +29,19 @@
  *    arguments from invalid to valid: the author's schema is the sole arbiter,
  *    so a repair can never touch input that was already valid. In `repair.ts`.
  *
- * The drop runs first, so it also discards a key the alias stage would have
- * resolved: an underscore spelling of a declared key (`_query`), a declared
- * `_q` alias, an ignore-listed key a declared alias names. When the arguments
- * then fail, repair included, the two stages run once more with the alias
- * stage first, and that retry — with its own repair — is kept only if it
- * validates (#563). A call the first order validates never reaches the retry,
- * so the retry never changes which calls validate. A call neither order
- * validates carries the retry's rejection, where the discarded keys reached
- * their targets: a declared `_q` alias with a bad value is reported as
- * validated under `query`, with the value's own failure, not as a dropped key
- * beside a missing field.
+ * The drop has first claim on a key both stages would act on: it discards an
+ * underscore spelling of a declared key (`_query`), a declared `_q` alias, and
+ * an ignore-listed key a declared alias names. When the arguments then fail,
+ * repair included, the two stages run once more with the alias stage first, and
+ * that retry — with its own repair — is kept only if it validates (#563). When
+ * they validate, a declared `_q` alias the drop discarded still fills its
+ * target if nothing else the caller sent did, and those arguments are parsed
+ * instead (#717): dropped from an optional field, its value would be lost
+ * without a word. Short of that a call the first order validates is settled, so
+ * the retry never changes which calls validate. A call neither order validates
+ * carries the last attempt's rejection, where the discarded keys reached their
+ * targets: `_query` with a bad value is reported as validated under `query`,
+ * with the value's own failure, not as a dropped key beside a missing field.
  *
  * All three are on by default and each has a server-level switch on
  * `createApp({ input })` / `createWorkerHandler({ input })`. None of them

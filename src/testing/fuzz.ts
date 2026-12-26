@@ -10,7 +10,7 @@
  */
 
 import { specTypeSchemas } from '@modelcontextprotocol/server';
-import type fc from 'fast-check';
+import type * as fc from 'fast-check';
 import {
   ZodArray,
   ZodBoolean,
@@ -44,7 +44,8 @@ let _fc: typeof fc | undefined;
 
 /** Eagerly loads the `fast-check` peer dependency. Called automatically by `fuzzTool`/`fuzzResource`/`fuzzPrompt`. Call manually before using `zodToArbitrary` or `adversarialArbitrary` standalone. */
 export async function loadFc(): Promise<typeof fc> {
-  if (!_fc) _fc = (await import('fast-check')).default;
+  // The namespace, not `.default`: fast-check 5 has no default export, and 4 exports the same names beside its own.
+  _fc ??= await import('fast-check');
   return _fc;
 }
 
@@ -761,7 +762,8 @@ export async function fuzzTool(
 
   // Phase 4: Aborted signal
   report.totalRuns++;
-  const rawSample = f.sample(validArb, { ...fcParams, numRuns: 1 })[0];
+  // fast-check 5 returns a promise here, 4 the array itself.
+  const [rawSample] = await f.sample(validArb, { ...fcParams, numRuns: 1 });
   const parsedSample = def.input.safeParse(rawSample);
   try {
     const controller = new AbortController();

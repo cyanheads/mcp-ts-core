@@ -5,7 +5,7 @@
  * @module tests/fuzz/formatters.fuzz.test
  */
 
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 
 import { type HtmlInterpolation, html } from '@/utils/formatting/html.js';
@@ -48,8 +48,8 @@ describe('tableFormatter', () => {
     }),
   );
 
-  it('renders every line of every style at the same width', () => {
-    fc.assert(
+  it('renders every line of every style at the same width', async () => {
+    await fc.assert(
       fc.property(table, ({ columns, rows, padding, style }) => {
         const headers = columns.map(({ name }) => name);
         const alignment = Object.fromEntries(columns.map(({ name, align }) => [name, align]));
@@ -80,8 +80,8 @@ describe('treeFormatter', () => {
     }),
   );
 
-  it('renders one line per root-to-node path within maxDepth, with no false cycles', () => {
-    fc.assert(
+  it('renders one line per root-to-node path within maxDepth, with no false cycles', async () => {
+    await fc.assert(
       fc.property(dag, ({ edges, maxDepth, style, indent }) => {
         const nodes: TreeNode[] = edges.map((_, i) => ({ name: `n${i}` }));
         edges.forEach((children, i) => {
@@ -151,8 +151,8 @@ describe('html', () => {
     }
   };
 
-  it('emits only the template tags, never a `<` from an interpolated string', () => {
-    fc.assert(
+  it('emits only the template tags, never a `<` from an interpolated string', async () => {
+    await fc.assert(
       fc.property(shape, (node) => {
         const [value, tags] = build(node);
         const output = html`<ul>${value}</ul>`.toString();

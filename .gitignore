@@ -181,10 +181,8 @@ docs/api/
 # APPLICATION SPECIFIC
 # =============================================================================
 .storage/
-repomix-output*
 duckdata/
 /data/
-docs/devdocs.md
 ideas/
 .mcp.json
 .claude/

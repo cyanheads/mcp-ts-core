@@ -1,8 +1,9 @@
 /**
  * @fileoverview The single argument-validation path for tool calls: runs the
  * pre-parse stages, parses against the definition's `input`, repairs and
- * re-parses a failed call, retries alias-first, and either hands the handler
- * its arguments or throws the argument rejection.
+ * re-parses a failed call, fills what a dropped alias names, retries
+ * alias-first, and either hands the handler its arguments or throws the
+ * argument rejection.
  * @module src/mcp-server/tools/utils/arguments/parseToolArguments
  */
 
@@ -16,6 +17,7 @@ import {
   type InputHandlingOptions,
   type PrevalidatedArguments,
   prevalidateAliasFirst,
+  prevalidateFillingDropped,
   prevalidateToolArguments,
 } from './prevalidation.js';
 import { argumentRejection } from './rejection.js';
@@ -82,11 +84,14 @@ export interface ParseToolArgumentsOptions {
  * A call whose first parse fails — repaired, re-parsed, and then accepted or
  * rejected — costs a small multiple of that parse of the same arguments,
  * however many values they hold (#739).
- * When that attempt still fails and its drop discarded a key,
+ * When that attempt validates but its drop discarded a declared `_q` alias
+ * whose target nothing fills, {@link prevalidateFillingDropped} fills it, and
+ * the result takes the attempt's place, parsed and repaired the same way
+ * (#717). When the attempt fails and its drop discarded a key,
  * {@link prevalidateAliasFirst} reruns the stages alias-first and the same
  * parse-then-repair runs on the result, kept only if it validates (#563).
  * {@link recordPrevalidation} then counts and logs the attempt the handler
- * receives, so a call the first attempt validates is untouched by the retry.
+ * receives, so a call an earlier attempt settles is untouched by the retry.
  * When nothing validates, the last attempt's rejection is thrown — the
  * retry's when it ran, since there every key the drop discarded reached its
  * target and the issues name what is wrong with the value it carried. It is a
@@ -121,7 +126,9 @@ export function parseToolArguments<TDefinition extends AnyToolDefinition>(
 ): z.infer<TDefinition['input']> {
   const first = prevalidateToolArguments(def, input, options.input);
   const parsed = def.input.safeParse(first.args);
-  if (!parsed.success) return repairOrReject(def, input, first, parsed.error, options);
+  if (!parsed.success || first.changes.length > 0) {
+    return settle(def, input, first, parsed, options);
+  }
   return accept(
     def,
     first,
@@ -134,16 +141,16 @@ export function parseToolArguments<TDefinition extends AnyToolDefinition>(
 const NO_COERCIONS: readonly CoercionKind[] = [];
 
 /**
- * {@link parseToolArguments} once the first parse has failed with
- * `firstError`: the repair, the alias-first retry, and the rejection. Kept out
- * of the function a valid call runs, which then allocates nothing past the
- * parse.
+ * {@link parseToolArguments} once the first parse has failed, or the stages
+ * changed something: the repair, the alias a drop lost, the alias-first retry,
+ * and the rejection. Kept out of the function nearly every call runs, which
+ * then allocates nothing past the parse.
  */
-function repairOrReject<TDefinition extends AnyToolDefinition>(
+function settle<TDefinition extends AnyToolDefinition>(
   def: TDefinition,
   input: unknown,
   first: PrevalidatedArguments,
-  firstError: ZodError,
+  firstParse: InputParse,
   options: ParseToolArgumentsOptions,
 ): z.infer<TDefinition['input']> {
   /**
@@ -151,27 +158,31 @@ function repairOrReject<TDefinition extends AnyToolDefinition>(
    * read paths through the same transforms, which then run once per value (#599).
    */
   const transforms: TransformCache = new Map();
-  const parsed = repairAttempt(def, first.args, firstError, options.input, transforms);
-  if (parsed.success) return accept(def, first, parsed, options.context);
+  const parseAttempt = (args: unknown, parse = def.input.safeParse(args)): ParsedAttempt =>
+    parse.success
+      ? { success: true, data: parse.data, coerced: NO_COERCIONS }
+      : repairAttempt(def, args, parse.error, options.input, transforms);
 
-  let failed = { attempt: first, parsed };
-  const retry = prevalidateAliasFirst(def, input, first, options.input);
-  if (retry) {
-    const retryParse = def.input.safeParse(retry.args);
-    const retried: ParsedAttempt = retryParse.success
-      ? { success: true, data: retryParse.data, coerced: NO_COERCIONS }
-      : repairAttempt(def, retry.args, retryParse.error, options.input, transforms);
-    if (retried.success) return accept(def, retry, retried, options.context);
-    failed = { attempt: retry, parsed: retried };
+  let attempt = first;
+  let parsed = parseAttempt(first.args, firstParse);
+  const filled = parsed.success && prevalidateFillingDropped(def, input, first, options.input);
+  if (filled) {
+    attempt = filled;
+    parsed = parseAttempt(filled.args);
   }
+  const retry = !parsed.success && prevalidateAliasFirst(def, input, attempt, options.input);
+  if (retry) {
+    attempt = retry;
+    parsed = parseAttempt(retry.args);
+  }
+  if (parsed.success) return accept(def, attempt, parsed, options.context);
 
-  const {
-    attempt,
-    parsed: { args, error },
-  } = failed;
   recordPrevalidation(def, attempt, options.context);
-  throw argumentRejection(def, attempt, args, error, transforms);
+  throw argumentRejection(def, attempt, parsed.args, parsed.error, transforms);
 }
+
+/** A parse of arguments against a definition's `input`. */
+type InputParse = ReturnType<AnyToolDefinition['input']['safeParse']>;
 
 /** What {@link repairAttempt} decided for one ordering of the pre-parse stages. */
 type ParsedAttempt =
@@ -274,10 +285,7 @@ function repairAttempt(
  * repaired one, such as an optional field's `undefined` once its `null` is
  * deleted.
  */
-function reparse(
-  def: AnyToolDefinition,
-  args: unknown,
-): ReturnType<AnyToolDefinition['input']['safeParse']> | undefined {
+function reparse(def: AnyToolDefinition, args: unknown): InputParse | undefined {
   try {
     return def.input.safeParse(args);
   } catch {

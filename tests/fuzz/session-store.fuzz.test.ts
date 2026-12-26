@@ -4,7 +4,7 @@
  * @module tests/fuzz/session-store.fuzz.test
  */
 
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { type SessionConnection, SessionStore } from '@/mcp-server/transports/http/sessionStore.js';
 import { JsonRpcErrorCode, McpError } from '@/types-global/errors.js';
@@ -51,7 +51,7 @@ describe('SessionStore fuzzing', () => {
 
   it('accepts valid IDs only for the identity snapshot that created them', async () => {
     await fc.assert(
-      fc.asyncProperty(hexIdArbitrary, identityArbitrary, async (sessionId, identity) => {
+      fc.property(hexIdArbitrary, identityArbitrary, async (sessionId, identity) => {
         const store = new SessionStore(30_000);
         try {
           store.register(sessionId, fakeConnection(), identity);
@@ -74,7 +74,7 @@ describe('SessionStore fuzzing', () => {
 
   it('rejects arbitrary non-session strings with InvalidParams', async () => {
     await fc.assert(
-      fc.asyncProperty(
+      fc.property(
         fc.oneof(
           fc.string().filter((value) => !/^[a-f0-9]{64}$/.test(value)),
           hexIdArbitrary.map((id) => id.slice(1)),
@@ -102,7 +102,7 @@ describe('SessionStore fuzzing', () => {
 
   it('never registers past the configured capacity', async () => {
     await fc.assert(
-      fc.asyncProperty(
+      fc.property(
         fc.integer({ min: 1, max: 6 }),
         fc.uniqueArray(hexIdArbitrary, { minLength: 8, maxLength: 12 }),
         async (maxSessions, sessionIds) => {
@@ -133,7 +133,7 @@ describe('SessionStore fuzzing', () => {
   it('expires a stale session and closes its connection exactly once', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     await fc.assert(
-      fc.asyncProperty(hexIdArbitrary, identityArbitrary, async (sessionId, identity) => {
+      fc.property(hexIdArbitrary, identityArbitrary, async (sessionId, identity) => {
         vi.setSystemTime(0);
         const store = new SessionStore(1);
         const connection = fakeConnection();

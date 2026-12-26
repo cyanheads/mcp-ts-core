@@ -94,9 +94,9 @@ export interface McpServerDeps {
   resourceRegistry: ResourceRegistry;
   /**
    * The process's SEP-2640 skill catalog, loaded once by `composeServices`.
-   * Attached after registration, it adds the skills methods, the
-   * `skill://{+path}` template, and the `io.modelcontextprotocol/skills`
-   * extension capability to this instance.
+   * Set up after registration and before `connect` resolves, it adds the skills
+   * methods, the `skill://{+path}` template, and the
+   * `io.modelcontextprotocol/skills` extension capability to this instance.
    */
   skills?: ServedSkills;
   /**
@@ -125,6 +125,8 @@ export async function createMcpServerInstance(deps: McpServerDeps): Promise<McpS
     operation: 'createMcpServerInstance',
   });
   logger.debug('Initializing MCP server instance', context);
+
+  const definitionsRegistered = Promise.withResolvers<void>();
 
   const server = new McpServer(
     {
@@ -162,6 +164,7 @@ export async function createMcpServerInstance(deps: McpServerDeps): Promise<McpS
       inputRequired: { legacyShim: true },
       ...(deps.requestState && { requestState: { verify: deps.requestState.verify } }),
       ...(deps.openTelemetry && { openTelemetry: true }),
+      ...(deps.skills && { extensions: [deps.skills.extension(definitionsRegistered.promise)] }),
       logger: sdkLogger,
     },
   );
@@ -197,6 +200,7 @@ export async function createMcpServerInstance(deps: McpServerDeps): Promise<McpS
       deps.resourceRegistry.registerAll(server, subscriptions, bus, capabilities),
       deps.promptRegistry.registerAll(server),
     ]);
+    definitionsRegistered.resolve();
 
     logger.debug('All MCP capabilities registered successfully', context);
   } catch (err) {
@@ -207,8 +211,6 @@ export async function createMcpServerInstance(deps: McpServerDeps): Promise<McpS
     );
     throw err;
   }
-
-  deps.skills?.attach(server);
 
   return server;
 }

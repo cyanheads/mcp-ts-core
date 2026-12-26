@@ -5,7 +5,7 @@
  * @module tests/fuzz/definition-fuzz.test
  */
 
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { prompt } from '@/mcp-server/prompts/utils/promptDefinition.js';
@@ -294,10 +294,10 @@ describe('fuzzPrompt', () => {
 });
 
 describe('zodToArbitrary', () => {
-  it('generates valid values for number schemas', () => {
+  it('generates valid values for number schemas', async () => {
     const schema = z.number().int().min(0).max(100);
     const arb = zodToArbitrary(schema);
-    fc.assert(
+    await fc.assert(
       fc.property(arb, (v) => {
         expect(schema.safeParse(v).success).toBe(true);
       }),
@@ -305,10 +305,10 @@ describe('zodToArbitrary', () => {
     );
   });
 
-  it('generates valid values for enum schemas', () => {
+  it('generates valid values for enum schemas', async () => {
     const schema = z.enum(['a', 'b', 'c']);
     const arb = zodToArbitrary(schema);
-    fc.assert(
+    await fc.assert(
       fc.property(arb, (v) => {
         expect(schema.safeParse(v).success).toBe(true);
       }),
@@ -316,14 +316,14 @@ describe('zodToArbitrary', () => {
     );
   });
 
-  it('generates valid values for object schemas', () => {
+  it('generates valid values for object schemas', async () => {
     const schema = z.object({
       name: z.string(),
       age: z.number().int(),
       active: z.boolean(),
     });
     const arb = zodToArbitrary(schema);
-    fc.assert(
+    await fc.assert(
       fc.property(arb, (v) => {
         expect(schema.safeParse(v).success).toBe(true);
       }),
@@ -331,7 +331,7 @@ describe('zodToArbitrary', () => {
     );
   });
 
-  it('generates valid values for nested object schemas', () => {
+  it('generates valid values for nested object schemas', async () => {
     const schema = z.object({
       user: z.object({
         name: z.string(),
@@ -340,7 +340,7 @@ describe('zodToArbitrary', () => {
       tags: z.array(z.string()),
     });
     const arb = zodToArbitrary(schema);
-    fc.assert(
+    await fc.assert(
       fc.property(arb, (v) => {
         expect(schema.safeParse(v).success).toBe(true);
       }),
@@ -348,7 +348,7 @@ describe('zodToArbitrary', () => {
     );
   });
 
-  it('handles optional and nullable fields', () => {
+  it('handles optional and nullable fields', async () => {
     const schema = z.object({
       required: z.string(),
       optional: z.string().optional(),
@@ -356,7 +356,7 @@ describe('zodToArbitrary', () => {
       defaulted: z.number().default(0),
     });
     const arb = zodToArbitrary(schema);
-    fc.assert(
+    await fc.assert(
       fc.property(arb, (v) => {
         expect(schema.safeParse(v).success).toBe(true);
       }),
@@ -364,7 +364,7 @@ describe('zodToArbitrary', () => {
     );
   });
 
-  it('generates valid values for allowlisted string formats, literal, and union schemas', () => {
+  it('generates valid values for allowlisted string formats, literal, and union schemas', async () => {
     const schema = z.object({
       contact: z.email(),
       id: z.uuid(),
@@ -373,7 +373,7 @@ describe('zodToArbitrary', () => {
     });
     const arb = zodToArbitrary(schema);
 
-    fc.assert(
+    await fc.assert(
       fc.property(arb, (v) => {
         expect(schema.safeParse(v).success).toBe(true);
       }),
@@ -381,13 +381,13 @@ describe('zodToArbitrary', () => {
     );
   });
 
-  it('can generate valid URL values even though format: "uri" is not portable by default', () => {
+  it('can generate valid URL values even though format: "uri" is not portable by default', async () => {
     const schema = z.object({
       link: z.url(),
     });
     const arb = zodToArbitrary(schema);
 
-    fc.assert(
+    await fc.assert(
       fc.property(arb, (v) => {
         expect(schema.safeParse(v).success).toBe(true);
       }),
@@ -395,11 +395,11 @@ describe('zodToArbitrary', () => {
     );
   });
 
-  it('generates an empty object for empty object schemas', () => {
+  it('generates an empty object for empty object schemas', async () => {
     const schema = z.object({});
     const arb = zodToArbitrary(schema);
 
-    fc.assert(
+    await fc.assert(
       fc.property(arb, (v) => {
         expect(v).toEqual({});
         expect(schema.safeParse(v).success).toBe(true);
@@ -410,12 +410,12 @@ describe('zodToArbitrary', () => {
 });
 
 describe('adversarialObjectArbitrary', () => {
-  it('generates key-shaped adversarial objects for non-empty schemas', () => {
+  it('generates key-shaped adversarial objects for non-empty schemas', async () => {
     const schema = z.object({
       query: z.string(),
       limit: z.number(),
     });
-    const values = fc.sample(adversarialObjectArbitrary(schema), 10);
+    const values = await fc.sample(adversarialObjectArbitrary(schema), { numRuns: 10 });
 
     expect(values).toHaveLength(10);
     for (const value of values) {
@@ -423,8 +423,8 @@ describe('adversarialObjectArbitrary', () => {
     }
   });
 
-  it('generates adversarial top-level values for empty object schemas', () => {
-    const values = fc.sample(adversarialObjectArbitrary(z.object({})), 20);
+  it('generates adversarial top-level values for empty object schemas', async () => {
+    const values = await fc.sample(adversarialObjectArbitrary(z.object({})), { numRuns: 20 });
 
     expect(values.length).toBeGreaterThan(0);
     expect(values.some((value) => value === null || typeof value !== 'object')).toBe(true);

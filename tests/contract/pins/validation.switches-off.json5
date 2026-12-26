@@ -100,7 +100,7 @@
     "rejected": {
       "content": [
         {
-          "text": "Error: Input validation error: Invalid arguments for tool contract_probe: Unrecognized keys: \"\\_meta\", \"toolCallId\", \"tool_call_description\"\n\nRecovery: Unknown keys \\_meta, toolCallId, tool_call_description. This tool accepts: query, limit, tags, filter, weights, maxResults, code, region, note, shape, routing.\n\n(reason invalid_arguments · request <requestId>)",
+          "text": "Error: Input validation error: Invalid arguments for tool contract_probe: Unrecognized keys: \"\\_meta\", \"toolCallId\", \"tool_call_description\", \"intent\", \"toolName\"\n\nRecovery: Unknown keys \\_meta, toolCallId, tool_call_description, intent, toolName. This tool accepts: query, limit, tags, filter, weights, maxResults, code, region, note, shape, routing.\n\n(reason invalid_arguments · request <requestId>)",
           "type": "text"
         }
       ],
@@ -117,11 +117,11 @@
             ],
             "reason": "invalid_arguments",
             "recovery": {
-              "hint": "Unknown keys _meta, toolCallId, tool_call_description. This tool accepts: query, limit, tags, filter, weights, maxResults, code, region, note, shape, routing."
+              "hint": "Unknown keys _meta, toolCallId, tool_call_description, intent, toolName. This tool accepts: query, limit, tags, filter, weights, maxResults, code, region, note, shape, routing."
             },
             "requestId": "<requestId>"
           },
-          "message": "Input validation error: Invalid arguments for tool contract_probe: Unrecognized keys: \"_meta\", \"toolCallId\", \"tool_call_description\""
+          "message": "Input validation error: Invalid arguments for tool contract_probe: Unrecognized keys: \"_meta\", \"toolCallId\", \"tool_call_description\", \"intent\", \"toolName\""
         }
       }
     }
@@ -202,6 +202,60 @@
           },
           "message": "Input validation error: Invalid arguments for tool contract_probe: Unrecognized key: \"q\""
         }
+      }
+    }
+  },
+  "contract_probe: declared alias in another case style": {
+    "rejected": {
+      "content": [
+        {
+          "text": "Error: Input validation error: Invalid arguments for tool contract_probe: query: Invalid input: expected string, received undefined, Unrecognized key: \"Q\"\n\nRecovery: Provide query. Unknown key Q. This tool accepts: query, limit, tags, filter, weights, maxResults, code, region, note, shape, routing.\n\n(reason invalid_arguments · request <requestId>)",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "structuredContent": {
+        "error": {
+          "code": -32602,
+          "data": {
+            "issues": [
+              {
+                "code": "invalid_type",
+                "path": [
+                  "query"
+                ]
+              },
+              {
+                "code": "unrecognized_keys",
+                "path": []
+              }
+            ],
+            "reason": "invalid_arguments",
+            "recovery": {
+              "hint": "Provide query. Unknown key Q. This tool accepts: query, limit, tags, filter, weights, maxResults, code, region, note, shape, routing."
+            },
+            "requestId": "<requestId>"
+          },
+          "message": "Input validation error: Invalid arguments for tool contract_probe: query: Invalid input: expected string, received undefined, Unrecognized key: \"Q\""
+        }
+      }
+    }
+  },
+  "contract_probe: declared underscore alias of an optional field": {
+    "accepted": {
+      "content": [
+        {
+          "text": "ok: true",
+          "type": "text"
+        }
+      ],
+      "handlerSaw": {
+        "limit": 10,
+        "note": "hi",
+        "query": "x"
+      },
+      "structuredContent": {
+        "ok": true
       }
     }
   },

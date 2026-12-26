@@ -5,7 +5,6 @@
       "pino-pretty",
       "typescript",
       "@vitest/coverage-istanbul",
-      "repomix",
       "bun",
       "depcheck",
       "tsc-alias",

@@ -4,7 +4,7 @@
  * and state management without requiring file I/O.
  * @module tests/utils/internal/logger
  */
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { JsonRpcErrorCode, McpError } from '@/types-global/errors.js';
 import {
@@ -1119,7 +1119,7 @@ describe('sanitizeLogBindings', () => {
     });
   });
 
-  it('fuzz: never throws and produces JSON-serializable output for arbitrary bindings', () => {
+  it('fuzz: never throws and produces JSON-serializable output for arbitrary bindings', async () => {
     // Arbitrary that mixes safe and unsafe values at varying depths.
     const unsafe = fc.oneof(
       fc.constant(new AbortController().signal),
@@ -1148,7 +1148,7 @@ describe('sanitizeLogBindings', () => {
       ),
     })).node;
 
-    fc.assert(
+    await fc.assert(
       fc.property(
         fc.dictionary(fc.string({ minLength: 1, maxLength: 8 }), tree, { maxKeys: 8 }),
         (bindings) => {

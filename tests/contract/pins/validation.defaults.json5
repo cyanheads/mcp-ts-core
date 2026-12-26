@@ -180,6 +180,41 @@
       }
     }
   },
+  "contract_probe: declared alias in another case style": {
+    "accepted": {
+      "content": [
+        {
+          "text": "ok: true",
+          "type": "text"
+        }
+      ],
+      "handlerSaw": {
+        "limit": 10,
+        "query": "x"
+      },
+      "structuredContent": {
+        "ok": true
+      }
+    }
+  },
+  "contract_probe: declared underscore alias of an optional field": {
+    "accepted": {
+      "content": [
+        {
+          "text": "ok: true",
+          "type": "text"
+        }
+      ],
+      "handlerSaw": {
+        "limit": 10,
+        "note": "hi",
+        "query": "x"
+      },
+      "structuredContent": {
+        "ok": true
+      }
+    }
+  },
   "contract_probe: declared underscore alias with a bad value": {
     "rejected": {
       "content": [

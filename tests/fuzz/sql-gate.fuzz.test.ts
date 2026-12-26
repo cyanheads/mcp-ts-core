@@ -9,7 +9,7 @@
  * @module tests/fuzz/sql-gate.fuzz.test
  */
 
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -69,8 +69,8 @@ function rejectionOf(run: () => void): McpError {
 }
 
 describe('sqlGate text layer · deny-listed calls', () => {
-  it('rejects a call whatever its case, qualifier, separator, or surrounding statement', () => {
-    fc.assert(
+  it('rejects a call whatever its case, qualifier, separator, or surrounding statement', async () => {
+    await fc.assert(
       fc.property(
         deniedName.chain((name) => fc.tuple(fc.constant(name), anyCase(name))),
         lead,
@@ -86,8 +86,8 @@ describe('sqlGate text layer · deny-listed calls', () => {
     );
   });
 
-  it('ignores a deny-listed call that is only text inside a literal or a comment', () => {
-    fc.assert(
+  it('ignores a deny-listed call that is only text inside a literal or a comment', async () => {
+    await fc.assert(
       fc.property(deniedName, fc.string({ maxLength: 20 }), separator, (name, noise, sep) => {
         const call = `${name}${sep}(`;
         const comment = `${noise}${call}`.replaceAll('*/', '');
@@ -121,8 +121,8 @@ describe('sqlGate text layer · system catalogs', () => {
     ),
   );
 
-  it('rejects a catalog reference whatever its case or placement', () => {
-    fc.assert(
+  it('rejects a catalog reference whatever its case or placement', async () => {
+    await fc.assert(
       fc.property(catalogRef, lead, ([catalog, ref], before) => {
         const err = rejectionOf(() => assertNoSystemCatalogs(`${before}${ref}`));
         expect(err.data).toMatchObject({ reason: 'system_catalog_access', catalog });
@@ -131,8 +131,8 @@ describe('sqlGate text layer · system catalogs', () => {
     );
   });
 
-  it('ignores a catalog name that is only text inside a literal or a comment', () => {
-    fc.assert(
+  it('ignores a catalog name that is only text inside a literal or a comment', async () => {
+    await fc.assert(
       fc.property(catalogRef, fc.string({ maxLength: 20 }), ([, ref], noise) => {
         const comment = `${noise}${ref}`.replaceAll('*/', '');
         for (const sql of [

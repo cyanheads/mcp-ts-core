@@ -78,7 +78,7 @@ const probe = tool('contract_probe', {
       .optional()
       .describe('Routing hints.'),
   }),
-  inputAliases: { q: 'query', _q: 'query' },
+  inputAliases: { q: 'query', _q: 'query', _remark: 'note' },
   output: ok,
   enrichment: { total: z.number().optional().describe('Total matches.') },
   errors: [
@@ -303,12 +303,25 @@ export const CASES: readonly MatrixCase[] = [
   [
     'contract_probe',
     'client-added keys',
-    { query: 'x', _meta: { origin: 'client' }, toolCallId: 'c1', tool_call_description: 'd' },
+    {
+      query: 'x',
+      _meta: { origin: 'client' },
+      toolCallId: 'c1',
+      tool_call_description: 'd',
+      intent: 'look it up',
+      toolName: 'mcp__probe__contract_probe',
+    },
   ],
   ['contract_probe', 'undeclared underscore key', { query: 'x', _trace: 1 }],
   ['contract_probe', 'underscore spelling of a declared key', { _query: 'x' }],
   ['contract_probe', 'case-style alias', { query: 'x', max_results: 3 }],
   ['contract_probe', 'declared alias', { q: 'x' }],
+  ['contract_probe', 'declared alias in another case style', { Q: 'x' }],
+  [
+    'contract_probe',
+    'declared underscore alias of an optional field',
+    { query: 'x', _remark: 'hi' },
+  ],
   ['contract_probe', 'declared underscore alias with a bad value', { _q: '' }],
   ['contract_probe', 'declared alias beside its target', { q: 'x', query: 'y' }],
   ['contract_probe', 'stringified array', { query: 'x', tags: '["a","b"]' }],

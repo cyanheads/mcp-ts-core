@@ -270,9 +270,10 @@ export interface ToolDefinition<
    * is absent; with both present the call is rejected, and its hint names the
    * alias beside its target (`drug_name is an alias of drug; send one of them,
    * not both.`) rather than calling it an unknown key. The exception is an
-   * `_`-prefixed alias the drop discards as a client-added key: the target's
-   * value then validates. Case-style variants of a declared key (`max_results`
-   * for `maxResults`) are rewritten without any declaration — see
+   * `_`-prefixed alias, which beside its target is dropped as a client-added
+   * key: the target's value then validates. Case-style variants of a declared
+   * key (`max_results` for `maxResults`) and of an alias (`drugName` for
+   * `drug_name`) are rewritten without any declaration — see
    * `createApp({ input: { caseStyleAliases } })`.
    *
    * Root level only, matching `.strict()` itself. `lint:mcp` rejects an alias

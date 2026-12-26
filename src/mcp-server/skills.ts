@@ -10,7 +10,7 @@
  */
 import { isAbsolute, resolve } from 'node:path';
 
-import type { McpServer } from '@modelcontextprotocol/server';
+import type { ServerExtension } from '@modelcontextprotocol/server';
 import {
   memorySkillFiles,
   SKILLS_EXTENSION_ID,
@@ -31,10 +31,15 @@ export interface SkillProblem {
   path: string;
 }
 
-/** A catalog loaded once per process and attached to every server instance it serves. */
+/** A catalog loaded once per process and served by every server instance. */
 export interface ServedSkills {
-  /** Serves the catalog on `server`. Runs before the server connects. */
-  attach(server: McpServer): void;
+  /**
+   * The catalog as a constructor extension for one server instance. Its setup
+   * waits for `definitionsRegistered`, so a server's own resource template that
+   * overlaps `skill://` is matched before the skills template; the SDK's
+   * `connect` waits for the setup.
+   */
+  extension(definitionsRegistered: Promise<void>): ServerExtension;
   /** The capability the extension declares, keyed by extension ID — what the server card advertises. */
   readonly extensions: Record<string, object>;
   /** The `name` of every skill served, in catalog (URI) order. */
@@ -84,7 +89,13 @@ export async function loadServedSkills(
   }
 
   return {
-    attach: (server) => catalog.attach(server),
+    extension: (definitionsRegistered) => ({
+      id: SKILLS_EXTENSION_ID,
+      setup: async (ctx) => {
+        await definitionsRegistered;
+        catalog.setup(ctx);
+      },
+    }),
     extensions: { [SKILLS_EXTENSION_ID]: { directoryRead: true } },
     names: catalog.entries.map((entry) => entry.frontmatter.name),
   };

@@ -10,7 +10,7 @@
  */
 
 import type { CallToolResult, ContentBlock } from '@modelcontextprotocol/server';
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { readCommonMark, readCommonMarkCodeLiterals } from '../../../helpers/commonmark.js';
@@ -618,6 +618,101 @@ describe('enrichment block', () => {
       });
     });
 
+    it('leaves an optional field enriched as undefined out of the trailer, as out of structuredContent (#940)', async () => {
+      const renderNote = vi.fn((value: unknown) => `Note: ${String(value)}`);
+      const quote = (enriched: Record<string, unknown>) =>
+        tool('quote_unset', {
+          description: 'Quotes a symbol.',
+          input: z.object({ q: z.string().describe('q') }),
+          output: z.object({ items: z.array(z.string()).describe('items') }),
+          enrichment: {
+            symbol: z.string().optional().describe('resolved symbol'),
+            venue: z.string().optional().describe('venue'),
+            note: z.string().optional().describe('note'),
+            notice: z.string().optional().describe('notice'),
+            cursor: z.string().nullable().optional().describe('next cursor'),
+          },
+          enrichmentTrailer: { venue: { label: 'Venue' }, note: { render: renderNote } },
+          handler: (_input, ctx) => {
+            ctx.enrich.notice(undefined as unknown as string);
+            ctx.enrich(enriched);
+            return { items: [] };
+          },
+          format: () => [{ type: 'text', text: 'none' }],
+        }) as AnyToolDefinition;
+      const run = async (enriched: Record<string, unknown>) =>
+        await createToolHandler(
+          quote(enriched),
+          services,
+          notifiers,
+        )({ q: 'x' }, makeServerContext());
+
+      const unset = await run({ symbol: undefined, venue: undefined, note: undefined });
+      expect(unset.content).toEqual([{ type: 'text', text: 'none' }]);
+      expect(JSON.parse(JSON.stringify(unset.structuredContent))).toEqual({ items: [] });
+      expect(renderNote).not.toHaveBeenCalled();
+
+      // A null is a value: structuredContent carries it, so the trailer does too.
+      const partial = await run({ symbol: undefined, venue: 'XNAS', cursor: null });
+      expect(lastText(partial.content)).toBe('\n\n**Venue:** `XNAS`\n**cursor:** null');
+      expect(JSON.parse(JSON.stringify(partial.structuredContent))).toEqual({
+        items: [],
+        venue: 'XNAS',
+        cursor: null,
+      });
+    });
+
+    it('renders a delta with an undefined side as the object structuredContent carries (#940)', async () => {
+      const resize = (before: unknown, after: unknown) =>
+        tool('resize', {
+          description: 'Resizes a file.',
+          input: z.object({ q: z.string().describe('q') }),
+          output: z.object({ items: z.array(z.string()).describe('items') }),
+          enrichment: {
+            size: z
+              .object({
+                before: z.number().nullable().optional().describe('before'),
+                after: z.number().nullable().optional().describe('after'),
+              })
+              .describe('size'),
+          },
+          handler: (_input, ctx) => {
+            ctx.enrich.delta({ field: 'size', before, after });
+            return { items: [] };
+          },
+        }) as AnyToolDefinition;
+      const run = async (before: unknown, after: unknown) =>
+        await createToolHandler(
+          resize(before, after),
+          services,
+          notifiers,
+        )({ q: 'x' }, makeServerContext());
+
+      const created = await run(undefined, 5);
+      expect(lastText(created.content)).toBe('\n\n**size:** `{"after":5}`');
+      expect(JSON.parse(JSON.stringify(created.structuredContent)).size).toEqual({ after: 5 });
+      expect(lastText((await run(null, 5)).content)).toBe('\n\n**size:** null → 5');
+    });
+
+    it('leaves out an undeclared key named like an object method (#940)', async () => {
+      const inherited = tool('inherited_names', {
+        description: 'Enriches keys the block does not declare.',
+        input: z.object({ q: z.string().describe('q') }),
+        output: z.object({ items: z.array(z.string()).describe('items') }),
+        enrichment: { note: z.string().optional().describe('note') },
+        handler: (_input, ctx) => {
+          ctx.enrich({ constructor: 'x', toString: 'y', note: 'n' } as never);
+          return { items: [] };
+        },
+      });
+
+      const handler = createToolHandler(inherited as AnyToolDefinition, services, notifiers);
+      const result = await handler({ q: 'x' }, makeServerContext());
+
+      expect(lastText(result.content)).toBe('\n\n**note:** `n`');
+      expect(result.structuredContent).toEqual({ items: [], note: 'n' });
+    });
+
     it('applies a label to a bare scalar field (totalFound → "Total Found")', async () => {
       const search = tool('search_label', {
         description: 'Search.',
@@ -849,7 +944,7 @@ describe('enrichment block', () => {
 
     it('reads every string and object JSON back exactly under commonmark and gfm', async () => {
       await fc.assert(
-        fc.asyncProperty(
+        fc.property(
           fc.record(
             {
               effectiveQuery: literalText,

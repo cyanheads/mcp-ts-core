@@ -2,7 +2,7 @@
  * @fileoverview Regression tests proving fuzz runners execute constrained handlers and release deadlines.
  * @module tests/unit/testing/fuzz-contract-regressions.test
  */
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { isOutputContractViolation } from '@/mcp-server/outputContract.js';
@@ -36,18 +36,18 @@ describe('schema-aware fuzz execution', () => {
       .max(6)
       .regex(/^[a-m]+$/),
     z.string().regex(/^ONLY$/i),
-  ])('generates strings satisfying every declared regex and length check', (schema) => {
-    const samples = fc.sample(zodToArbitrary(schema), { numRuns: 30, seed: options.seed });
+  ])('generates strings satisfying every declared regex and length check', async (schema) => {
+    const samples = await fc.sample(zodToArbitrary(schema), { numRuns: 30, seed: options.seed });
     expect(samples).toHaveLength(30);
     for (const sample of samples) expect(schema.safeParse(sample).success).toBe(true);
   });
 
   it.each([z.string().regex(/^a$/).regex(/^b$/), z.string().regex(/^a$/).min(2)])(
     'fails boundedly when regex and length constraints cannot produce a sample',
-    (schema) => {
-      expect(() => fc.sample(zodToArbitrary(schema), { numRuns: 1, seed: options.seed })).toThrow(
-        'after 1000 rejected candidates',
-      );
+    async (schema) => {
+      await expect(
+        fc.sample(zodToArbitrary(schema), { numRuns: 1, seed: options.seed }),
+      ).rejects.toThrow('after 1000 rejected candidates');
     },
   );
 

@@ -55,8 +55,8 @@ function countIgnoredKey(toolName: string, rule: string): void {
 /**
  * Labelled by the canonical *target* and which half of the stage fired — both
  * bounded by the definition. The alias is the caller's text, and the case-style
- * half accepts every `-`/`_`/case permutation of a declared key, so labelling it
- * would put an unbounded set on a permanent series (#114).
+ * half accepts every `-`/`_`/case permutation of a declared key or alias, so
+ * labelling it would put an unbounded set on a permanent series (#114).
  */
 function countAliased(toolName: string, target: string, kind: AliasKind): void {
   aliasedCounter ??= createCounter(
