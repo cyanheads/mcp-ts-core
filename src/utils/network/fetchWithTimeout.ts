@@ -12,6 +12,7 @@ import {
   timeout,
   validationError,
 } from '@/types-global/errors.js';
+import { defaultRecovery } from '@/utils/internal/error-handler/defaultRecovery.js';
 import { readField, serverOnlyFields, UNREADABLE } from '@/utils/internal/error-handler/helpers.js';
 import { logger } from '@/utils/internal/logger.js';
 import { type RequestContext, withExtra } from '@/utils/internal/requestContext.js';
@@ -23,6 +24,7 @@ import {
 } from '@/utils/network/httpError.js';
 import { readBoundedResponseText } from '@/utils/network/responseBody.js';
 import { causeChainForLog } from '@/utils/network/retry.js';
+import { retryAfterField } from '@/utils/network/retryAfter.js';
 import { createHistogram } from '@/utils/telemetry/metrics.js';
 
 /**
@@ -160,9 +162,9 @@ export interface FetchWithTimeoutOptions extends Omit<RequestInit, 'signal'> {
    * `redirect: 'manual'`, which is how a caller validates a redirect target
    * before re-issuing, under `'error'`, or for a status native following leaves
    * alone (a 300, a 304). A followed 3xx never reaches the throw path, so under
-   * {@link FetchWithTimeoutOptions.rejectPrivateIPs}, which follows every 3xx
-   * carrying a `Location` whatever the `redirect` mode, only a non-303 answering
-   * a stream body throws with one.
+   * {@link FetchWithTimeoutOptions.rejectPrivateIPs}, which follows whatever the
+   * `redirect` mode, only such a status or a non-303 answering a stream body
+   * throws with one.
    */
   errorHeaders?: string[];
   /**
@@ -204,9 +206,10 @@ export interface FetchWithTimeoutOptions extends Omit<RequestInit, 'signal'> {
    * fatal. See {@link assertDnsNotPrivate}. Available in Node, Bun, and
    * Cloudflare Workers under `nodejs_compat`.
    *
-   * When enabled, every 3xx carrying a `Location` is followed whatever the
+   * When enabled, a redirect carrying a `Location` is followed whatever the
    * `redirect` mode, up to {@link MAX_SSRF_REDIRECTS} hops, and each target is
-   * validated as the initial URL is; a 3xx without one fails as a non-2xx status.
+   * validated as the initial URL is; one without it, and any other 3xx (a 300, a
+   * 304), fails as a non-2xx status.
    * Each hop is otherwise rewritten by the rules every followed hop follows
    * (see {@link fetchWithTimeout}).
    *
@@ -348,7 +351,7 @@ const MAX_REDIRECTS = 127;
 /** Maximum number of redirects to follow when rejectPrivateIPs is enabled. */
 const MAX_SSRF_REDIRECTS = 5;
 
-/** The statuses native following follows: the Fetch Standard's redirect statuses. */
+/** The statuses a followed `Location` comes with: the Fetch Standard's redirect statuses. */
 const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
 
 /**
@@ -374,15 +377,15 @@ const CROSS_ORIGIN_DROPPED_HEADERS = ['authorization', 'cookie', 'proxy-authoriz
 /** `data` for a target that is not an absolute `http:`/`https:` URL. */
 const INVALID_URL_DATA = {
   reason: 'invalid_url',
-  recovery: { hint: 'Pass an absolute http:// or https:// URL.' },
+  ...defaultRecovery('Pass an absolute http:// or https:// URL.'),
 };
 
 /** `data` for a target the SSRF guard refused — by name, literal IP, or DNS answer. */
 const PRIVATE_ADDRESS_DATA = {
   reason: 'private_address_blocked',
-  recovery: {
-    hint: 'Use a publicly routable host — private, loopback, link-local, and cloud-metadata addresses are blocked.',
-  },
+  ...defaultRecovery(
+    'Use a publicly routable host — private, loopback, link-local, and cloud-metadata addresses are blocked.',
+  ),
 };
 
 /**
@@ -708,8 +711,8 @@ function withBodyDeadline(
  * whole chain.
  *
  * When `options.rejectPrivateIPs` is `true`, the target URL is validated before the
- * request is sent, every 3xx carrying a `Location` is followed whatever the
- * `redirect` mode, and each hop's target is validated the same way, up to 5 hops.
+ * request is sent, redirects are followed whatever the `redirect` mode, and each
+ * hop's target is validated the same way, up to 5 hops.
  * A hop the guard rejects throws the `ValidationError` the initial URL would, with
  * no record here.
  *
@@ -723,9 +726,9 @@ function withBodyDeadline(
  * A 501 additionally carries `data.retryable: false`, so `withRetry` fails it
  * fast instead of re-attempting a method the upstream does not implement. A 3xx
  * reaches this path when it is not followed — with no `Location` header, for a
- * non-303 when the body is a stream, or, without `rejectPrivateIPs`, under
- * `redirect: 'manual'` or `'error'` or for a status outside the five above (a 300,
- * a 304) — and maps to `InvalidRequest`, which `withRetry` does not retry.
+ * status outside the five above (a 300, a 304), for a non-303 when the body is a
+ * stream, or, without `rejectPrivateIPs`, under `redirect: 'manual'` or `'error'`
+ * — and maps to `InvalidRequest`, which `withRetry` does not retry.
  *
  * @param url - The URL to fetch (string or `URL` instance).
  * @param timeoutMs - Maximum duration in milliseconds before the exchange is aborted.
@@ -767,7 +770,8 @@ function withBodyDeadline(
  *   `NotFound`/`RateLimited`/`ServiceUnavailable`/...) if the server returns a non-2xx
  *   status. `error.data` carries `{ status, statusText, body, retryAfter?, headers? }` —
  *   plus the legacy aliases `statusCode` (= `status`) and `responseBody` (= `body`), kept
- *   for existing consumers and slated for consolidation in a future major. `body` is
+ *   for existing consumers and slated for consolidation in a future major. `retryAfter` is
+ *   the `Retry-After` header as whole seconds, whichever form it came in. `body` is
  *   `'Could not read response body'` when the capture failed or `timeoutMs` cut it.
  *   `body` and `responseBody` stay server-side: readable here and in the failure record,
  *   and left out of every client envelope unless `options.exposeErrorBody` is set. List a
@@ -999,16 +1003,13 @@ export async function fetchWithTimeout(
       const { status } = response;
 
       /**
-       * Follow a 3xx that names its target, with a status native following
-       * follows — any 3xx under the guard — unless the body is a stream, which
-       * only a 303 can follow, since it drops the body. Anything else is a final
-       * response, as native following returns it (a 3xx with no `Location`, or
-       * without the guard a 300 or 304), and fails below like any other non-2xx.
+       * Follow a redirect status that names its target, unless the body is a
+       * stream, which only a 303 can follow, since it drops the body. Anything
+       * else is a final response, as native following returns it (a 3xx with no
+       * `Location`, a 300, a 304), and fails below like any other non-2xx.
        */
       const location =
-        follows &&
-        (rejectPrivate ? status >= 300 && status < 400 : REDIRECT_STATUS.has(status)) &&
-        (status === 303 || !isStreamBody(init.body))
+        follows && REDIRECT_STATUS.has(status) && (status === 303 || !isStreamBody(init.body))
           ? response.headers.get('location')
           : null;
       if (location) {
@@ -1082,7 +1083,6 @@ export async function fetchWithTimeout(
           logger.error(logMessage, logPayload);
         }
         const code = httpStatusToErrorCode(response.status) ?? JsonRpcErrorCode.InternalError;
-        const retryAfter = response.headers.get('retry-after');
         responseFailure = new McpError(
           code,
           `Fetch failed for ${redactUrl(currentUrl)}. Status: ${response.status}`,
@@ -1095,7 +1095,7 @@ export async function fetchWithTimeout(
             // slated for consolidation onto `status`/`body` in a future major.
             statusCode: response.status,
             responseBody,
-            ...(retryAfter !== null && { retryAfter }),
+            ...retryAfterField(response.headers),
             ...httpStatusRetryability(response.status),
             ...selectErrorHeaders(response.headers, errorHeaders),
             errorSource: 'FetchHttpError',

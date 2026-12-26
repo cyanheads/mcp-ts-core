@@ -27,6 +27,7 @@ import { SpanStatusCode, trace } from '@opentelemetry/api';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { invalidParams, JsonRpcErrorCode, McpError, notFound } from '@/types-global/errors.js';
+import { defaultRecovery } from '@/utils/internal/error-handler/defaultRecovery.js';
 import {
   EVERY_INPUT_CAPABILITY,
   legacyCapabilityView,
@@ -1892,6 +1893,20 @@ describe('createResourceHandler', () => {
 
         expect(rejection.data).toEqual({ reason: 'gone', requestId: 'test-req-id' });
         expect(thrown.data).toEqual({ reason: 'gone' });
+      });
+
+      it('replaces a framework default hint with the declared recovery (#637)', async () => {
+        const fail = () =>
+          new McpError(JsonRpcErrorCode.NotFound, 'Record x is gone.', {
+            reason: 'gone',
+            ...defaultRecovery('Stage the record again.'),
+          });
+
+        const declared = await readFailing(fail);
+        const undeclared = await readFailing(fail, null);
+
+        expect(declared.data?.recovery).toEqual({ hint: RECOVERY });
+        expect(undeclared.data?.recovery).toEqual({ hint: 'Stage the record again.' });
       });
 
       it.each([

@@ -25,6 +25,7 @@ import {
   JsonRpcErrorCode,
   McpError,
 } from '@/types-global/errors.js';
+import { isDefaultRecovery } from '@/utils/internal/error-handler/defaultRecovery.js';
 import {
   errorText,
   isInstance,
@@ -40,6 +41,7 @@ import {
   type RequestContext,
   withExtra,
 } from '@/utils/internal/requestContext.js';
+import { upstreamRecoveryHint } from '@/utils/network/upstreamRecovery.js';
 
 // Re-export AuthContext so consumers can type against it from ./context
 export type { AuthContext };
@@ -462,7 +464,9 @@ export interface EnrichHelpers {
    * change against intent — never synthesize a verdict (a shrink may be intended
    * truncation or a bug; only the agent knows). Declare `field` in the
    * `enrichment` block as `z.object({ before, after })` — the linter recognizes
-   * the shape, so it needs no custom trailer renderer.
+   * the shape, so it needs no custom trailer renderer. Pass `null` for a side
+   * with no value: one left `undefined` has no key on either surface, and the
+   * trailer renders the object that remains.
    */
   delta(args: { field: string; before: unknown; after: unknown }): void;
   /** The query as the server actually parsed it. Writes `effectiveQuery`; renders as "Query: …". */
@@ -680,25 +684,29 @@ export function createRecoveryFor(
  * handler boundary (#579, #856): the entry its `data.reason` names, and the
  * failure to report — the thrown value itself, or a copy that fills what the
  * throw site left unset. Two fills, each decided on its own: `data.recovery`
- * unset takes `{ hint: <entry.recovery> }`, and `data` with no own `retryable`
- * key takes the entry's `retryable` when it declares one. The tool factory
- * reads both halves (the entry also decides the log level, #380); the resource
- * factory and `runToolContract` report the failure.
+ * unset, or holding the framework's own default wording
+ * ({@link isDefaultRecovery}, #637), takes `{ hint: <entry.recovery> }`; unset
+ * with no entry, it takes the default for a failed upstream call
+ * ({@link upstreamRecoveryHint}). And `data` with no own `retryable` key takes
+ * the entry's `retryable` when it declares one. The tool factory reads both
+ * halves (the entry also decides the log level, #380); the resource factory and
+ * `runToolContract` report the failure.
  *
  * The entry's `retryable` is spread under the thrown `data`, the precedence
  * {@link createFail} applies, so a throw-site `retryable` wins in both
  * directions, and a service throw resolves to the `data.retryable` a
- * `ctx.fail` of the same reason carries. A throw-site `recovery` of any shape
- * wins too, and setting one never stops the `retryable` fill.
+ * `ctx.fail` of the same reason carries. A `recovery` of any shape a server's
+ * own code set wins too, as does one the framework worded from the failure at
+ * hand, and setting one never stops the `retryable` fill.
  *
  * Matched on the reason alone, as {@link createRecoveryFor} and the declared
  * severity are, so a service that raises a declared reason through a different
  * factory still gets its hint and `retryable`; a reason declared twice resolves
  * to its last entry, as `createRecoveryFor` does. A non-`McpError`, an
  * `McpError` without a string `data.reason`, and a reason the contract never
- * declared resolve to no entry and the thrown value as-is; a cancellation
- * reaches here already replaced by the reason-less error `asRequestCancelled`
- * builds.
+ * declared resolve to no entry, and to the thrown value as-is unless the
+ * framework has a default hint for it; a cancellation reaches here already
+ * replaced by the reason-less error `asRequestCancelled` builds.
  *
  * The thrown error is never mutated — the `McpError` a handler-level test gets
  * from `ctx.fail` still carries exactly what the throw site wrote, and a
@@ -714,11 +722,14 @@ export function createRecoveryFor(
  * code for one it cannot read, and keeps an unreadable `cause`
  * unreadable, so the record writes it as it would the thrown error's.
  *
+ * @param repeatSafe - Whether repeating the call cannot apply a change twice;
+ *   words the default hint for a call that timed out or failed midway. Default: `false`.
  * @internal
  */
 export function resolveDeclaredFailure<T>(
   errors: readonly ErrorContract[] | undefined,
   error: T,
+  repeatSafe = false,
 ): { entry: ErrorContract | undefined; failure: T | McpError } {
   const thrown = isInstance(error, McpError) ? error : undefined;
   const declared = readErrorData(thrown);
@@ -727,21 +738,31 @@ export function resolveDeclaredFailure<T>(
     typeof reason === 'string'
       ? errors?.findLast((candidate) => candidate.reason === reason)
       : undefined;
-  if (!entry || !thrown || !declared) return { entry, failure: error };
-  const fillsRecovery = declared.recovery === undefined;
-  const fillsRetryable = entry.retryable !== undefined && !Object.hasOwn(declared, 'retryable');
-  if (!fillsRecovery && !fillsRetryable) return { entry, failure: error };
+  // `data` that cannot be read is reported as thrown, never replaced by a fill.
+  if (!thrown || (!declared && readField(thrown, 'data') !== undefined)) {
+    return { entry, failure: error };
+  }
   const code = readField(thrown, 'code');
+  const thrownRecovery = declared?.recovery;
+  let recovery: string | undefined;
+  if (thrownRecovery === undefined) {
+    recovery = entry?.recovery ?? upstreamRecoveryHint(code, declared, repeatSafe);
+  } else if (isDefaultRecovery(thrownRecovery)) {
+    recovery = entry?.recovery;
+  }
+  const fillsRetryable =
+    entry?.retryable !== undefined && !Object.hasOwn(declared ?? {}, 'retryable');
+  if (recovery === undefined && !fillsRetryable) return { entry, failure: error };
   const cause = readField(thrown, 'cause');
   // Carried as read: the tool error renderer reads them guarded, as it reads the thrown error's.
   const literals = readField(thrown, 'literals');
   const failure = new McpError(
-    code === UNREADABLE ? entry.code : (code as JsonRpcErrorCode),
+    entry && code === UNREADABLE ? entry.code : (code as JsonRpcErrorCode),
     errorText(readField(thrown, 'message')),
     {
-      ...retryableDefault(entry),
+      ...(entry && retryableDefault(entry)),
       ...declared,
-      ...(fillsRecovery && { recovery: { hint: entry.recovery } }),
+      ...(recovery !== undefined && { recovery: { hint: recovery } }),
     },
     {
       ...(cause !== undefined && cause !== UNREADABLE && { cause }),

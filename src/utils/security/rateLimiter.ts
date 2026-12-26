@@ -281,7 +281,8 @@ export class RateLimiter {
    *    If the tracked-key cap is reached, the least-recently-used entry is evicted first.
    * 4. Increments the count and updates the LRU timestamp.
    * 5. If count exceeds `maxRequests`, throws {@link McpError} with {@link JsonRpcErrorCode.RateLimited}
-   *    and error data containing `waitTimeSeconds`, `key`, `limit`, and `windowMs`.
+   *    and error data containing `retryAfter` and `waitTimeSeconds` (both the seconds left in
+   *    the window), `key`, `limit`, and `windowMs`.
    *
    * The active OpenTelemetry span is annotated with rate-limit attributes on every call.
    *
@@ -362,6 +363,9 @@ export class RateLimiter {
       getRateLimitMetrics().rejectionCounter.add(1);
 
       throw rateLimited(errorMessage, {
+        // The framework's one name for a wait: the default recovery hint, the
+        // `retry after` term, and `withRetry` all read it.
+        retryAfter: waitTime,
         waitTimeSeconds: waitTime,
         key: limitKey,
         limit: this.effectiveConfig.maxRequests,

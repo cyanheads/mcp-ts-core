@@ -16,6 +16,7 @@ import {
   serviceUnavailable,
   validationError,
 } from '@/types-global/errors.js';
+import { defaultRecovery } from '@/utils/internal/error-handler/defaultRecovery.js';
 import type {
   FilterOp,
   Migration,
@@ -306,7 +307,7 @@ export function sqliteMirrorStore(spec: SqliteMirrorStoreSpec): MirrorStore {
       if (options.match && ftsPending(handle, spec.table)) {
         throw serviceUnavailable(
           `Mirror search index "${ftsTable}" has not been built from its table's rows yet; the next sync builds it.`,
-          { reason: 'fts_rebuild_pending', recovery: { hint: FTS_REBUILD_PENDING_HINT } },
+          { reason: 'fts_rebuild_pending', ...defaultRecovery(FTS_REBUILD_PENDING_HINT) },
         );
       }
       const { clauses: filterClauses, params: filterParams } = buildFilterClauses(

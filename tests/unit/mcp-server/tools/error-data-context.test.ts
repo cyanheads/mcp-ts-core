@@ -350,6 +350,9 @@ describe('framework error data built from a handler ctx (#548)', () => {
         statusText: 'Service Unavailable',
         statusCode: 503,
         errorSource: 'FetchHttpError',
+        recovery: {
+          hint: expect.stringContaining('The upstream service is failing or unreachable'),
+        },
         requestId: expect.any(String),
       });
     });

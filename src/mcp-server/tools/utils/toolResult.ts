@@ -20,6 +20,7 @@ import {
 } from '@/utils/formatting/markdownInline.js';
 import { ErrorHandler } from '@/utils/internal/error-handler/errorHandler.js';
 import { isInstance, readWireErrorData } from '@/utils/internal/error-handler/helpers.js';
+import { upstreamRecoveryHint } from '@/utils/network/upstreamRecovery.js';
 import type { AnyToolDefinition } from './toolDefinition.js';
 import { enrichmentSchema } from './toolOutputSchema.js';
 
@@ -78,7 +79,7 @@ function extractRecoveryHint(data: Record<string, unknown> | undefined): string 
 /**
  * The compact trailing line carrying the two `data` fields a caller branches
  * on — `reason`, the stable identifier, and `retryable`, whether a retry can
- * succeed (#458) — then `retry after <value>`, the wait a rate-limited failure
+ * succeed (#458) — then `retry after <n> s`, the wait a rate-limited failure
  * names in `data.retryAfter` (#627), then `request <id>`, the `data.requestId`
  * the server's log records carry (#576). All four reach
  * `structuredContent.error.data`; without this line none reaches the text
@@ -109,17 +110,17 @@ function renderBranchableTerms(data: Record<string, unknown> | undefined): strin
 }
 
 /**
- * The `retry after` term for a `data.retryAfter` value, rendered as given: a
- * finite non-negative number as itself — a pacer shed's whole seconds — and a
- * string as a {@link codeSpan}, so the raw `Retry-After` header
- * `fetchWithTimeout` and `httpErrorFromResponse` copy, delta-seconds or an
- * HTTP-date, reads back exactly. Anything else adds no term: another type, a
- * negative or non-finite number, a string of whitespace alone, or one holding a
- * line break, which the one-line terms cannot carry.
+ * The `retry after` term for a `data.retryAfter` value: a finite non-negative
+ * number as seconds (`retry after 30 s`), which is what the framework's own
+ * errors carry, and a string, which only a server's own error does, as given in
+ * a {@link codeSpan}, so a header it copied reads back exactly. Anything else
+ * adds no term: another type, a negative or non-finite number, a string of
+ * whitespace alone, or one holding a line break, which the one-line terms cannot
+ * carry.
  */
 function retryAfterTerm(value: unknown): string | undefined {
   if (typeof value === 'number') {
-    return Number.isFinite(value) && value >= 0 ? `retry after ${value}` : undefined;
+    return Number.isFinite(value) && value >= 0 ? `retry after ${value} s` : undefined;
   }
   if (typeof value === 'string' && /\S/.test(value) && !/[\r\n]/.test(value)) {
     return `retry after ${codeSpan(value)}`;
@@ -136,8 +137,8 @@ function retryAfterTerm(value: unknown): string | undefined {
  * The text carries the message, the `data.recovery.hint` when it adds
  * something, and the `reason` / `retryable` / `retry after` / `request` terms
  * {@link renderBranchableTerms} renders, in that order; the numeric `code` and
- * `data.issues` stay JSON-only. A `data.retryAfter` renders as given — a number
- * as itself, a string as a code span — and a malformed one adds no term.
+ * `data.issues` stay JSON-only. A `data.retryAfter` renders as seconds, or as a
+ * code span when it is a string, and a malformed one adds no term.
  *
  * The message, hint, and reason are caller or upstream text, so each is
  * rendered through {@link escapeMarkdownInline} (#760): a CommonMark parse of
@@ -229,10 +230,20 @@ export function classifyAndBuildToolErrorResult(
   };
   // `classifyOnly` returns only a `ZodError`'s bounded issues as `data`; a thrown `McpError`'s is copied here.
   const { code, message, data } = ErrorHandler.classifyOnly(error);
+  /**
+   * `resolveDeclaredFailure` fills an `McpError`; any other thrown value gets
+   * its code only here, so a plain error classified as a rate limit takes the
+   * default hint here.
+   */
+  const hint = isInstance(error, McpError)
+    ? undefined
+    : upstreamRecoveryHint(code, undefined, false);
   return buildToolErrorResult(
     code,
     message,
-    withRequestId(readWireErrorData(error) ?? data),
+    withRequestId(
+      hint === undefined ? (readWireErrorData(error) ?? data) : { ...data, recovery: { hint } },
+    ),
     readLiterals(error),
   );
 }
@@ -383,7 +394,8 @@ function joinTrailerFields(fields: string[]): string {
  * collapses consecutive blank lines, so clients that do insert their own
  * separator render at most one blank line either way. Fields are joined by
  * {@link joinTrailerFields}, which terminates block quotes so a following field
- * renders as its own block (#308). Returns `[]` when nothing was enriched.
+ * renders as its own block (#308). A field enriched as `undefined` has no line
+ * and reaches no renderer (#940). Returns `[]` when no field has a value.
  */
 function renderEnrichmentTrailer(
   store: EnrichmentStore,
@@ -392,10 +404,11 @@ function renderEnrichmentTrailer(
 ): ContentBlock[] {
   const fields: string[] = [];
   for (const key of Object.keys(store.values)) {
-    // Skip keys the enrichment parse stripped (enriched but not declared in the
-    // block) — the trailer mirrors what reached structuredContent.
-    if (!(key in parsed)) continue;
-    const value = parsed[key];
+    // The trailer mirrors structuredContent, which carries neither a key the
+    // enrichment parse stripped (undeclared, `constructor` included) nor one
+    // whose value is undefined.
+    const value = Object.hasOwn(parsed, key) ? parsed[key] : undefined;
+    if (value === undefined) continue;
     const cfg = trailer?.[key];
     if (cfg?.render) {
       fields.push(cfg.render(value));
@@ -419,10 +432,14 @@ function renderEnrichmentTrailer(
         fields.push(`Query: ${formatEnrichmentScalar(value)}`);
         break;
       case 'delta': {
-        const d = (value ?? {}) as { after?: unknown; before?: unknown };
-        fields.push(
-          `**${cfg?.label ?? key}:** ${formatEnrichmentScalar(d.before)} → ${formatEnrichmentScalar(d.after)}`,
-        );
+        const { after, before } = (value ?? {}) as { after?: unknown; before?: unknown };
+        // A side that is undefined has no key in structuredContent either, so
+        // the pair renders as the object it is there.
+        const change =
+          before === undefined || after === undefined
+            ? formatEnrichmentScalar(value)
+            : `${formatEnrichmentScalar(before)} → ${formatEnrichmentScalar(after)}`;
+        fields.push(`**${cfg?.label ?? key}:** ${change}`);
         break;
       }
       default:

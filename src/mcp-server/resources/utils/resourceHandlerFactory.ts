@@ -327,7 +327,7 @@ export function createResourceHandler(
        * severity sets the record's level. Filled before `handleError`, so the
        * record and the client's error carry the same hint and `retryable`.
        */
-      const { entry, failure } = resolveDeclaredFailure(def.errors, asMcpError(error));
+      const { entry, failure } = resolveDeclaredFailure(def.errors, asMcpError(error), true);
       /**
        * Read once, through a copy: the failure may be a thrown value whose
        * `data` cannot be read (#697).

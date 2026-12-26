@@ -17,6 +17,7 @@ import {
 } from '@/utils/internal/error-handler/helpers.js';
 import { logger } from '@/utils/internal/logger.js';
 import { type RequestContext, withExtra } from '@/utils/internal/requestContext.js';
+import { parseRetryAfterMs } from '@/utils/network/retryAfter.js';
 
 /**
  * Error codes considered transient — eligible for retry.
@@ -127,8 +128,10 @@ export interface RetryOptions {
   maxRetries?: number;
 
   /**
-   * Operation name for structured log messages. Used in log context and
-   * enriched error messages on exhaustion.
+   * What is being retried, for log records and for the caller: a deadline
+   * expiry's message opens with it, and an exhausted error carries it as
+   * `data.operation`. Name the upstream read (`'OpenFEMA claims read'`), not an
+   * internal method.
    */
   operation?: string;
 
@@ -166,46 +169,6 @@ function computeDelay(
   if (jitter <= 0) return exponential;
   const jitterRange = exponential * jitter;
   return Math.min(maxDelayMs, exponential - jitterRange + Math.random() * jitterRange * 2);
-}
-
-/**
- * Parses an upstream `Retry-After` hint into milliseconds. The two HTTP helpers
- * (`fetchWithTimeout`, `httpErrorFromResponse`) capture the raw header value into
- * `error.data.retryAfter`; this reads it back so the retry delay can honor the
- * wait the upstream explicitly asked for instead of blind exponential backoff.
- *
- * Handles both RFC 9110 §10.2.3 forms:
- * - **delta-seconds** — a bare non-negative integer (`"30"` → `30_000`).
- * - **HTTP-date** — an absolute instant, converted to a wait from now and
- *   clamped at `0` (a past date means "retry now").
- *
- * A numeric `data.retryAfter` is also accepted and interpreted as delta-seconds,
- * matching the header's units. Returns `undefined` when the error carries no
- * parseable hint, so callers fall back to exponential backoff.
- *
- * Module-level, not public: the pacer's cooldown gate reads the same hint off
- * the same errors, and a second copy of the RFC 9110 forms would drift.
- */
-export function parseRetryAfterMs(error: unknown): number | undefined {
-  // Guarded reads: a `data` that throws on read carries no hint (#701).
-  const raw = readErrorData(error)?.retryAfter;
-
-  if (typeof raw === 'number') {
-    return Number.isFinite(raw) && raw >= 0 ? raw * 1000 : undefined;
-  }
-  if (typeof raw !== 'string') return;
-
-  const trimmed = raw.trim();
-  if (trimmed === '') return;
-
-  // delta-seconds: a bare non-negative integer. Checked before Date.parse so a
-  // value like "120" is never misread as a calendar year.
-  if (/^\d+$/.test(trimmed)) return Number(trimmed) * 1000;
-
-  // HTTP-date: absolute instant → wait from now, clamped at 0.
-  const dateMs = Date.parse(trimmed);
-  if (Number.isNaN(dateMs)) return;
-  return Math.max(0, dateMs - Date.now());
 }
 
 /** One entry of the `causeChain` field a retry or network-error log record carries. */
@@ -420,10 +383,10 @@ function enrichExhaustedError(error: unknown, totalAttempts: number, operation?:
  * malformed request surfaced as HTTP 200 + error body, etc.).
  *
  * **Retry-After honoring.** When a transient error carries `data.retryAfter`
- * (captured by `fetchWithTimeout` / `httpErrorFromResponse` from the upstream
- * header), the retry delay honors it — parsing both delta-seconds and HTTP-date
- * forms (RFC 9110 §10.2.3) — instead of the exponential value. If the requested
- * wait exceeds `maxDelayMs`, the error is treated as non-transient and fails
+ * (whole seconds, read by `fetchWithTimeout` / `httpErrorFromResponse` from
+ * either form of the upstream header; a string on an error you build yourself
+ * is read too), the retry delay honors it instead of the exponential value. If
+ * the requested wait exceeds `maxDelayMs`, the error is treated as non-transient and fails
  * fast: a window that won't clear within the retry budget is surfaced to the
  * caller immediately rather than burning attempts that cannot succeed.
  *

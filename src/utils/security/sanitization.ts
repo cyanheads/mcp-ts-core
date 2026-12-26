@@ -20,6 +20,7 @@ import {
   McpError,
   validationError,
 } from '@/types-global/errors.js';
+import { defaultRecovery } from '@/utils/internal/error-handler/defaultRecovery.js';
 import { logger } from '@/utils/internal/logger.js';
 import { requestContextService } from '@/utils/internal/requestContext.js';
 import { runtimeCaps } from '@/utils/internal/runtime.js';
@@ -83,9 +84,9 @@ const NUMERIC_STRING = /^[+-]?([0-9]*\.)?[0-9]+$/;
 /** `data.reason` + recovery shared by every `sanitizeNumber` rejection. */
 const INVALID_NUMBER = {
   reason: 'invalid_number',
-  recovery: {
-    hint: 'Provide a finite decimal number, such as 42 or -3.5, without an exponent or thousands separators.',
-  },
+  ...defaultRecovery(
+    'Provide a finite decimal number, such as 42 or -3.5, without an exponent or thousands separators.',
+  ),
 } as const;
 
 /** The `data.reason` values `sanitizePath` rejects with. */
@@ -628,7 +629,7 @@ export class Sanitization {
       validationError(message, {
         input: originalInput,
         reason,
-        recovery: { hint: PATH_REJECTION_HINTS[reason] },
+        ...defaultRecovery(PATH_REJECTION_HINTS[reason]),
       });
 
     try {
@@ -774,7 +775,7 @@ export class Sanitization {
       throw validationError(error instanceof Error ? error.message : 'Invalid JSON format.', {
         inputPreview: input.length > 100 ? `${input.substring(0, 100)}...` : input,
         reason: 'invalid_json',
-        recovery: { hint: 'Send the value as a well-formed JSON string.' },
+        ...defaultRecovery('Send the value as a well-formed JSON string.'),
       });
     }
   }

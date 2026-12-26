@@ -35,6 +35,7 @@ import {
 import { StorageService } from '@/storage/core/StorageService.js';
 import { InMemoryProvider } from '@/storage/providers/inMemory/inMemoryProvider.js';
 import { type ErrorContract, JsonRpcErrorCode, McpError } from '@/types-global/errors.js';
+import { defaultRecovery } from '@/utils/internal/error-handler/defaultRecovery.js';
 import { logger } from '@/utils/internal/logger.js';
 import type { RequestContext } from '@/utils/internal/requestContext.js';
 import { sanitization } from '@/utils/security/sanitization.js';
@@ -370,6 +371,75 @@ describe('resolveDeclaredFailure', () => {
 
     expect(failure).toMatchObject({ data: { recovery: { hint: RECOVERY } } });
     expect(Object.hasOwn(failure as McpError, 'literals')).toBe(false);
+  });
+
+  describe('a recovery that is the framework’s default (#637)', () => {
+    const DEFAULT = 'Re-run the tool that produced this item.';
+
+    /** A framework failure carrying its default hint, with a cause and literals. */
+    const frameworkThrow = (reason = 'gone') =>
+      new McpError(
+        JsonRpcErrorCode.NotFound,
+        'Item _a*b is gone.',
+        { reason, id: 7, ...defaultRecovery(DEFAULT) },
+        { cause: new Error('engine'), literals: ['_a*b'] },
+      );
+
+    it('takes the entry’s recovery on a copy, leaving the thrown error as it was', () => {
+      const thrown = frameworkThrow();
+
+      const { failure } = resolveDeclaredFailure(errors, thrown);
+
+      expect(failure).not.toBe(thrown);
+      expect(failure).toMatchObject({
+        message: 'Item _a*b is gone.',
+        stack: thrown.stack,
+        cause: thrown.cause,
+        literals: ['_a*b'],
+      });
+      expect(failure.data).toEqual({ reason: 'gone', id: 7, recovery: { hint: RECOVERY } });
+      expect(thrown.data).toEqual({ reason: 'gone', id: 7, recovery: { hint: DEFAULT } });
+    });
+
+    it.each([
+      ['no contract', undefined, 'gone'],
+      ['a contract without the reason', errors, 'other'],
+    ])('stays with %s', (_label, contract, reason) => {
+      const thrown = frameworkThrow(reason);
+
+      expect(resolveDeclaredFailure(contract, thrown)).toEqual({
+        entry: undefined,
+        failure: thrown,
+      });
+      expect(thrown.data?.recovery).toEqual({ hint: DEFAULT });
+    });
+
+    it('stays out of the way of the upstream default on a reason-less rate limit', () => {
+      const thrown = new McpError(JsonRpcErrorCode.RateLimited, 'Slow down.', {
+        ...defaultRecovery(DEFAULT),
+      });
+
+      expect(resolveDeclaredFailure(errors, thrown).failure).toBe(thrown);
+    });
+
+    it('yields through a rethrow that spreads the thrown data, and not to one that writes its own', () => {
+      const spread = new McpError(JsonRpcErrorCode.NotFound, 'Gone after 3 attempts.', {
+        ...frameworkThrow().data,
+        retryAttempts: 3,
+      });
+      const own = new McpError(JsonRpcErrorCode.NotFound, 'Gone.', {
+        ...frameworkThrow().data,
+        recovery: { hint: DEFAULT },
+      });
+
+      expect(resolveDeclaredFailure(errors, spread).failure.data).toEqual({
+        reason: 'gone',
+        id: 7,
+        retryAttempts: 3,
+        recovery: { hint: RECOVERY },
+      });
+      expect(resolveDeclaredFailure(errors, own).failure).toBe(own);
+    });
   });
 
   describe('the entry’s retryable (#856)', () => {

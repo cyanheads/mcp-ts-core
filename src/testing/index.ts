@@ -58,6 +58,7 @@ import {
 } from '@/storage/providers/inMemory/inMemoryProvider.js';
 import type { ErrorContract } from '@/types-global/errors.js';
 import { asRequestCancelled } from '@/utils/internal/error-handler/errorHandler.js';
+import { isRepeatSafe } from '@/utils/network/upstreamRecovery.js';
 
 // ---------------------------------------------------------------------------
 // Options
@@ -620,7 +621,11 @@ export async function runToolContract<TDefinition extends AnyToolDefinition>(
     validatedInput = parseToolArguments(definition, input);
   } catch (error) {
     // Resolved against `errors[]` as the factory resolves every failure it reports (#856).
-    const { failure } = resolveDeclaredFailure(definition.errors, error);
+    const { failure } = resolveDeclaredFailure(
+      definition.errors,
+      error,
+      isRepeatSafe(definition.annotations),
+    );
     return classifyAndBuildToolErrorResult(failure);
   }
 
@@ -648,7 +653,11 @@ export async function runToolContract<TDefinition extends AnyToolDefinition>(
     );
     // Control flow, not a failure: production returns its `input_required` result (#667).
     if (isInputRequiredSignal(error)) throw error;
-    const { failure } = resolveDeclaredFailure(definition.errors, error);
+    const { failure } = resolveDeclaredFailure(
+      definition.errors,
+      error,
+      isRepeatSafe(definition.annotations),
+    );
     const handback = urlElicitationHandback(failure);
     if (handback) throw handback;
     return classifyAndBuildToolErrorResult(failure);

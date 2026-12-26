@@ -17,7 +17,7 @@ import {
   requestCancelled,
 } from '@/types-global/errors.js';
 import { isInstance, readErrorData, readField } from '@/utils/internal/error-handler/helpers.js';
-import { parseRetryAfterMs } from '@/utils/network/retry.js';
+import { parseRetryAfterMs } from '@/utils/network/retryAfter.js';
 import { ATTR_MCP_PACER_NAME } from '@/utils/telemetry/attributes.js';
 import { createCounter, createHistogram, createUpDownCounter } from '@/utils/telemetry/metrics.js';
 

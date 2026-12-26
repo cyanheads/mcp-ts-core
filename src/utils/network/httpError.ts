@@ -8,6 +8,7 @@
 import { JsonRpcErrorCode, McpError } from '@/types-global/errors.js';
 import { serverOnlyFields } from '@/utils/internal/error-handler/helpers.js';
 import { readBoundedResponseText } from '@/utils/network/responseBody.js';
+import { retryAfterField } from '@/utils/network/retryAfter.js';
 
 /**
  * Maps an HTTP status code to a `JsonRpcErrorCode`. Covers the full client/server
@@ -23,9 +24,9 @@ import { readBoundedResponseText } from '@/utils/network/responseBody.js';
  * under every redirect mode, and a 301, 302, 303, 307, or 308 with no `Location`
  * comes back under `follow` too (`redirect: 'error'` rejects one as a network
  * error). `fetchWithTimeout` follows redirects itself and hands a 3xx on in every
- * mode when it has no `Location` or answers a stream body with anything but a
- * 303; without `rejectPrivateIPs`, also under `manual` and `error` alike, and for
- * a status native following leaves alone (a 300, a 304). It maps like an unlisted
+ * mode when it has no `Location`, is a status native following leaves alone (a
+ * 300, a 304), or answers a stream body with anything but a 303; without
+ * `rejectPrivateIPs`, also under `manual` and `error` alike. It maps like an unlisted
  * 4xx — the request as sent cannot be served at this URL — which also keeps it
  * out of `withRetry`'s transient set, since re-issuing it returns the same redirect.
  *
@@ -238,6 +239,7 @@ const DEFAULT_BODY_LIMIT = 500;
  *
  * Reads the response body (consuming it) when `captureBody` is true, so callers
  * must `response.clone()` first if they intend to read the body elsewhere. The
+ * `Retry-After` header is on `error.data.retryAfter` as whole seconds. The
  * captured body stays on the server: `error.data.body` and
  * `error.data.responseBody` read it, the log record writes it, and every client
  * envelope leaves it out unless `exposeBody` is set.
@@ -314,7 +316,6 @@ export async function httpErrorFromResponse(
     }
   }
 
-  const retryAfter = response.headers.get('retry-after') ?? undefined;
   /**
    * The captured body's keys, kept off the wire unless the call opts in. A key
    * the caller's `data` replaces holds the caller's own value, which reaches the
@@ -338,7 +339,7 @@ export async function httpErrorFromResponse(
     // consolidation onto `status`/`body` in a future major.
     statusCode: response.status,
     ...(body !== undefined && { responseBody: body }),
-    ...(retryAfter !== undefined && { retryAfter }),
+    ...retryAfterField(response.headers),
     ...httpStatusRetryability(response.status),
     ...selectErrorHeaders(response.headers, errorHeaders),
     ...serverOnlyFields(serverOnly),

@@ -132,7 +132,7 @@ describe('httpErrorFromResponse', () => {
       status: 429,
       statusText: 'Too Many Requests',
       body: 'slow down',
-      retryAfter: '30',
+      retryAfter: 30,
     });
   });
 

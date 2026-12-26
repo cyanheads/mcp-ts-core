@@ -10,6 +10,7 @@
  * @module src/utils/security/idGenerator
  */
 import { validationError } from '@/types-global/errors.js';
+import { defaultRecovery } from '@/utils/internal/error-handler/defaultRecovery.js';
 
 /**
  * Returns cryptographically secure random bytes using the Web Crypto API (`crypto.getRandomValues`).
@@ -274,9 +275,9 @@ export class IdGenerator {
         {
           id,
           reason: 'invalid_id_format',
-          recovery: {
-            hint: `Pass an ID of the form PREFIX${separator}RANDOMPART, as this server returned it.`,
-          },
+          ...defaultRecovery(
+            `Pass an ID of the form PREFIX${separator}RANDOMPART, as this server returned it.`,
+          ),
         },
       );
     }

@@ -14,6 +14,7 @@
 
 import { internalError, invalidParams, JsonRpcErrorCode, McpError } from '@/types-global/errors.js';
 import { base64ToString, stringToBase64 } from '@/utils/internal/encoding.js';
+import { defaultRecovery } from '@/utils/internal/error-handler/defaultRecovery.js';
 import { logger } from '@/utils/internal/logger.js';
 import { echoRejected } from '@/utils/internal/observabilityCap.js';
 import { type RequestContext, withExtra } from '@/utils/internal/requestContext.js';
@@ -159,9 +160,9 @@ export function decodeCursor(cursor: string, context: RequestContext): Paginatio
       {
         cursor: echoed,
         reason: 'invalid_cursor',
-        recovery: {
-          hint: 'Omit cursor to start from the first page, or pass the next-page cursor from the previous response unchanged.',
-        },
+        ...defaultRecovery(
+          'Omit cursor to start from the first page, or pass the next-page cursor from the previous response unchanged.',
+        ),
       },
       { literals: ['cursor'] },
     );

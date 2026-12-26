@@ -249,6 +249,9 @@ describe('a 2xx body that fails mid-read reaches the tool envelope as a network 
         data: {
           originalErrorName: raw.name,
           errorSource: 'FetchNetworkErrorWrapper',
+          recovery: {
+            hint: expect.stringContaining('The upstream service is failing or unreachable'),
+          },
           requestId: expect.any(String),
         },
       },
@@ -361,6 +364,9 @@ describe('a refused connection keeps its transport code (#615)', () => {
         data: {
           originalErrorName: 'TypeError',
           errorSource: 'FetchNetworkErrorWrapper',
+          recovery: {
+            hint: expect.stringContaining('The upstream service is failing or unreachable'),
+          },
           requestId: expect.any(String),
         },
       },
@@ -442,7 +448,13 @@ describe('a timeout through the tool boundary (#864)', () => {
       error: {
         code: JsonRpcErrorCode.Timeout,
         message: thrown,
-        data: { errorSource: 'FetchTimeout', requestId: expect.any(String) },
+        data: {
+          errorSource: 'FetchTimeout',
+          recovery: {
+            hint: expect.stringContaining('The upstream service did not answer in time.'),
+          },
+          requestId: expect.any(String),
+        },
       },
     });
     expect(messagesAt('info')).toContain(

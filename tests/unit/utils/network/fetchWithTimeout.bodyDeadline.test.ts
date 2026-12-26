@@ -423,7 +423,7 @@ describe('a non-2xx body capture cut short (#604)', () => {
   it.each([
     [503, JsonRpcErrorCode.ServiceUnavailable, {}],
     [400, JsonRpcErrorCode.InvalidParams, {}],
-    [429, JsonRpcErrorCode.RateLimited, { retryAfter: '7' }],
+    [429, JsonRpcErrorCode.RateLimited, { retryAfter: 7 }],
     [501, JsonRpcErrorCode.ServiceUnavailable, { retryable: false }],
   ])('keeps a %d whose capture timeoutMs cut status-mapped', async (status, code, extra) => {
     const fireDeadline = holdDeadline();

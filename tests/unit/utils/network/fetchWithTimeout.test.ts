@@ -183,7 +183,7 @@ describe('fetchWithTimeout', () => {
     );
     await expect(fetchWithTimeout('https://example.com', 1000, context)).rejects.toMatchObject({
       code: JsonRpcErrorCode.RateLimited,
-      data: { retryAfter: '30' },
+      data: { retryAfter: 30 },
     });
   });
 
@@ -1087,37 +1087,41 @@ describe('fetchWithTimeout', () => {
       expect(response.url).toBe('https://example.com/end');
     });
 
-    it.each([300, 304])(
-      'returns a %d as final without the guard, as native following does',
-      async (status) => {
+    describe.each([
+      ['without the guard', {}],
+      ['under rejectPrivateIPs', { rejectPrivateIPs: true }],
+    ])('%s', (_label, guard) => {
+      it.each([300, 304, 305, 306])(
+        'returns a %d carrying a Location as final, as native following does (#948)',
+        async (status) => {
+          const { sent } = upstream(oneHop(status, '/chosen'));
+
+          const error = (await fetchWithTimeout(
+            'https://example.com/start',
+            1000,
+            context,
+            guard,
+          ).catch((e) => e)) as McpError;
+
+          expect(error.code).toBe(JsonRpcErrorCode.InvalidRequest);
+          expect(error.data).toMatchObject({ status, errorSource: 'FetchHttpError' });
+          expect(error.data).not.toHaveProperty('reason');
+          expect(sent).toHaveLength(1);
+        },
+      );
+
+      it.each([301, 302, 303, 307, 308])('follows a %d carrying a Location', async (status) => {
         const { sent } = upstream(oneHop(status, '/chosen'));
 
-        const error = (await fetchWithTimeout('https://example.com/start', 1000, context).catch(
-          (e) => e,
-        )) as McpError;
-
-        expect(error.code).toBe(JsonRpcErrorCode.InvalidRequest);
-        expect(error.data).toMatchObject({ status, errorSource: 'FetchHttpError' });
-        expect(sent).toHaveLength(1);
-      },
-    );
-
-    it.each([300, 304])(
-      'follows a %d carrying a Location under rejectPrivateIPs, as the guarded loop always has',
-      async (status) => {
-        const { sent } = upstream(oneHop(status, '/chosen'));
-
-        const response = await fetchWithTimeout('https://example.com/start', 1000, context, {
-          rejectPrivateIPs: true,
-        });
+        const response = await fetchWithTimeout('https://example.com/start', 1000, context, guard);
 
         expect(response.status).toBe(200);
         expect(sent.map((request) => request.url)).toEqual([
           'https://example.com/start',
           'https://example.com/chosen',
         ]);
-      },
-    );
+      });
+    });
 
     it.each([
       ['without the guard', {}],

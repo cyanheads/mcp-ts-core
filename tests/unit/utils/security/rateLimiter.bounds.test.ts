@@ -24,7 +24,10 @@ describe('RateLimiter resource bounds', () => {
       expect(() => limiter.check('caller')).toThrow(
         expect.objectContaining({
           code: JsonRpcErrorCode.RateLimited,
-          data: expect.objectContaining({ waitTimeSeconds: Math.ceil((2_000 - elapsed) / 1_000) }),
+          data: expect.objectContaining({
+            retryAfter: Math.ceil((2_000 - elapsed) / 1_000),
+            waitTimeSeconds: Math.ceil((2_000 - elapsed) / 1_000),
+          }),
         }),
       );
       expect(limiter.getStatus('caller')).toMatchObject({ remaining: 0, resetTime: 12_000 });

@@ -32,6 +32,7 @@ import type {
   SyncPage,
 } from '@/services/mirror/types.js';
 import { JsonRpcErrorCode, McpError } from '@/types-global/errors.js';
+import { isDefaultRecovery } from '@/utils/internal/error-handler/defaultRecovery.js';
 import { runtimeCaps } from '@/utils/internal/runtime.js';
 import { runMirrorProcess } from './mirror-process.js';
 
@@ -1246,6 +1247,8 @@ describe('sqliteMirrorStore adopting fts on a populated table', () => {
       );
       expect(error).toBeInstanceOf(McpError);
       expect(error).toMatchObject(FTS_REBUILD_PENDING);
+      // The store's hint is a default a tool that declares the reason replaces (#637).
+      expect(isDefaultRecovery((error as McpError).data?.recovery)).toBe(true);
       expect((await store.query({ limit: 10, offset: 0 })).rows.map((r) => r.id)).toEqual([
         '1',
         '3',

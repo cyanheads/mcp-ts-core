@@ -41,6 +41,7 @@ import {
   withExtra,
 } from '@/utils/internal/requestContext.js';
 import { TOOL_FAILURE_PAYLOAD_MESSAGE_PREFIX } from '@/utils/internal/telemetryMessages.js';
+import { isRepeatSafe } from '@/utils/network/upstreamRecovery.js';
 import { sanitization } from '@/utils/security/sanitization.js';
 import { ATTR_MCP_TOOL_ENRICHED } from '@/utils/telemetry/attributes.js';
 import {
@@ -214,12 +215,17 @@ export function createToolHandler(
 
       /**
        * One reason-to-entry lookup: the declared recovery and retryable each
-       * fill a failure that sets none of its own (#579, #856), and the entry's
+       * fill a failure that sets none of its own (#579, #856), a failed upstream
+       * call with no declared recovery takes the framework's, and the entry's
        * severity sets the log level (#380, #567). Filled before `handleError`,
        * so the error record, the envelope, and the failure-payload record carry
        * the same hint and `retryable`.
        */
-      const { entry, failure } = resolveDeclaredFailure(def.errors, error);
+      const { entry, failure } = resolveDeclaredFailure(
+        def.errors,
+        error,
+        isRepeatSafe(def.annotations),
+      );
       // Read once, through a copy: the failure may be a thrown value whose
       // `data` cannot be read (#697).
       const reason = readErrorData(failure)?.reason;
