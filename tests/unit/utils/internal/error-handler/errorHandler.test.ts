@@ -382,6 +382,72 @@ describe('ErrorHandler', () => {
         expect(result.message).toBe('ids.0: Invalid string: must match pattern /^\\d+$/ (+9 more)');
       });
 
+      describe('writes a bigint as its decimal string, which JSON can carry (#935)', () => {
+        const issuesOf = (schema: z.ZodType, value: unknown) =>
+          ErrorHandler.classifyOnly(schema.safeParse(value).error).data?.issues;
+
+        it.each([
+          ['a minimum', z.bigint().min(10n), 1n, { code: 'too_small', minimum: '10' }],
+          [
+            'a maximum past the safe integers',
+            z.bigint().max(9_007_199_254_740_993n),
+            9_007_199_254_740_994n,
+            { code: 'too_big', maximum: '9007199254740993' },
+          ],
+          ['a divisor', z.bigint().multipleOf(5n), 7n, { code: 'not_multiple_of', divisor: '5' }],
+          [
+            'a negative bound',
+            z.bigint().negative().min(-3n),
+            -9n,
+            { code: 'too_small', minimum: '-3' },
+          ],
+          [
+            'each value of a literal',
+            z.literal([1n, 2n]),
+            3n,
+            { code: 'invalid_value', values: ['1', '2'] },
+          ],
+        ])('%s', (_label, schema, value, expected) => {
+          const issues = issuesOf(schema, value);
+          expect(issues).toEqual([expect.objectContaining(expected)]);
+          expect(JSON.parse(JSON.stringify(issues))).toEqual(issues);
+        });
+
+        it('one in a union’s branch issues', () => {
+          const schema = z.union([z.literal(1n), z.array(z.literal([2n, 3n]))]);
+          expect(issuesOf(schema, [7n])).toMatchObject([
+            {
+              code: 'invalid_union',
+              errors: [
+                [{ code: 'invalid_value', values: ['1'] }],
+                [{ code: 'invalid_value', values: ['2', '3'], path: [0] }],
+              ],
+            },
+          ]);
+        });
+
+        it('one an author’s refinement put in a custom issue, leaving Zod’s own issue as it was', () => {
+          const schema = z.bigint().superRefine((id, ctx) => {
+            ctx.addIssue({ code: 'custom', message: 'Taken.', params: { id, next: [id + 1n] } });
+          });
+          const error = schema.safeParse(41n).error as z.ZodError;
+          expect(ErrorHandler.classifyOnly(error).data).toEqual({
+            issues: [
+              { code: 'custom', message: 'Taken.', path: [], params: { id: '41', next: ['42'] } },
+            ],
+          });
+          expect(error.issues[0]).toMatchObject({ params: { id: 41n, next: [42n] } });
+        });
+
+        it('one past 1,024 digits, cut like a string with its length beside it', () => {
+          const [issue] = issuesOf(z.bigint().min(10n ** 1_500n), 1n) as Array<
+            Record<string, unknown>
+          >;
+          expect(issue?.minimum).toBe(`1${'0'.repeat(1_023)}`);
+          expect(issue?.minimumLength).toBe(1_501);
+        });
+      });
+
       it('carries an empty issues list, and the fallback message, unchanged', () => {
         const result = ErrorHandler.classifyOnly(new z.ZodError([]));
         expect(result).toEqual({

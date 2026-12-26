@@ -527,8 +527,9 @@ export class ErrorHandler {
    * and at most 30 in all through union branches, the first 1,024 characters of
    * every string and key, the first 10 entries of every array and keys of every
    * object, and two levels of lists and objects below each issue, with the uncut
-   * count or length beside each cut (`issuesCount` beside `issues`). Every
-   * envelope built from this `data` — a resource read's error, a tool's
+   * count or length beside each cut (`issuesCount` beside `issues`). A `bigint`
+   * in an issue is its decimal string (#935), so `JSON.stringify` takes `data`
+   * as it is. Every envelope built from this `data` — a resource read's error, a tool's
    * `structuredContent.error`, a prompt's error (#927), `runToolContract` —
    * carries that bound.
    *

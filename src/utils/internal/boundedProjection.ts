@@ -5,7 +5,8 @@
  * in its log record (#631), and the `data.issues` of every other `ZodError` the
  * framework classifies (#710, #927) — a resource `params` rejection, and one a
  * tool handler, resource handler, or prompt `generate()` throws,
- * `ctx.state.get(key, schema)` included.
+ * `ctx.state.get(key, schema)` included. It is also where a `bigint` in an
+ * issue becomes text JSON can carry (#935).
  * @module src/utils/internal/boundedProjection
  */
 
@@ -89,7 +90,8 @@ function entryLevel(entry: unknown, level: number): number {
 const projections = new WeakSet<object>();
 
 /**
- * Whether {@link cutToCaps} leaves `value` as it is: nothing in it past the
+ * Whether {@link cutToCaps} leaves `value` as it is: no `bigint` in it, which
+ * `JSON.stringify` refuses; nothing in it past the
  * caps — no string or key past 1,024 characters, no array past 10 entries, no
  * object past 10 own keys, no list or object holding anything past
  * {@link REJECTION_LEVELS} levels below an issue — and its arrays holding no
@@ -100,6 +102,7 @@ const projections = new WeakSet<object>();
  */
 function withinCaps(value: unknown, budget: Budget, level = 0): boolean {
   if (typeof value === 'string') return value.length <= OBSERVABILITY_MAX_STRING_LENGTH;
+  if (typeof value === 'bigint') return false;
   if (value === null || typeof value !== 'object' || projections.has(value)) return true;
   if (Array.isArray(value)) {
     if (value.length > entriesAt(level)) return false;
@@ -123,11 +126,13 @@ function withinCaps(value: unknown, budget: Budget, level = 0): boolean {
  * `value` bounded as an argument rejection carries it, on the wire (#648) and
  * in its log record (#631), and as a classified `ZodError`'s `data` (#710):
  * `value` itself when nothing in it is past the caps, so data within them is
- * carried uncut, and otherwise its {@link cutToCaps} projection. `objects` is
- * the most objects its arrays keep in all — {@link REJECTION_ISSUES} for
- * `data.issues`, where every such object is an issue. `value` is an object the
- * framework builds, whose own few keys are never cut, so the records of its
- * own cut have no field to sit beside.
+ * carried uncut, and otherwise its {@link cutToCaps} projection. A `bigint` —
+ * the `minimum` of a `z.bigint().min(10n)` issue, a bigint literal's `values` —
+ * is its decimal string there, at any depth, since a response holding one is
+ * never sent. `objects` is the most objects its arrays keep in all —
+ * {@link REJECTION_ISSUES} for `data.issues`, where every such object is an
+ * issue. `value` is an object the framework builds, whose own few keys are never
+ * cut, so the records of its own cut have no field to sit beside.
  *
  * Never throws: a field whose read throws (a getter, a `Proxy` trap) is
  * `'[Unreadable]'` in the projection, and so is an array or object that cannot
@@ -163,17 +168,18 @@ interface Cut {
 const UNCUT: readonly CutRecord[] = [];
 
 /**
- * `value` with a string cut to its first {@link OBSERVABILITY_MAX_STRING_LENGTH}
- * characters, an array to its first {@link REJECTION_ENTRIES} entries and
- * before the first entry `budget` no longer {@link admits}, an object to its
- * first 10 own keys ({@link cutObject}), and a list or an object
- * {@link REJECTION_LEVELS} levels below an issue to none of its entries, read
- * in document order, and every nested value the same. A value the projection
- * built passes through unchanged ({@link projections}).
+ * `value` with a string, or the digits of a `bigint`, cut to its first
+ * {@link OBSERVABILITY_MAX_STRING_LENGTH} characters, an array to its first
+ * {@link REJECTION_ENTRIES} entries and before the first entry `budget` no
+ * longer {@link admits}, an object to its first 10 own keys
+ * ({@link cutObject}), and a list or an object {@link REJECTION_LEVELS} levels
+ * below an issue to none of its entries, read in document order, and every
+ * nested value the same. A value the projection built passes through unchanged
+ * ({@link projections}).
  */
 function cutToCaps(value: unknown, budget: Budget, level: number): Cut {
-  if (typeof value === 'string') {
-    const { value: kept, length } = capForObservability(value);
+  if (typeof value === 'string' || typeof value === 'bigint') {
+    const { value: kept, length } = capForObservability(String(value));
     return { value: kept, records: length === undefined ? UNCUT : [['Length', length]] };
   }
   if (value === null || typeof value !== 'object' || projections.has(value)) {
@@ -257,10 +263,12 @@ function cutObject(value: Record<string, unknown>, budget: Budget, level: number
 }
 
 /**
- * What {@link cutToCaps} can cut of `value` itself: a string's length, an
- * array's entry count, an object's key count, `undefined` for anything else.
+ * What {@link cutToCaps} can cut of `value` itself: a string's length, how many
+ * characters a `bigint` is written in, an array's entry count, an object's key
+ * count, `undefined` for anything else.
  */
 function sizeOf(value: unknown): number | undefined {
+  if (typeof value === 'bigint') return String(value).length;
   if (typeof value === 'string' || Array.isArray(value)) return value.length;
   return value !== null && typeof value === 'object' ? Object.keys(value).length : undefined;
 }

@@ -9,7 +9,8 @@
  * envelope and `requestId`, each field the wire cannot carry written as
  * `'[Unreadable]'`, one that takes more than 1,000,000 JSON values to write (a
  * shared object, written once per reference) as `'[Truncated]'`, and readable
- * data unchanged.
+ * data unchanged. A `ZodError` whose issues hold a BigInt answers with those
+ * issues on every surface, each BigInt as its decimal string (#935).
  * @module tests/unit/mcp-server/unserializableErrorData.wire.test
  */
 
@@ -136,6 +137,58 @@ const throwsDataPrompt = prompt('throws_data_prompt', {
   },
 });
 
+/** A bound JSON cannot carry: a miss raises an issue whose `minimum` is `10n`. */
+const AtLeastTen = z.object({ n: z.bigint().min(10n) });
+
+/** The issues that miss answers with, on every surface. */
+const BIGINT_ISSUES = [
+  {
+    code: 'too_small',
+    inclusive: true,
+    message: 'Too small: expected bigint to be >=10',
+    minimum: '10',
+    origin: 'bigint',
+    path: ['n'],
+  },
+];
+
+const throwsZodTool = tool('throws_zod', {
+  description: 'Throws a ZodError from a bigint bound.',
+  input: z.object({}),
+  output: z.object({ ok: z.boolean().describe('Never returned.') }),
+  handler() {
+    AtLeastTen.parse({ n: 1n });
+    return { ok: true };
+  },
+});
+
+const bigintArgumentTool = tool('bigint_argument', {
+  description: 'Takes a digit string read as a bigint with a lower bound.',
+  input: z.object({
+    n: z
+      .string()
+      .transform((digits) => BigInt(digits))
+      .pipe(z.bigint().min(10n))
+      .describe('A whole number, at least 10.'),
+  }),
+  output: z.object({ ok: z.boolean().describe('Never returned.') }),
+  handler: () => ({ ok: true }),
+});
+
+const throwsZodResource = resource('zoderr://{id}', {
+  description: 'Throws a ZodError from a bigint bound.',
+  params: z.object({ id: z.string().describe('Unused.') }),
+  handler: () => AtLeastTen.parse({ n: 1n }),
+});
+
+const throwsZodPrompt = prompt('throws_zod_prompt', {
+  description: 'Throws a ZodError from a bigint bound.',
+  generate() {
+    AtLeastTen.parse({ n: 1n });
+    return [];
+  },
+});
+
 let client: Client;
 let server: McpServer;
 
@@ -145,9 +198,11 @@ beforeAll(async () => {
     { name: 'error-data-wire-test', version: '0.0.0' },
     { capabilities: { tools: {}, resources: {}, prompts: {} } },
   );
-  await new ToolRegistry([throwsData], services).registerAll(server);
-  await new ResourceRegistry([throwsDataResource], services).registerAll(server);
-  await new PromptRegistry([throwsDataPrompt], logger).registerAll(server);
+  await new ToolRegistry([throwsData, throwsZodTool, bigintArgumentTool], services).registerAll(
+    server,
+  );
+  await new ResourceRegistry([throwsDataResource, throwsZodResource], services).registerAll(server);
+  await new PromptRegistry([throwsDataPrompt, throwsZodPrompt], logger).registerAll(server);
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   // Serialized as stdio and HTTP serialize it: a message JSON cannot carry fails its own send.
   const send = serverTransport.send.bind(serverTransport);
@@ -268,4 +323,43 @@ describe('an McpError whose data the wire cannot carry, on every surface', () =>
       });
     },
   );
+});
+
+describe('a ZodError whose issues hold a BigInt, on every surface (#935)', () => {
+  /** The `error` a failed tool call published. */
+  const toolError = async (name: string, args: Record<string, unknown>) => {
+    const result = (await client.callTool(
+      { name, arguments: args },
+      ANSWER_WITHIN,
+    )) as CallToolResult;
+    expect(result.isError).toBe(true);
+    return (result.structuredContent as { error: { code: number; data: { issues: unknown } } })
+      .error;
+  };
+
+  it('a tool handler throwing it answers with the issues', async () => {
+    expect(await toolError('throws_zod', {})).toEqual({
+      code: JsonRpcErrorCode.ValidationError,
+      message: 'n: Too small: expected bigint to be >=10',
+      data: { issues: BIGINT_ISSUES, requestId: REQUEST_ID },
+    });
+  });
+
+  it('a tool argument rejection raising it answers with the issues', async () => {
+    const error = await toolError('bigint_argument', { n: '1' });
+    expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(error.data.issues).toEqual(BIGINT_ISSUES);
+  });
+
+  it.each([
+    ['resource', () => client.readResource({ uri: 'zoderr://1' }, ANSWER_WITHIN)],
+    ['prompt', () => client.getPrompt({ name: 'throws_zod_prompt' }, ANSWER_WITHIN)],
+  ])('a %s throwing it answers with the issues', async (_label, call) => {
+    const error = await rejection(call());
+    expect(error).toMatchObject({ code: JsonRpcErrorCode.ValidationError });
+    expect((error as { data?: unknown }).data).toEqual({
+      issues: BIGINT_ISSUES,
+      requestId: REQUEST_ID,
+    });
+  });
 });
