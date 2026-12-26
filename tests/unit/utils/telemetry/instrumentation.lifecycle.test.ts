@@ -22,9 +22,12 @@ import {
 } from '@opentelemetry/api';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { JsonRpcErrorCode } from '@/types-global/errors.js';
+
 const otelState = vi.hoisted(() => ({
   batchLogProcessorOptions: [] as Array<Record<string, unknown>>,
   batchSpanProcessorOptions: [] as Array<Record<string, unknown>>,
+  describeSplitApi: vi.fn<() => string | undefined>(),
   httpInstrumentationOptions: [] as Array<Record<string, unknown>>,
   logExporterOptions: [] as Array<Record<string, unknown>>,
   logModulesLoaded: [] as string[],
@@ -72,6 +75,12 @@ vi.mock('@/config/index.js', () => ({
 
 vi.mock('@/utils/internal/runtime.js', () => ({
   runtimeCaps: mockRuntimeCaps,
+}));
+
+/** The install this repo has is whole, so a split one is described by the mock. */
+vi.mock('@/utils/telemetry/apiCopyCheck.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/utils/telemetry/apiCopyCheck.js')>()),
+  describeSplitApi: otelState.describeSplitApi,
 }));
 
 vi.mock('@/utils/internal/logger.js', () => ({
@@ -180,6 +189,30 @@ vi.mock('@opentelemetry/semantic-conventions', () => ({
   ATTR_SERVICE_VERSION: 'service.version',
 }));
 
+/** A context manager that hands the context `with` sets to `active`, as the one `NodeSDK` registers does. */
+function workingContextManager(): ContextManager {
+  let current = ROOT_CONTEXT;
+  return {
+    active: () => current,
+    bind: (_ctx, target) => target,
+    disable() {
+      return this;
+    },
+    enable() {
+      return this;
+    },
+    with(ctx, fn, thisArg, ...args) {
+      const outer = current;
+      current = ctx;
+      try {
+        return fn.call(thisArg, ...args);
+      } finally {
+        current = outer;
+      }
+    },
+  };
+}
+
 /** A distinct `MeterProvider` for registration identity checks. */
 const meterProvider = (): MeterProvider => ({ getMeter: () => createNoopMeter() });
 
@@ -213,7 +246,9 @@ describe('OpenTelemetry instrumentation lifecycle', () => {
     otelState.traceExporterOptions.length = 0;
     otelState.traceIdSamplerRatios.length = 0;
     otelState.sdkShutdownSpy.mockResolvedValue(undefined);
-    otelState.sdkStartSpy.mockImplementation(() => {});
+    otelState.sdkStartSpy.mockImplementation(() => {
+      context.setGlobalContextManager(workingContextManager());
+    });
 
     mockConfig.environment = 'test';
     mockConfig.openTelemetry.enabled = true;
@@ -510,6 +545,28 @@ describe('OpenTelemetry instrumentation lifecycle', () => {
     expect(otelState.sdkStartSpy).toHaveBeenCalledTimes(2);
   });
 
+  it('reports a failed start as the split install behind it, with the failure as its cause (#936)', async () => {
+    const failure = new SyntaxError("'@opentelemetry/api' does not provide an export named 'logs'");
+    otelState.sdkStartSpy.mockImplementationOnce(() => {
+      throw failure;
+    });
+    otelState.describeSplitApi.mockReturnValueOnce('Two API versions are installed.');
+    const errorSpy = vi.spyOn(diag, 'error').mockImplementation(() => true);
+    const { initializeOpenTelemetry } = await import('@/utils/telemetry/instrumentation.js');
+
+    const error = await initializeOpenTelemetry().then(
+      () => expect.unreachable('expected initialization to fail'),
+      (thrown: unknown) => thrown,
+    );
+
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.ConfigurationError,
+      message: 'Two API versions are installed.',
+      cause: failure,
+    });
+    expect(errorSpy).toHaveBeenCalledWith('Error initializing OpenTelemetry', error);
+  });
+
   it('shuts down successfully and clears module state', async () => {
     const infoSpy = vi.spyOn(diag, 'info').mockImplementation(() => true);
     const instrumentation = await import('@/utils/telemetry/instrumentation.js');
@@ -547,6 +604,21 @@ describe('OpenTelemetry instrumentation lifecycle', () => {
     expect(metrics.getMeterProvider()).toBe(elsewhere);
   });
 
+  it('warns once when the framework cannot read what the SDK registered (#936)', async () => {
+    // The other copy's registration is refused, so nothing reaches this one.
+    otelState.sdkStartSpy.mockImplementation(() => {});
+    const warnSpy = vi.spyOn(diag, 'warn');
+    const { initializeOpenTelemetry } = await import('@/utils/telemetry/instrumentation.js');
+
+    await initializeOpenTelemetry();
+    await initializeOpenTelemetry();
+
+    expect(warnSpy).toHaveBeenCalledOnce();
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringMatching(/are dropped\. Set "@opentelemetry\/api" to "~\d+\.\d+\.\d+"/),
+    );
+  });
+
   describe('API globals across a restart', () => {
     /**
      * What `NodeSDK.start()` registers: the context manager, the propagator,
@@ -567,18 +639,7 @@ describe('OpenTelemetry instrumentation lifecycle', () => {
           inject: () => {},
         } satisfies TextMapPropagator,
       };
-      const contextManager: ContextManager = {
-        active: () => ROOT_CONTEXT,
-        bind: (_ctx, target) => target,
-        disable() {
-          return this;
-        },
-        enable() {
-          return this;
-        },
-        with: (_ctx, fn, thisArg, ...args) => fn.call(thisArg, ...args),
-      };
-      context.setGlobalContextManager(contextManager);
+      context.setGlobalContextManager(workingContextManager());
       propagation.setGlobalPropagator(registered.propagator);
       logs.setGlobalLoggerProvider({ getLogger: () => ({ emit: () => {}, enabled: () => true }) });
       if (options.spanProcessors.length > 0) {

@@ -53,6 +53,8 @@ For a richer setup (Prometheus + Grafana for metrics, Jaeger or Tempo for traces
 | **Node.js / Bun** | Full `NodeSDK`. Auto-instrumentations: HTTP server (Node http hooks; skips `/healthz`), and Pino, which patches only a `pino` loaded after the SDK starts — never the framework logger's, imported first. On the HTTP transport, when OTel is enabled and `@hono/otel` is installed, `httpInstrumentationMiddleware` is also wired onto the MCP endpoint — this fills the gap on Bun, where the Node http auto-instrumentation silently no-ops. Manual spans, custom metrics, and OTLP export all work on Bun regardless. |
 | **Cloudflare Workers / V8 isolates** | `NodeSDK` is unavailable. SDK init no-ops silently. Calls to `createCounter`/`createHistogram`/`withSpan` still work via the global OTel API but produce no output unless you wire a Worker-compatible exporter and `ctx.waitUntil()` for flush. |
 
+**One `@opentelemetry/api` version.** The SDK packages and the framework must load the same version. A server gets two when a dependency pins an older one (`@modelcontextprotocol/client` does) and Bun installs that at the root. Telemetry then fails to start with a `ConfigurationError` naming both versions and the range to pin, or starts and logs the same text as a warning; the server runs on without it. The scaffold pins the framework's range in `devDependencies`, `scripts/install-otel.ts` installs it in the image, and `lint:packaging` reports a split install.
+
 Cloud platform detection auto-populates resource attributes:
 
 | Detected | Attributes set |

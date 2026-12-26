@@ -12,7 +12,8 @@
  * version parity (check 14), the Dockerfile stages that run JavaScript off
  * the build platform (check 15, #575), the launch shape of server.json npm
  * entries (check 16, #622), the published root skills/ tree (check 17, #429),
- * and the package.json author (check 18, #272).
+ * the package.json author (check 18, #272), and the installed
+ * `@opentelemetry/api` copies (check 19, #936).
  * Imports the real implementation; no inline mirror.
  * @module tests/unit/scripts/lint-packaging.test
  */
@@ -63,6 +64,7 @@ import {
   checkServerJsonLaunch,
   checkSkillsIncludedInFiles,
   checkSkillsKeptInBundle,
+  checkTelemetryApiCopies,
   filterNodeGypBuildEntries,
   KNOWN_DEV_DIRS,
   NATIVE_BINDING_ENTRY,
@@ -3255,5 +3257,75 @@ describe('lint-packaging · package.json author (check 18, #272)', () => {
       expect(out).not.toContain('author');
       expect(code).toBe(0);
     });
+  });
+});
+
+describe('lint-packaging · installed @opentelemetry/api copies (check 19, #936)', () => {
+  const REPO_ROOT = join(import.meta.dirname, '..', '..', '..');
+  let dir: string;
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** A project whose node_modules holds the given API versions at the root, under the framework, and under the SDK. */
+  function installed(versions: { nested?: string; root?: string; sdk?: string }): string {
+    dir = mkdtempSync(join(tmpdir(), 'lint-packaging-api-'));
+    const nodeModules = join(dir, 'node_modules');
+    const framework = join(nodeModules, '@cyanheads', 'mcp-ts-core');
+    const write = (at: string, manifest: object) => {
+      mkdirSync(at, { recursive: true });
+      writeFileSync(join(at, 'package.json'), JSON.stringify(manifest));
+    };
+    write(framework, {
+      name: '@cyanheads/mcp-ts-core',
+      dependencies: { '@opentelemetry/api': '~1.10.0' },
+    });
+    const api = join('@opentelemetry', 'api');
+    if (versions.root) write(join(nodeModules, api), { version: versions.root });
+    if (versions.nested) {
+      write(join(framework, 'node_modules', api), { version: versions.nested });
+    }
+    if (versions.sdk) {
+      const sdk = join(nodeModules, '@opentelemetry', 'sdk-node');
+      write(join(sdk, 'node_modules', api), { version: versions.sdk });
+    }
+    return nodeModules;
+  }
+
+  it.each([
+    ['an older copy a dependency hoists', { root: '1.9.1', nested: '1.10.0' }, '1.9.1'],
+    [
+      'a newer copy the server pins past the framework',
+      { root: '1.11.0', nested: '1.10.0' },
+      '1.11.0',
+    ],
+    ['a copy only the SDK loads', { root: '1.10.0', sdk: '1.9.1' }, '1.9.1'],
+  ])('fails %s, naming both versions and the pin', (_label, versions, sdk) => {
+    expect(checkTelemetryApiCopies(installed(versions))).toEqual([
+      `node_modules holds @opentelemetry/api ${sdk} for the OpenTelemetry packages and 1.10.0 for @cyanheads/mcp-ts-core, so telemetry fails to start or drops what the framework records — set "@opentelemetry/api": "~1.10.0" in package.json devDependencies and run bun install`,
+    ]);
+  });
+
+  it.each([
+    ['one copy at the root', { root: '1.10.0' }],
+    ['two copies of one version', { root: '1.10.0', nested: '1.10.0' }],
+    [
+      "an older root copy neither loads, as when the server's dependencies list the SDK",
+      { root: '1.9.1', nested: '1.10.0', sdk: '1.10.0' },
+    ],
+    ['nothing installed', {}],
+  ])('passes %s', (_label, versions) => {
+    expect(checkTelemetryApiCopies(installed(versions))).toEqual([]);
+  });
+
+  it('is reported by a standalone run', () => {
+    installed({ root: '1.9.1', nested: '1.10.0' });
+    const result = spawnSync('bun', ['run', join(REPO_ROOT, 'scripts/lint-packaging.ts')], {
+      cwd: dir,
+      encoding: 'utf8',
+    });
+    expect(result.stderr).toContain('  ✗ node_modules holds @opentelemetry/api 1.9.1');
+    expect(result.status).toBe(1);
   });
 });

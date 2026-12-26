@@ -20,7 +20,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { otelPeers } from '../../../scripts/install-otel.js';
+import { otelPackages } from '../../../scripts/install-otel.js';
 
 const ROOT = join(import.meta.dirname, '..', '..', '..');
 const SCRIPT = join(ROOT, 'scripts', 'install-otel.ts');
@@ -39,6 +39,7 @@ const FRAMEWORK: Manifest = {
   name: '@cyanheads/mcp-ts-core',
   version: '9.9.9',
   exports: { '.': './dist/core/index.js', './package.json': './package.json' },
+  dependencies: { '@opentelemetry/api': '~9.3.0', pino: '^9.0.0' },
   peerDependencies: {
     '@duckdb/node-api': '^1.5.5',
     '@hono/otel': '^9.0.0',
@@ -118,7 +119,7 @@ const readManifest = (dir: string): Manifest =>
   JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
 
 describe('install-otel', () => {
-  it('derives exactly the optional peers src/ loads at runtime from the framework manifest', () => {
+  it('derives exactly the optional peers src/ loads at runtime, and the framework’s own API, from its manifest', () => {
     const loaded = [
       'src/utils/telemetry/instrumentation.ts',
       'src/mcp-server/transports/http/httpTransport.ts',
@@ -128,13 +129,15 @@ describe('install-otel', () => {
         .filter((name) => name.startsWith('@opentelemetry/') || name === '@hono/otel'),
     );
 
-    const derived = otelPeers(ROOT_MANIFEST);
+    const { '@opentelemetry/api': api, ...derived } = otelPackages(ROOT_MANIFEST);
 
     expect(loaded).toEqual(expect.arrayContaining(['@hono/otel', '@opentelemetry/sdk-logs']));
     expect(Object.keys(derived).sort()).toEqual([...new Set(loaded)].sort());
     for (const [name, range] of Object.entries(derived)) {
       expect(range).toBe(ROOT_MANIFEST.peerDependencies?.[name]);
     }
+    expect(api).toMatch(/^~\d/);
+    expect(api).toBe(ROOT_MANIFEST.dependencies?.['@opentelemetry/api']);
   });
 
   it('moves the installed framework OTel peers into a server manifest and installs them', () => {
@@ -142,7 +145,11 @@ describe('install-otel', () => {
       name: 'demo-mcp-server',
       version: '0.1.0',
       dependencies: { '@cyanheads/mcp-ts-core': '^9.9.9', zod: '^4.6.5' },
-      devDependencies: { '@opentelemetry/sdk-node': '^8.0.0', typescript: '^7.0.2' },
+      devDependencies: {
+        '@opentelemetry/api': '~9.1.0',
+        '@opentelemetry/sdk-node': '^8.0.0',
+        typescript: '^7.0.2',
+      },
     };
     const dir = project(server, FRAMEWORK);
 
@@ -154,6 +161,8 @@ describe('install-otel', () => {
       dependencies: {
         ...server.dependencies,
         '@hono/otel': '^9.0.0',
+        // The framework's own range, over the server's stale dev pin (#936).
+        '@opentelemetry/api': '~9.3.0',
         '@opentelemetry/sdk-node': '^9.2.0',
         '@opentelemetry/sdk-trace': '^9.1.0',
       },
@@ -170,7 +179,7 @@ describe('install-otel', () => {
         '--cpu=x64',
       ],
     ]);
-    expect(result.stdout).toContain('3 OpenTelemetry packages');
+    expect(result.stdout).toContain('4 OpenTelemetry packages');
   });
 
   it('moves the framework manifest own OTel peers into dependencies and touches nothing else', () => {
@@ -179,14 +188,14 @@ describe('install-otel', () => {
     const result = run(dir, ['--os=linux', '--cpu=arm64']);
 
     expect(result.status, result.stderr).toBe(0);
-    const peers = otelPeers(ROOT_MANIFEST);
-    const names = Object.keys(peers);
+    const packages = otelPackages(ROOT_MANIFEST);
+    const names = Object.keys(packages);
     expect(names.length).toBeGreaterThan(0);
     const without = (entries: Record<string, unknown> | undefined) =>
       Object.fromEntries(Object.entries(entries ?? {}).filter(([name]) => !names.includes(name)));
     expect(readManifest(dir)).toEqual({
       ...ROOT_MANIFEST,
-      dependencies: { ...ROOT_MANIFEST.dependencies, ...peers },
+      dependencies: { ...ROOT_MANIFEST.dependencies, ...packages },
       devDependencies: without(ROOT_MANIFEST.devDependencies),
       peerDependencies: without(ROOT_MANIFEST.peerDependencies),
       peerDependenciesMeta: without(ROOT_MANIFEST.peerDependenciesMeta),

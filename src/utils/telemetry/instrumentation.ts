@@ -19,9 +19,11 @@ import type { LogRecordProcessor } from '@opentelemetry/sdk-logs';
 import type { NodeSDK } from '@opentelemetry/sdk-node';
 import type { SpanProcessor } from '@opentelemetry/sdk-trace';
 import { config } from '@/config/index.js';
+import { configurationError } from '@/types-global/errors.js';
 
 import { setOtelLogSink } from '@/utils/internal/logger.js';
 import { runtimeCaps } from '@/utils/internal/runtime.js';
+import { describeSplitApi, splitApiWarning } from '@/utils/telemetry/apiCopyCheck.js';
 import { sdkSpanProcessor } from '@/utils/telemetry/sdkSpanProcessor.js';
 
 /**
@@ -175,8 +177,13 @@ function withoutOtelLogLevelEnv<T>(construct: () => T): T {
  *   `config.openTelemetry.logLevel` (aliases resolved). `NodeSDK` would register a console
  *   logger of its own when `OTEL_LOG_LEVEL` is set, so its constructor never sees the variable.
  *
+ * An install that gives the SDK a different `@opentelemetry/api` than the framework's drops
+ * everything the framework records. It is reported once, naming both versions and the fix: as
+ * the error thrown when the SDK packages cannot load with theirs, else as a warning after start.
+ *
  * @returns Promise that resolves when initialization is complete (or was already complete)
- * @throws Error if `NodeSDK.start()` or any lazy import fails; re-thrown after resetting `sdk` to `null`
+ * @throws Error if `NodeSDK.start()` or any lazy import fails; re-thrown after resetting `sdk` to `null`,
+ *   as a `ConfigurationError` with the failure as its `cause` when two API versions are installed
  *
  * @example
  * ```typescript
@@ -337,6 +344,8 @@ export async function initializeOpenTelemetry(): Promise<void> {
         ...(spanProcessors.length > 0 ? [trace] : []),
         ...(metricReaders.length > 0 ? [metrics] : []),
       ];
+      const apiWarning = splitApiWarning();
+      if (apiWarning !== undefined) diag.warn(apiWarning);
       // `PinoInstrumentation` never sees the framework's `pino` (imported at module
       // load, before `start()`), so the logger forwards its records to the Logs API itself.
       if (logsEndpoint) {
@@ -349,11 +358,14 @@ export async function initializeOpenTelemetry(): Promise<void> {
         `OpenTelemetry NodeSDK initialized for ${config.openTelemetry.serviceName} v${config.openTelemetry.serviceVersion}`,
       );
     } catch (error) {
-      diag.error('Error initializing OpenTelemetry', error);
+      const splitApi = describeSplitApi();
+      const failure =
+        splitApi === undefined ? error : configurationError(splitApi, undefined, { cause: error });
+      diag.error('Error initializing OpenTelemetry', failure);
       sdk = null;
       isOtelInitialized = false;
       initializationPromise = null;
-      throw error;
+      throw failure;
     }
   })();
 
