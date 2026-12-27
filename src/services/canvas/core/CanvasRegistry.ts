@@ -94,7 +94,10 @@ interface CanvasRecord {
   lastAccessedAt: number;
   /** Engine memory when a sweep last read it, and 0 until one has. */
   memoryBytes: number;
-  /** Whether its mint finished. One that has not counts as neither `created` nor ended. */
+  /**
+   * Whether its mint finished. Until then its engine is starting, so nothing may
+   * evict or expire it, and it counts as neither `created` nor ended.
+   */
   opened: boolean;
   /** Operations running now — see {@link CanvasRegistry.beginOperation}. */
   operations: number;
@@ -239,19 +242,19 @@ export class CanvasRegistry {
       }
       await this.provider.initCanvas(canvasId, context);
       // `initCanvas` has no signal parameter, so re-check immediately after
-      // it settles and roll back any resources created while cancellation was
-      // pending.
+      // it settles and roll back any resources created while cancellation or a
+      // shutdown was pending.
       options?.signal?.throwIfAborted();
+      this.assertOpen();
     } catch (error) {
       await this.destroy(record, context, 'dropped');
       throw error;
     }
 
-    // Not when a sweep or a shutdown removed the canvas while its engine was starting.
-    if (this.canvases.has(canvasId)) {
-      record.opened = true;
-      countEvent('created');
-    }
+    // Its idle time and TTL run from here: the caller has had no canvas to use until now.
+    record.opened = true;
+    this.touch(record);
+    countEvent('created');
     logger.debug('Canvas created.', {
       ...withExtra(context, { canvasId, provider: this.provider.name }),
       tenantId,
@@ -506,6 +509,7 @@ export class CanvasRegistry {
     // --- Pass 2: canvas-level expiry (unchanged semantics) ---
     const expired: CanvasRecord[] = [];
     for (const record of this.canvases.values()) {
+      if (!record.opened) continue;
       if (now >= record.expiresAt || now - record.createdAt >= this.options.absoluteCapMs) {
         expired.push(record);
       }
@@ -649,13 +653,13 @@ export class CanvasRegistry {
     });
   }
 
-  /** The tenant's canvas unused for longest, if that is at least `idleMs` and nothing is running on it. */
+  /** The tenant's open canvas unused for longest, if that is at least `idleMs` and nothing is running on it. */
   private leastRecentlyUsed(tenantId: string, idleMs: number): CanvasRecord | undefined {
     const idleSince = this.clock() - idleMs;
     let oldest: CanvasRecord | undefined;
     for (const canvasId of this.byTenant.get(tenantId) ?? []) {
       const record = this.canvases.get(canvasId);
-      if (!record || record.operations > 0 || record.lastAccessedAt > idleSince) continue;
+      if (!record?.opened || record.operations > 0 || record.lastAccessedAt > idleSince) continue;
       if (!oldest || record.lastAccessedAt < oldest.lastAccessedAt) oldest = record;
     }
     return oldest;

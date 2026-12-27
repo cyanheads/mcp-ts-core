@@ -110,18 +110,19 @@ describe('createCanvasService · config wiring', () => {
         tempRootPath: scratchParent,
         exportRootPath: exportRoot,
         maxCanvasesPerTenant: 1,
-        ttlMs: 2 * HOUR,
-        absoluteCapMs: HOUR,
+        ttlMs: HOUR,
+        absoluteCapMs: 1.5 * HOUR,
         defaultRowLimit: 5,
       }),
     );
     if (!service) throw new Error('expected a canvas service');
 
     const instance = await service.acquire(undefined, ctx);
-    // Sliding TTL on creation, clamped to the absolute cap on the next touch.
-    expect(instance.expiresAt).toBe(new Date(T0 + 2 * HOUR).toISOString());
-    await instance.registerTable('t', [{ x: 1 }]);
+    // The sliding TTL, then the absolute cap once the TTL would pass it.
     expect(instance.expiresAt).toBe(new Date(T0 + HOUR).toISOString());
+    vi.setSystemTime(T0 + 0.75 * HOUR);
+    await instance.registerTable('t', [{ x: 1 }]);
+    expect(instance.expiresAt).toBe(new Date(T0 + 1.5 * HOUR).toISOString());
 
     await expect(service.acquire(undefined, ctx)).rejects.toMatchObject({
       code: JsonRpcErrorCode.RateLimited,
