@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { evidenceFilename, verifyEvidence } from '../../leaks/harness/evidence.js';
+import { expirySweepOwner } from '../../leaks/harness/observer.js';
 import { findNode, runProcess } from '../../leaks/harness/process.js';
 
 const node = findNode();
@@ -23,6 +24,7 @@ describe('leak gate self-tests', () => {
   // Concurrent cases count assertions on their own `expect`; the global one is shared between them.
   it.concurrent.for([
     ['clean', null],
+    ['expiry-sweep', null],
     ['promise', 'PROMISE'],
     ['adopted', 'PROMISE'],
     ['timer', 'Timeout'],
@@ -62,6 +64,19 @@ describe('leak gate self-tests', () => {
       }
     },
   );
+
+  it('owns only what the expiry sweep module allocates itself, never what a sweep it runs starts', () => {
+    const sweep = '    at sweepAll (/repo/src/utils/internal/expirySweep.ts:51:18)';
+    const store = '    at sweep (/repo/src/utils/cache/boundedCache.ts:9:1)';
+    const node = '    at setInterval (node:timers:169:19)';
+    const harness = '    at AsyncHook.init (/repo/tests/leaks/harness/observer.ts:63:57)';
+    const stack = (...frames: string[]) => ['Error: ', harness, node, ...frames].join('\n');
+    expect(expirySweepOwner('Timeout', stack(sweep, store))).toBe(
+      'src/utils/internal/expirySweep.ts',
+    );
+    expect(expirySweepOwner('Timeout', stack(store, sweep))).toBeNull();
+    expect(expirySweepOwner('PROMISE', stack(sweep))).toBeNull();
+  });
 
   it('fails when an unattributed finalizer keeps the actual test worker alive', async () => {
     const directory = temp();

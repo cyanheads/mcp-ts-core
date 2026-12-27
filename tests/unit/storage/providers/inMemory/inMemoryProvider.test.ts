@@ -4,11 +4,13 @@
  * `tests/compliance/storage-provider.test.ts`.
  * @module tests/storage/providers/inMemory/inMemoryProvider.test
  */
+import * as fc from 'fast-check';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { InMemoryProvider } from '@/storage/providers/inMemory/inMemoryProvider.js';
 import { createMockContext } from '@/testing/index.js';
 import { JsonRpcErrorCode, McpError } from '@/types-global/errors.js';
+import { logger } from '@/utils/internal/logger.js';
 import { requestContextService } from '@/utils/internal/requestContext.js';
 
 const createTestContext = () =>
@@ -245,6 +247,23 @@ describe('InMemoryProvider (unit)', () => {
       await expect(boundedProvider.get(tenantId, 'new-key', context)).resolves.toBe('v3');
     });
 
+    it('logs how many entries a capacity sweep reclaimed, and nothing when it reclaimed none', async () => {
+      const context = createTestContext();
+      const debug = vi.spyOn(logger, 'debug');
+      const sweepLines = () =>
+        debug.mock.calls.filter(([message]) => message.includes('TTL sweep reclaimed'));
+      const boundedProvider = new InMemoryProvider({ maxEntries: 2 });
+      await boundedProvider.set(tenantId, 'a', 1, context, { ttl: 1 });
+      await boundedProvider.set(tenantId, 'b', 2, context, { ttl: 1 });
+      await expect(boundedProvider.set(tenantId, 'c', 3, context)).rejects.toThrow(McpError);
+      expect(sweepLines()).toEqual([]);
+
+      now += 1_001;
+      await boundedProvider.set(tenantId, 'c', 3, context);
+      expect(sweepLines()).toEqual([['[InMemoryProvider] TTL sweep reclaimed 2 expired entries']]);
+      debug.mockRestore();
+    });
+
     it('reattaches a tenant after a capacity sweep and releases its replacement normally (#403)', async () => {
       const context = createTestContext();
       const boundedProvider = new InMemoryProvider({ maxEntries: 1 });
@@ -384,6 +403,285 @@ describe('InMemoryProvider (unit)', () => {
       await expect(boundedProvider.get(tenantId, 'expired', context)).resolves.toBeNull();
       await expect(boundedProvider.get(tenantId, 'new-key', context)).resolves.toBeNull();
       expect(boundedProvider.size).toBe(1);
+    });
+
+    it('warns of refused writes at most once a minute, with those since the last line and the cap', async () => {
+      const context = createTestContext();
+      const warning = vi.spyOn(logger, 'warning');
+      const boundedProvider = new InMemoryProvider({ maxEntries: 1 });
+      const refuse = () =>
+        expect(boundedProvider.set(tenantId, 'b', 1, context)).rejects.toThrow(McpError);
+      const refuseBatch = () =>
+        expect(boundedProvider.setMany(tenantId, new Map([['b', 1]]), context)).rejects.toThrow(
+          McpError,
+        );
+
+      // A write that a sweep makes room for is not refused.
+      await boundedProvider.set(tenantId, 'expired', 1, context, { ttl: 1 });
+      now += 1_001;
+      await boundedProvider.set(tenantId, 'a', 1, context);
+      expect(warning).not.toHaveBeenCalled();
+
+      await refuse();
+      await refuse();
+      now += 59_999;
+      await refuseBatch();
+      expect(warning).toHaveBeenCalledTimes(1);
+      now += 1;
+      await refuseBatch();
+      expect(warning.mock.calls).toEqual([
+        [
+          '[InMemoryProvider] Write refused: storage is at its entry limit after a sweep.',
+          { ...context, extra: { cap: 1, refusedCount: 1 } },
+        ],
+        [
+          '[InMemoryProvider] Write refused: storage is at its entry limit after a sweep.',
+          { ...context, extra: { cap: 1, refusedCount: 3 } },
+        ],
+      ]);
+      warning.mockRestore();
+    });
+  });
+
+  // #969 — every path that adds, replaces, or removes an entry moves the total
+  // the `mcp.storage.memory` gauge reports.
+  describe('memoryBytes', () => {
+    /** Two bytes a character over every key and JSON text held, counted from the store itself. */
+    function freshCount(store: InMemoryProvider): { bytes: number; entries: number } {
+      const count = { bytes: 0, entries: 0 };
+      const tenants = (store as unknown as { store: Map<string, Map<string, { json: string }>> })
+        .store;
+      for (const entries of tenants.values()) {
+        for (const [key, { json }] of entries) {
+          count.bytes += 2 * (key.length + json.length);
+          count.entries += 1;
+        }
+      }
+      return count;
+    }
+
+    it('counts the key and the JSON text at two bytes a character, and nothing else', async () => {
+      const context = createTestContext();
+      expect(provider.memoryBytes).toBe(0);
+      // 3 key characters, and 8 in {"n":10}.
+      await provider.set('a-long-tenant-id', 'key', { n: 10 }, context, { ttl: 60 });
+      expect(provider.memoryBytes).toBe(22);
+      // One UTF-16 unit is a character: 1 for the key, 2 for the quotes, 2 for the emoji.
+      await provider.set(tenantId, 'é', '😀', context);
+      expect(provider.memoryBytes).toBe(32);
+    });
+
+    it('follows an overwrite up and down, and every way an entry leaves back to 0', async () => {
+      const context = createTestContext();
+      const held = async (step: Promise<unknown>) => {
+        await step;
+        return provider.memoryBytes;
+      };
+      // A key of 1 and the JSON of a string, its text and 2 quotes.
+      expect(await held(provider.set(tenantId, 'a', 'x', context))).toBe(8);
+      expect(await held(provider.set(tenantId, 'a', 'x'.repeat(100), context))).toBe(206);
+      expect(await held(provider.set(tenantId, 'a', '', context))).toBe(6);
+      const batch = new Map([
+        ['a', 'xx'],
+        ['b', ''],
+      ]);
+      expect(await held(provider.setMany(tenantId, batch, context))).toBe(16);
+      expect(await held(provider.delete(tenantId, 'a', context))).toBe(6);
+      expect(await held(provider.delete(tenantId, 'a', context))).toBe(6);
+      expect(await held(provider.deleteMany(tenantId, ['b', 'c'], context))).toBe(0);
+
+      await provider.set('tenant-b', 'kept', '', context);
+      await provider.setMany(tenantId, batch, context);
+      expect(await held(provider.clear(tenantId, context))).toBe(12);
+      expect(await held(provider.clear('tenant-b', context))).toBe(0);
+
+      await provider.setMany(tenantId, batch, context, { ttl: 1 });
+      now += 1_001;
+      expect(provider.memoryBytes).toBe(16);
+      expect(await held(provider.get(tenantId, 'a', context))).toBe(6);
+      expect(await held(provider.list(tenantId, '', context))).toBe(0);
+    });
+
+    it('equals a fresh count through random operations', async () => {
+      const context = createTestContext();
+      const key = fc.integer({ min: 0, max: 14 }).map((index) => 'k'.repeat(index + 1));
+      const tenant = fc.constantFrom('tenant-a', 'tenant-b');
+      const value = fc.oneof(fc.string({ maxLength: 40 }), fc.integer(), fc.constant(null));
+      const ttl = fc.option(fc.integer({ min: 0, max: 20 }), { nil: undefined });
+      const operation = fc.oneof(
+        { weight: 8, arbitrary: fc.record({ kind: fc.constant('set' as const), key, ttl, value }) },
+        {
+          weight: 3,
+          arbitrary: fc.record({
+            kind: fc.constant('setMany' as const),
+            entries: fc.array(fc.tuple(key, value), { maxLength: 6 }),
+            ttl,
+          }),
+        },
+        { weight: 4, arbitrary: fc.record({ kind: fc.constant('delete' as const), key }) },
+        { weight: 4, arbitrary: fc.record({ kind: fc.constant('get' as const), key }) },
+        {
+          weight: 2,
+          arbitrary: fc.record({
+            kind: fc.constant('list' as const),
+            prefix: fc.constantFrom('', 'kkkk'),
+          }),
+        },
+        { weight: 1, arbitrary: fc.record({ kind: fc.constant('clear' as const) }) },
+      );
+      const steps = fc.array(fc.tuple(fc.integer({ min: 0, max: 5_000 }), tenant, operation), {
+        minLength: 150,
+        maxLength: 250,
+      });
+      const options = (seconds: number | undefined) =>
+        seconds === undefined ? undefined : { ttl: seconds };
+
+      await fc.assert(
+        fc.asyncProperty(steps, async (sequence) => {
+          // Few enough entries that writes meet the limit, whose sweep is one more way out.
+          const store = new InMemoryProvider({ maxEntries: 12 });
+          const refused = (error: unknown) => expect(error).toBeInstanceOf(McpError);
+          for (const [elapsedMs, owner, step] of sequence) {
+            now += elapsedMs;
+            switch (step.kind) {
+              case 'set':
+                await store
+                  .set(owner, step.key, step.value, context, options(step.ttl))
+                  .catch(refused);
+                break;
+              case 'setMany':
+                await store
+                  .setMany(owner, new Map(step.entries), context, options(step.ttl))
+                  .catch(refused);
+                break;
+              case 'delete':
+                await store.delete(owner, step.key, context);
+                break;
+              case 'get':
+                await store.get(owner, step.key, context);
+                break;
+              case 'list':
+                await store.list(owner, step.prefix, context);
+                break;
+              case 'clear':
+                await store.clear(owner, context);
+            }
+            expect({ bytes: store.memoryBytes, entries: store.size }).toEqual(freshCount(store));
+          }
+          await store.clear('tenant-a', context);
+          await store.clear('tenant-b', context);
+          expect({ bytes: store.memoryBytes, entries: store.size }).toEqual({
+            bytes: 0,
+            entries: 0,
+          });
+        }),
+        { numRuns: 25 },
+      );
+    });
+  });
+});
+
+describe('InMemoryProvider timed sweep', () => {
+  const MINUTE_MS = 60_000;
+
+  /** The provider from a fresh module graph, whose sweep takes the timers installed right now. */
+  async function loadProvider(): Promise<InMemoryProvider> {
+    vi.resetModules();
+    const fresh = await import('@/storage/providers/inMemory/inMemoryProvider.js');
+    return new fresh.InMemoryProvider();
+  }
+
+  const keysHeld = (store: InMemoryProvider) =>
+    [...(store as unknown as { store: Map<string, Map<string, unknown>> }).store].map(
+      ([tenant, entries]) => [tenant, [...entries.keys()]],
+    );
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it.each(['set', 'setMany'] as const)(
+    'releases what %s() stored within a minute of its TTL with no further call',
+    async (method) => {
+      vi.useFakeTimers();
+      const provider = await loadProvider();
+      const context = createTestContext();
+      const write = (tenant: string, key: string, options?: { ttl: number }) =>
+        method === 'set'
+          ? provider.set(tenant, key, 'value', context, options)
+          : provider.setMany(tenant, new Map([[key, 'value']]), context, options);
+      await write('tenant-a', 'live', { ttl: 90 });
+      await write('tenant-a', 'expiring', { ttl: 1 });
+      await write('tenant-a', 'untimed');
+      await write('tenant-b', 'only', { ttl: 1 });
+      expect(provider.size).toBe(4);
+      expect(provider.memoryBytes).toBe(2 * ('liveexpiringuntimedonly'.length + 4 * 7));
+
+      vi.advanceTimersByTime(MINUTE_MS);
+
+      expect(keysHeld(provider)).toEqual([['tenant-a', ['live', 'untimed']]]);
+      expect(provider.size).toBe(2);
+      expect(provider.memoryBytes).toBe(2 * ('liveuntimed'.length + 2 * 7));
+    },
+  );
+
+  it('keeps no timer while nothing it holds can expire', async () => {
+    vi.useFakeTimers();
+    const provider = await loadProvider();
+    const context = createTestContext();
+    await provider.set('tenant-a', 'untimed', 'value', context);
+    expect(vi.getTimerCount()).toBe(0);
+
+    await provider.set('tenant-a', 'expiring', 'value', context, { ttl: 1 });
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(MINUTE_MS);
+    expect(vi.getTimerCount()).toBe(0);
+
+    await provider.set('tenant-a', 'timed', 'value', context, { ttl: 3600 });
+    expect(vi.getTimerCount()).toBe(1);
+    await provider.set('tenant-a', 'timed', 'value', context);
+    vi.advanceTimersByTime(MINUTE_MS);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(keysHeld(provider)).toEqual([['tenant-a', ['untimed', 'timed']]]);
+  });
+
+  it('stays off fake timers installed after it loaded, which still drive expiry', async () => {
+    vi.useFakeTimers();
+    const start = Date.now();
+    const provider = new InMemoryProvider();
+    const context = createTestContext();
+    await provider.set('tenant-a', 'cached', 'value', context, { ttl: 3600 });
+    expect(vi.getTimerCount()).toBe(0);
+
+    await vi.runAllTimersAsync();
+    expect(Date.now()).toBe(start);
+    await expect(provider.get('tenant-a', 'cached', context)).resolves.toBe('value');
+
+    vi.setSystemTime(start + 3_600_001);
+    await expect(provider.get('tenant-a', 'cached', context)).resolves.toBeNull();
+  });
+
+  it('logs a timed sweep outside the request whose write started the timer', async () => {
+    const startInterval = setInterval;
+    vi.stubGlobal('setInterval', (callback: () => void) => startInterval(callback, 1));
+    const provider = await loadProvider();
+    const { authContext } = await import('@/mcp-server/transports/auth/lib/authContext.js');
+    const { logger: freshLogger } = await import('@/utils/internal/logger.js');
+    const swept = Promise.withResolvers<{ auth: unknown; line: unknown[] }>();
+    vi.spyOn(freshLogger, 'debug').mockImplementation((...line) => {
+      if (line[0].includes('sweep')) swept.resolve({ auth: authContext.getStore(), line });
+    });
+
+    const authInfo = { clientId: 'client-1', scopes: [], tenantId: 'tenant-1', token: 'secret' };
+    await authContext.run({ authInfo }, () =>
+      provider.set('tenant-1', 'expired', 'value', createTestContext(), { ttl: 0 }),
+    );
+
+    await expect(swept.promise).resolves.toEqual({
+      auth: undefined,
+      line: ['[InMemoryProvider] TTL sweep reclaimed 1 expired entries'],
     });
   });
 });

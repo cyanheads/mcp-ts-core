@@ -4,6 +4,10 @@
  * Supports TTL (Time-To-Live) for entries and a configurable maximum entry count
  * to prevent unbounded memory growth.
  *
+ * An expired entry is dropped when it is read or listed, when a write needs its
+ * room, and on Node and Bun by a timer within a minute of its expiry. Workers
+ * run no timer.
+ *
  * Values are held as JSON text and parsed on every read, so the provider accepts
  * and returns exactly what a persistent backend does: a `Date` reads back as its
  * ISO string, a `Map` as `{}`, and neither the caller's object nor a returned one
@@ -25,7 +29,9 @@ import {
 } from '@/storage/core/providerHelpers.js';
 import { decodeCursor } from '@/storage/core/storageValidation.js';
 import { configurationError, JsonRpcErrorCode, McpError } from '@/types-global/errors.js';
+import { scheduleSweep } from '@/utils/internal/expirySweep.js';
 import { logger } from '@/utils/internal/logger.js';
+import { RefusalLog } from '@/utils/internal/refusalLog.js';
 import { type RequestContext, withExtra } from '@/utils/internal/requestContext.js';
 
 const DEFAULT_LIST_LIMIT = 1000;
@@ -49,10 +55,19 @@ interface InMemoryStoreEntry {
   json: string;
 }
 
+/** An entry's key and JSON text at two bytes a character. */
+function entryBytes(key: string, { json }: InMemoryStoreEntry): number {
+  return 2 * (key.length + json.length);
+}
+
 export class InMemoryProvider implements IStorageProvider {
   private readonly store = new Map<string, Map<string, InMemoryStoreEntry>>();
   private readonly maxEntries: number;
+  private readonly refusals = new RefusalLog(
+    '[InMemoryProvider] Write refused: storage is at its entry limit after a sweep.',
+  );
   private entryCount = 0;
+  private heldBytes = 0;
 
   constructor(options?: InMemoryProviderOptions) {
     const maxEntries = options?.maxEntries ?? DEFAULT_MAX_ENTRIES;
@@ -67,6 +82,15 @@ export class InMemoryProvider implements IStorageProvider {
     return this.entryCount;
   }
 
+  /**
+   * Estimated memory of every key and stored value in bytes, at two a character:
+   * about twice the real heap for ASCII text, close to it for text outside
+   * Latin-1. What each entry costs beyond its text is left out.
+   */
+  get memoryBytes(): number {
+    return this.heldBytes;
+  }
+
   private getOrCreateTenantStore(tenantId: string): Map<string, InMemoryStoreEntry> {
     const existing = this.store.get(tenantId);
     if (existing) return existing;
@@ -75,43 +99,88 @@ export class InMemoryProvider implements IStorageProvider {
     return created;
   }
 
-  /** Sweeps all tenant stores and removes expired entries, returning the count reclaimed. */
-  private sweepExpired(): number {
+  /** Stores an entry, new or in place of the key's last one, and counts it. */
+  private put(
+    tenantStore: Map<string, InMemoryStoreEntry>,
+    key: string,
+    entry: InMemoryStoreEntry,
+  ): void {
+    const replaced = tenantStore.get(key);
+    if (replaced) this.heldBytes -= entryBytes(key, replaced);
+    else this.entryCount++;
+    tenantStore.set(key, entry);
+    this.heldBytes += entryBytes(key, entry);
+  }
+
+  /** Removes a held entry and its count. The caller drops a tenant store left empty. */
+  private remove(
+    tenantStore: Map<string, InMemoryStoreEntry>,
+    key: string,
+    entry: InMemoryStoreEntry,
+  ): void {
+    tenantStore.delete(key);
+    this.entryCount--;
+    this.heldBytes -= entryBytes(key, entry);
+  }
+
+  /**
+   * What the process-wide timer calls. Static, so scheduling it holds no provider.
+   *
+   * @returns Whether anything left can expire.
+   */
+  private static timedSweep(this: void, provider: InMemoryProvider): boolean {
+    return provider.reclaimExpired().expiring;
+  }
+
+  /**
+   * Sweeps all tenant stores and removes expired entries, returning the count
+   * reclaimed and whether any entry left has a TTL.
+   */
+  private sweepExpired(): { expiring: boolean; reclaimed: number } {
     const now = Date.now();
+    let expiring = false;
     let reclaimed = 0;
     for (const [tenantId, tenantStore] of this.store) {
       for (const [key, entry] of tenantStore) {
-        if (entry.expiresAt && now > entry.expiresAt) {
-          tenantStore.delete(key);
+        if (!entry.expiresAt) continue;
+        if (now > entry.expiresAt) {
+          this.remove(tenantStore, key, entry);
           reclaimed++;
+        } else {
+          expiring = true;
         }
       }
       if (tenantStore.size === 0) {
         this.store.delete(tenantId);
       }
     }
-    this.entryCount -= reclaimed;
-    return reclaimed;
+    return { expiring, reclaimed };
+  }
+
+  /** {@link sweepExpired}, logging what it reclaimed. */
+  private reclaimExpired(): { expiring: boolean; reclaimed: number } {
+    const swept = this.sweepExpired();
+    if (swept.reclaimed > 0) {
+      logger.debug(`[InMemoryProvider] TTL sweep reclaimed ${swept.reclaimed} expired entries`);
+    }
+    return swept;
   }
 
   /**
    * Ensures capacity for a new entry. If at limit, runs a TTL sweep first.
    * If still at capacity after sweep, throws.
    */
-  private ensureCapacity(): void {
+  private ensureCapacity(context: RequestContext): void {
     if (this.entryCount < this.maxEntries) return;
 
-    const reclaimed = this.sweepExpired();
-    if (reclaimed > 0) {
-      logger.debug(`[InMemoryProvider] TTL sweep reclaimed ${reclaimed} expired entries`);
-    }
-
-    this.assertCapacity(1);
+    this.reclaimExpired();
+    this.assertCapacity(1, context);
   }
 
   /** Check a capacity snapshot without sweeping or invalidating a batch delta. */
-  private assertCapacity(additionalEntries: number): void {
+  private assertCapacity(additionalEntries: number, context: RequestContext): void {
     if (this.entryCount + additionalEntries > this.maxEntries) {
+      this.refusals.record(this.maxEntries, context);
       throw new McpError(
         JsonRpcErrorCode.InternalError,
         `In-memory storage capacity exceeded (max: ${this.maxEntries}). ` +
@@ -133,8 +202,7 @@ export class InMemoryProvider implements IStorageProvider {
     }
 
     if (entry.expiresAt && Date.now() > entry.expiresAt) {
-      tenantStore.delete(key);
-      this.entryCount--;
+      this.remove(tenantStore, key, entry);
       if (tenantStore.size === 0) this.store.delete(tenantId);
       logger.debug(
         `[InMemoryProvider] Key expired and removed: ${key} for tenant: ${tenantId}`,
@@ -157,33 +225,28 @@ export class InMemoryProvider implements IStorageProvider {
     logger.debug(`[InMemoryProvider] Setting key: ${key} for tenant: ${tenantId}`, context);
     // Encode before the capacity sweep, so a rejected value leaves the store untouched.
     const json = serializeValue(key, value);
-    const isNew = !this.store.get(tenantId)?.has(key);
-    if (isNew) {
-      this.ensureCapacity();
+    if (!this.store.get(tenantId)?.has(key)) {
+      this.ensureCapacity(context);
     }
     // A capacity sweep may have removed the target tenant’s last entry.
     const tenantStore = this.getOrCreateTenantStore(tenantId);
     // Fix: Check for undefined instead of truthy to handle ttl=0 correctly
     const expiresAt = options?.ttl !== undefined ? Date.now() + options.ttl * 1000 : undefined;
-    tenantStore.set(key, {
+    this.put(tenantStore, key, {
       json,
       ...(expiresAt !== undefined && { expiresAt }),
     });
-    if (isNew) {
-      this.entryCount++;
-    }
+    if (expiresAt !== undefined) scheduleSweep(this, InMemoryProvider.timedSweep);
   }
 
   delete(tenantId: string, key: string, context: RequestContext): Promise<boolean> {
     logger.debug(`[InMemoryProvider] Deleting key: ${key} for tenant: ${tenantId}`, context);
     const tenantStore = this.store.get(tenantId);
-    if (!tenantStore) return Promise.resolve(false);
-    const deleted = tenantStore.delete(key);
-    if (deleted) {
-      this.entryCount--;
-      if (tenantStore.size === 0) this.store.delete(tenantId);
-    }
-    return Promise.resolve(deleted);
+    const entry = tenantStore?.get(key);
+    if (!tenantStore || !entry) return Promise.resolve(false);
+    this.remove(tenantStore, key, entry);
+    if (tenantStore.size === 0) this.store.delete(tenantId);
+    return Promise.resolve(true);
   }
 
   // biome-ignore lint/suspicious/useAwait: async makes a cursor rejection a rejected promise rather than a synchronous throw (#544).
@@ -212,8 +275,7 @@ export class InMemoryProvider implements IStorageProvider {
     for (const [key, entry] of tenantStore.entries()) {
       if (key.startsWith(prefix)) {
         if (entry.expiresAt && now > entry.expiresAt) {
-          tenantStore.delete(key); // Lazy cleanup
-          this.entryCount--;
+          this.remove(tenantStore, key, entry); // Lazy cleanup
         } else {
           allKeys.push(key);
         }
@@ -274,17 +336,17 @@ export class InMemoryProvider implements IStorageProvider {
       if (!tenantStore?.has(key)) newEntryCount++;
     }
     // Preflight the complete batch so capacity failures cannot partially commit.
-    this.assertCapacity(newEntryCount);
+    this.assertCapacity(newEntryCount, context);
     tenantStore ??= this.getOrCreateTenantStore(tenantId);
 
     const expiresAt = options?.ttl !== undefined ? Date.now() + options.ttl * 1000 : undefined;
     for (const [key, json] of encoded) {
-      tenantStore.set(key, {
+      this.put(tenantStore, key, {
         json,
         ...(expiresAt !== undefined && { expiresAt }),
       });
     }
-    this.entryCount += newEntryCount;
+    if (expiresAt !== undefined) scheduleSweep(this, InMemoryProvider.timedSweep);
 
     logger.debug(
       `[InMemoryProvider] Successfully set ${entries.size} keys for tenant: ${tenantId}`,
@@ -318,8 +380,8 @@ export class InMemoryProvider implements IStorageProvider {
     const tenantStore = this.store.get(tenantId);
     if (!tenantStore) return Promise.resolve(0);
     const count = tenantStore.size;
+    for (const [key, entry] of tenantStore) this.remove(tenantStore, key, entry);
     this.store.delete(tenantId);
-    this.entryCount -= count;
     logger.info(`[InMemoryProvider] Cleared ${count} keys for tenant: ${tenantId}`, context);
     return Promise.resolve(count);
   }

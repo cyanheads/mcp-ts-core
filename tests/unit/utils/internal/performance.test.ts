@@ -1021,17 +1021,11 @@ describe('measureToolExecution', () => {
     });
 
     it("counts nesting this runtime's JSON.stringify gives up on as 0", async () => {
-      const deep = nested(45_000);
-      // Node serializes it; Bun throws past 40,000 levels, where the structural
-      // estimate overflows the stack as well.
-      let expected = 0;
-      try {
-        expected = Buffer.byteLength(JSON.stringify(deep), 'utf8');
-      } catch {}
+      await measureToolExecution(async () => ({}), context('deeper'), nested(45_000));
 
-      await measureToolExecution(async () => ({}), context('deeper'), deep);
-
-      expect(completion().inputBytes).toBe(expected);
+      // Bun throws past 40,000 levels, where the structural estimate overflows the
+      // stack as well. Node serializes it: 6 bytes a level around `"leaf"`.
+      expect(completion().inputBytes).toBe(process.versions.bun ? 0 : 270_006);
     });
   });
 

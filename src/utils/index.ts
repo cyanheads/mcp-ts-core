@@ -3,6 +3,8 @@
  * @module utils
  */
 
+// Cache
+export { BoundedCache, type BoundedCacheOptions } from './cache/boundedCache.js';
 // Formatting
 export {
   type Alignment,
@@ -188,6 +190,8 @@ export {
   ATTR_MCP_AUTH_OUTCOME,
   ATTR_MCP_AUTH_SCOPES,
   ATTR_MCP_AUTH_SUBJECT,
+  ATTR_MCP_CACHE_NAME,
+  ATTR_MCP_CANVAS_EVENT,
   ATTR_MCP_CLIENT_ID,
   ATTR_MCP_ERROR_CLASSIFIED_CODE,
   ATTR_MCP_GRAPH_DURATION_MS,

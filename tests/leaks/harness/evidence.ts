@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
+import { EXPIRY_SWEEP_OWNER, expirySweepOwner } from './observer.js';
 
 const Resource = z.object({
   id: z.number().int().nonnegative(),
@@ -61,10 +62,15 @@ export function verifyEvidence(directory: string) {
         usesDuckDb(identity) &&
         resource.owner === '@duckdb/node-api: Node environment' &&
         resource.type === 'DuckDBNapiRefReaper';
-      if (!dnsOwner && !streamsOwner && !duckdbOwner)
+      const sweepOwner =
+        resource.owner === EXPIRY_SWEEP_OWNER &&
+        expirySweepOwner(resource.type, resource.stack) === EXPIRY_SWEEP_OWNER;
+      if (!dnsOwner && !streamsOwner && !duckdbOwner && !sweepOwner)
         throw new Error(`Unclassified startup resource: ${resource.type}`);
     }
-    if (new Set(report.startup.map((r) => r.owner)).size !== report.startup.length) {
+    // A suite that resets modules loads the sweep more than once; a native module loads once.
+    const native = report.startup.filter((r) => r.owner !== EXPIRY_SWEEP_OWNER);
+    if (new Set(native.map((r) => r.owner)).size !== native.length) {
       throw new Error(`Repeated native environment allocation: ${identity}`);
     }
     const lifetime = z

@@ -20,6 +20,10 @@ separately. Only those declared owners qualify; later allocations from their
 callbacks remain operations. A separate child loads those modules, runs and closes
 five real DuckDB database/connection/query cycles, and must exit naturally. A
 missing owner report, unexpected startup resource, or shutdown timeout fails.
+The framework's shared expiry sweep (`src/utils/internal/expirySweep.ts`) is the one
+declared owner in `src/`. It keeps the async context it loads in, and an unref'd interval
+until the first sweep, up to a minute later, that finds nothing left to expire. Each is
+recognized by the frame that allocated it, so a timer started from inside a sweep still fails.
 A custom Vitest fork pool also disconnects its IPC channel after teardown and
 requires each actual test worker to exit naturally within three seconds. A live
 handle created by a finalizer without an attributable test stack still fails.

@@ -97,6 +97,16 @@ describe('MCP OpenTelemetry Attribute Keys', () => {
     });
   });
 
+  describe('MCP Canvas and Cache Attributes', () => {
+    test('should export the canvas event attribute', () => {
+      expect(attributes.ATTR_MCP_CANVAS_EVENT).toBe('mcp.canvas.event');
+    });
+
+    test('should export the cache name attribute', () => {
+      expect(attributes.ATTR_MCP_CACHE_NAME).toBe('mcp.cache.name');
+    });
+  });
+
   describe('Naming conventions', () => {
     test('all MCP custom attributes should use mcp namespace prefix', () => {
       const mcpAttrs = Object.entries(attributes)

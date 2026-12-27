@@ -11,7 +11,7 @@ import type { RequestContext } from '@/utils/internal/requestContext.js';
  *
  * @property ttl - Time-to-live for the stored item, in seconds. If not provided, the item is stored indefinitely.
  *   Provider-specific behaviors:
- *   - `in-memory`: TTL enforced by timers and lazy filtering on get/list.
+ *   - `in-memory`: expired items are filtered on `get()` and `list()`. On Node and Bun a timer also removes them from memory within a minute of expiring; Workers run no timer, so there they stay until read, listed, or cleared for a write.
  *   - `filesystem`: TTL stored in a metadata envelope; expired items are filtered on `get()` and `list()`.
  *   - `supabase`: TTL managed via an `expires_at` column; expired rows are filtered in list queries and lazily removed on reads.
  *   - `cloudflare-d1`: TTL managed via an `expires_at` column; expired rows are filtered in list queries and lazily removed on reads.

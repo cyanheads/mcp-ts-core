@@ -106,8 +106,9 @@ export const ATTR_MCP_INPUT_ALIAS_KIND = 'mcp.input.alias_kind';
 /**
  * Which representation repair earned validity: `stringified_array`,
  * `stringified_object`, `integer_as_string`, `string_as_number`,
- * `string_as_boolean`, `string_as_array`, or `null_as_absent`. A call that
- * needed several kinds counts once under each.
+ * `string_as_boolean`, `string_as_array`, `string_as_option`, `padded_string`,
+ * `null_as_absent`, or `blank_as_absent`. A call that needed several kinds
+ * counts once under each.
  */
 export const ATTR_MCP_INPUT_COERCION = 'mcp.input.coercion';
 
@@ -214,6 +215,16 @@ export const ATTR_MCP_CLIENT_ID = 'mcp.client.id';
 
 /** Session lifecycle event type: `created`, `terminated`, `rejected`, `stale_cleanup`. */
 export const ATTR_MCP_SESSION_EVENT = 'mcp.session.event';
+
+// ============================================================================
+// MCP Canvas and Cache Attributes
+// ============================================================================
+
+/** Canvas lifecycle event: `created`, `dropped`, `expired`, `evicted`, or `refused`. */
+export const ATTR_MCP_CANVAS_EVENT = 'mcp.canvas.event';
+
+/** A `BoundedCache`'s `name`, as its author set it. */
+export const ATTR_MCP_CACHE_NAME = 'mcp.cache.name';
 
 // ============================================================================
 // MCP Storage Attributes

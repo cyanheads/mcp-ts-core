@@ -10,6 +10,7 @@ const repoRoot = resolve(import.meta.dirname, '../..');
 
 export default defineConfig({
   root: repoRoot,
+  resolve: { tsconfigPaths: true },
   test: {
     include: ['tests/leaks/probes/sentinel.test.ts'],
     pool: naturalExitPool,

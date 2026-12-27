@@ -18,6 +18,23 @@ export interface ResourceFinding {
   type: string;
 }
 
+/** Owner of what the framework's shared expiry sweep holds for as long as its module is loaded. */
+export const EXPIRY_SWEEP_OWNER = 'src/utils/internal/expirySweep.ts';
+
+/**
+ * {@link EXPIRY_SWEEP_OWNER} for the two resources that module allocates itself: the async context
+ * it takes when it loads, and the unref'd interval it runs while a store holds an entry that can
+ * expire. Decided by the frame that allocated the resource, so a timer started inside a sweep it
+ * runs is still an operation.
+ */
+export function expirySweepOwner(type: string, stack: string): string | null {
+  if (type !== 'Timeout' && type !== 'bound-anonymous-fn') return null;
+  const allocatedBy = stack
+    .split('\n')
+    .find((line) => /^\s*at /.test(line) && !/node:|\/tests\/leaks\/harness\//.test(line));
+  return allocatedBy?.includes(`/${EXPIRY_SWEEP_OWNER}:`) ? EXPIRY_SWEEP_OWNER : null;
+}
+
 /** Observe a file without retaining promises or counting the collector's own async work. */
 export class ResourceObserver {
   private readonly records = new Map<number, RecordEntry>();
@@ -79,6 +96,7 @@ export class ResourceObserver {
         this.collecting = true;
         for (const record of this.records.values()) {
           if (typeof record.stack !== 'string') record.stack = record.stack.stack!;
+          record.owner ??= expirySweepOwner(record.type, record.stack);
         }
         for (let turn = 0; turn < 8; turn++) {
           await setImmediate();

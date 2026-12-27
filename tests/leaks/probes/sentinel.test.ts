@@ -22,6 +22,9 @@ it('exercises the lifecycle selected by the parent process', async () => {
     const helperPath = './descendant.mjs';
     const { installFinalizer } = await import(helperPath);
     installFinalizer(mode);
+  } else if (mode === 'expiry-sweep') {
+    const { scheduleSweep } = await import('../../../src/utils/internal/expirySweep.js');
+    scheduleSweep(retained, () => true);
   } else if (mode === 'clean') {
     await Promise.race([Promise.resolve('done'), new Promise(() => {})]);
     clearInterval(setInterval(() => {}, 60_000));
