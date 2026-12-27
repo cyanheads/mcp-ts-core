@@ -4,7 +4,7 @@ description: >
   Canonical reference for the unified `Context` object passed to every tool and resource handler in `@cyanheads/mcp-ts-core`. Covers the full interface, its `RequestContext` base, all sub-APIs (`ctx.log`, `ctx.state`, `ctx.requestInput`, `ctx.inputs`, `ctx.clientCapabilities`, `ctx.enrich`, `ctx.content`), and when to use each.
 metadata:
   author: cyanheads
-  version: "2.22"
+  version: "2.23"
   audience: external
   type: reference
 ---
@@ -246,6 +246,8 @@ if (page.cursor) { /* more pages available */ }
 - **Values round-trip as JSON** on every provider, `in-memory` included: reads return the JSON form, so a `Date` comes back as its ISO string, a `Map` as `{}`, and a returned object never shares identity with the one written. Validate reads with a schema that matches the stored form (`z.string()` for a date, not `z.date()`). A `bigint`, a cyclic reference, or a top-level `undefined`, function, or symbol throws `McpError(SerializationError)` before anything is written; in `setMany`, one such value rejects the whole batch.
 - **Key charset:** `^[a-zA-Z0-9_.\-/]+$`, 1024 chars max, no `..`. Slashes are the namespace separator — a colon (`item:123`) throws `McpError(ValidationError)` on every call. The rule covers `list` prefixes and every key in a batch operation. `createMockContext().state` enforces it identically, so an illegal key fails in the test rather than in a deployment.
 - **Backend key limits:** some providers fit fewer keys than the charset allows, and reject the rest with `McpError(ValidationError)` before any backend call — in a batch, before the first one. `cloudflare-kv` and `cloudflare-r2` store each value under `<tenantId>:<key>`, capped at 512 and 1,024 bytes, so a two-character tenant fits keys of 509 and 1,021 characters and a 128-character tenant 383 and 895; the error names the longest key the tenant can use. `filesystem` stores each `/`-separated segment as a file or directory name of at most 255 bytes, in which an uppercase letter or `.` takes three, so a last segment holds at most 250 lowercase or 83 uppercase characters.
+- **Expired `in-memory` entries** read back as `null` as soon as their TTL passes. On Node and Bun they also leave memory within a minute, whether or not their key is read again. Workers run no timer, so there an expired entry stays until it is read, listed, or cleared for a write.
+- **Public data shared across tenants** (parsed upstream documents, catalogs) belongs in a `BoundedCache` (`api-utils`), which limits bytes and shares concurrent loads. `ctx.state` limits entries, not bytes, and keeps a copy for each tenant. Tenant data stays here.
 - **Workers persistence:** The `in-memory` provider loses data on cold starts. Use `cloudflare-kv`, `cloudflare-r2`, or `cloudflare-d1` for durable storage in Workers.
 
 ---

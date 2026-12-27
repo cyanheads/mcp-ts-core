@@ -4,7 +4,7 @@ description: >
   Finalize documentation and project metadata for a ship-ready MCP server. Use after implementation is complete, tests pass, and devcheck is clean. Safe to run at any stage — each step checks current state and only acts on what still needs work.
 metadata:
   author: cyanheads
-  version: "2.30"
+  version: "2.31"
   audience: external
   type: workflow
 ---
@@ -238,7 +238,8 @@ If a `Dockerfile` exists, verify the OCI labels and runtime config match the act
 
 - `org.opencontainers.image.title` matches the unscoped package name (display identity)
 - `org.opencontainers.image.description` matches `package.json` `description`
-- `org.opencontainers.image.source` points to the real repository URL (add if missing)
+- `org.opencontainers.image.source` and `org.opencontainers.image.url` point to the real repository URL (add if missing: the Bun base image sets both to its own)
+- `org.opencontainers.image.version`, `created`, and `revision` read the `APP_VERSION`, `BUILD_DATE`, and `VCS_REF` build args, declared after the production stage's last `RUN`
 - Log directory path in `mkdir` and `LOGS_DIR` uses the correct server name
 
 If no `Dockerfile` exists and the server is deployed via HTTP transport, consider scaffolding one — the template is available via `npx @cyanheads/mcp-ts-core init`.

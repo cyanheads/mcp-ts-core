@@ -4,7 +4,7 @@ description: >
   Workflow: scaffold one or more new MCP server projects from `bunx @cyanheads/mcp-ts-core init` through design → build → polish → first public release. Each phase invokes a foundational skill end-to-end; this file is the sequencing and gates, not the procedural detail. Read `../SKILL.md` first for the universal rules and sub-agent strategy.
 metadata:
   author: cyanheads
-  version: "1.6"
+  version: "1.7"
   audience: external
   type: workflow
 ---
@@ -93,8 +93,8 @@ Plain commits on `main`, pushed to the private repo. They follow `git-wrapup`'s 
 ### Phase 4: Design validation
 Two sub-agents per target, sequential:
 
-1. **Review** — fresh sub-agent re-runs `design-mcp-server` against the existing `docs/design.md` cold (no `docs/idea.md`, no prior context). Goal: spot what the original author justified away, tools that should merge or split included. Output: hardened `docs/design.md`.
-2. **Gate** — sub-agent reads ONLY the hardened design and returns **PASS** or **FAIL**. PASS means "ready to build as-is." FAIL flags structural issues that would cause wasted build effort: a user goal the planned tools can't answer; a tool that is only a small addition to another, or one overloaded enough to split (`design-mcp-server` § *Merge and split the surface*); wrong endpoint or data model that would fail at runtime; contradictory constraints; missing error handling strategy for common failures. **Filter style preferences and marginal scope suggestions** — those are not gate failures.
+1. **Review** — fresh sub-agent re-runs `design-mcp-server` against the existing `docs/design.md` cold (no `docs/idea.md`, no prior context). Its brief gives the server's name and audience, and before opening `docs/design.md` it writes down the questions those lead callers to expect. Goal: spot what the original author justified away, including expected questions the design neither answers nor records as a limitation, and tools that should merge or split. Output: hardened `docs/design.md`.
+2. **Gate** — sub-agent reads ONLY the hardened design and returns **PASS** or **FAIL**. PASS means "ready to build as-is." FAIL flags structural issues that would cause wasted build effort: a user goal the planned tools can't answer; a question the server's name and audience lead callers to expect, with no tool and no recorded reason; a tool that is only a small addition to another, or one overloaded enough to split (`design-mcp-server` § *Merge and split the surface*); wrong endpoint or data model that would fail at runtime; contradictory constraints; missing error handling strategy for common failures. **Filter style preferences and marginal scope suggestions** — those are not gate failures.
 
 If gate fails, spawn a focused fix sub-agent for that target, then re-gate.
 

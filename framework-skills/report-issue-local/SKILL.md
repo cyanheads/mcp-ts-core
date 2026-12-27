@@ -4,7 +4,7 @@ description: >
   File a bug or feature request against this MCP server's own repo. Use for server-specific issues — tool logic, service integrations, config problems, or domain bugs that aren't caused by the framework.
 metadata:
   author: cyanheads
-  version: "1.13"
+  version: "1.14"
   audience: external
   type: workflow
 ---
@@ -90,7 +90,7 @@ gh issue create \
 
 | Server | mcp-ts-core | Runtime | Transport | OS |
 |---|---|---|---|---|
-| 0.4.2 | 0.13.16 | Bun 1.4.4 | stdio | macOS 15.x |
+| 0.4.2 | 0.13.16 | Bun 1.5.0 | stdio | macOS 15.x |
 
 ### Description
 

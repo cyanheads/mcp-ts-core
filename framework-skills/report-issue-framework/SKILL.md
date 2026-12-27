@@ -4,7 +4,7 @@ description: >
   File a bug or feature request against @cyanheads/mcp-ts-core when you hit a framework issue. Use when a builder, utility, context method, or config behaves contrary to the documented API — not for server-specific application bugs.
 metadata:
   author: cyanheads
-  version: "1.15"
+  version: "1.16"
   audience: external
   type: workflow
 ---
@@ -83,7 +83,7 @@ gh issue create -R cyanheads/mcp-ts-core \
 
 | mcp-ts-core | Runtime | Transport | OS |
 |---|---|---|---|
-| 0.13.16 | Bun 1.4.4 | stdio | macOS 15.x |
+| 0.13.16 | Bun 1.5.0 | stdio | macOS 15.x |
 
 ### Description
 

@@ -4,7 +4,7 @@ description: >
   Ship a release end-to-end across every registry the project targets (npm, MCP Registry, GitHub Releases for `.mcpb` bundles, GHCR). Runs the final verification gate, fast-forwards `main` when the release rode a release PR, creates the annotated tag on the commit `main` now points at, pushes commits and tags, then publishes to each applicable destination. Assumes git wrapup (version bumps, changelog, commit stack — and in release PR mode, the pushed branch and open PR) is already complete — this skill is the post-wrapup merge + tag + publish workflow. Retries transient network failures on publish steps; halts with a partial-state report when retries are exhausted or the failure is terminal.
 metadata:
   author: cyanheads
-  version: "2.30"
+  version: "2.31"
   audience: external
   type: workflow
 ---
@@ -276,16 +276,22 @@ Derive:
 
 - `OWNER/REPO` from the origin remote URL — use your git tools to read it; strip `.git`, handle both `https://github.com/<owner>/<repo>` and `git@github.com:<owner>/<repo>` forms
 - `VERSION` from `package.json` (step 1)
+- `BUILD_DATE` from `date -u +%Y-%m-%dT%H:%M:%SZ`
+- `COMMIT_SHA` from `git rev-parse HEAD`, the released commit
+
+Run those two first and put their output in the command as literal values: a command substitution inside it is evaluated wherever the build runs, which a build queue can make another directory. A Dockerfile that doesn't declare `BUILD_DATE` and `VCS_REF` publishes the Bun base image's `created`, `revision`, and `url` labels as the server's own; port the label block from the framework's `templates/Dockerfile`.
 
 ```bash
 docker buildx build --platform linux/amd64,linux/arm64 \
   --build-arg APP_VERSION=<VERSION> \
+  --build-arg BUILD_DATE=<BUILD_DATE> \
+  --build-arg VCS_REF=<COMMIT_SHA> \
   -t ghcr.io/<OWNER>/<REPO>:<VERSION> \
   -t ghcr.io/<OWNER>/<REPO>:latest \
   --push .
 ```
 
-No stage built for the target platform may run JavaScript: the non-native leg of the multi-arch build runs it under QEMU, where bun >= 1.4 aborts with a JavaScriptCore allocator assertion (`qemu: uncaught target signal 6`) and no image publishes for either architecture. That covers `bun run build`, and also a `bun install` that sees `bunfig.toml` — its security scanner runs as a Bun program and the install fails with `NoSecurityScanData`. The templates keep every such step in stages that start `FROM --platform=$BUILDPLATFORM` — the build stage, and a `deps` stage that cross-installs production dependencies with `--os`/`--cpu`, runs `scripts/install-otel.ts`, then runs `scripts/prune-musl-packages.ts` (Bun cannot filter optional dependencies by libc, so it deletes the musl variants the glibc runtime image never loads) — so the production stage's only Bun calls are `HEALTHCHECK` and `CMD`. `bun run lint:packaging` (check 15, part of `devcheck`) fails a Dockerfile that breaks this and names the line. Confirm lint passes before building. npm, the MCP Registry, and the GitHub Release have already published by this step: on image failure, report that partial state. A Docker-only repair retries image publication for the existing package version; it does not justify a new package release. A repair that changes the published package follows the project's version and release rules.
+No stage built for the target platform may run JavaScript: the non-native leg of the multi-arch build runs it under QEMU, where Bun 1.4 aborts with a JavaScriptCore allocator assertion (`qemu: uncaught target signal 6`) and no image publishes for either architecture. That covers `bun run build`, and also a `bun install` that sees `bunfig.toml` — its security scanner runs as a Bun program and the install fails with `NoSecurityScanData`. The templates keep every such step in stages that start `FROM --platform=$BUILDPLATFORM` — the build stage, and a `deps` stage that cross-installs production dependencies with `--os`/`--cpu`/`--libc`, then runs `scripts/install-otel.ts` with the same flags — so the production stage's only Bun calls are `HEALTHCHECK` and `CMD`. `bun run lint:packaging` (check 15, part of `devcheck`) fails a Dockerfile that breaks this and names the line. Confirm lint passes before building. npm, the MCP Registry, and the GitHub Release have already published by this step: on image failure, report that partial state. A Docker-only repair retries image publication for the existing package version; it does not justify a new package release. A repair that changes the published package follows the project's version and release rules.
 
 If the project uses a non-GHCR registry or a custom image name, respect the project's convention. If push fails with a 401/403, prompt the user to authenticate (`echo $GITHUB_TOKEN | docker login ghcr.io -u <OWNER> --password-stdin`) and retry. Halt on build failure or non-auth push failure.
 

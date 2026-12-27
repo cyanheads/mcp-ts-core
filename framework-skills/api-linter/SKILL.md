@@ -4,7 +4,7 @@ description: >
   MCP definition linter rules reference. Use when `bun run lint:mcp` or `bun run devcheck` reports a lint error or warning (`format-parity`, `schema-is-object`, `name-format`, `server-json-*`, etc.) and you need to understand the rule, its severity, and how to fix it. Every rule ID the linter emits has an entry in this doc.
 metadata:
   author: cyanheads
-  version: "1.28"
+  version: "1.29"
   audience: external
   type: reference
 ---
@@ -239,7 +239,7 @@ variable: z
   .describe('Variable name. Blank values from form-based clients are treated as omitted.'),
 ```
 
-The outer describe on the union carries the semantic load; the non-literal variant still gets its own describe so the LLM sees the regex/length constraints in JSON Schema. Only the `z.literal` is skipped.
+The outer describe on the union carries the semantic load; the non-literal variant still gets its own describe so the LLM sees the regex/length constraints in JSON Schema. Only the `z.literal` is skipped. A tool declaring `readOnlyHint: true` needs no such variant: the framework reads a blank its optional field refuses as unset (`add-tool` § *Defend against empty values from form-based clients*).
 
 ### schema-serializable
 

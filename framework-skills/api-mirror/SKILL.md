@@ -4,14 +4,14 @@ description: >
   Stand up a persistent, self-refreshing local mirror of a bulk upstream dataset with the MirrorService (@cyanheads/mcp-ts-core/mirror). Use when a server wraps a large or slow API and should query a synced local index (embedded SQLite + FTS5) instead of paginating the live API per request.
 metadata:
   author: cyanheads
-  version: "1.12"
+  version: "1.13"
   audience: external
   type: reference
 ---
 
 ## Context
 
-The MirrorService owns the source-agnostic half of a local mirror — the embedded store, the sync-state machine, the runner — so a server supplies only the two parts that are irreducibly per-source: the **ingester** (a `sync` generator) and the **schema**. It targets the embedded-SQLite tier (~10⁴–10⁷ rows). Node/Bun only: `bun:sqlite` is built-in on Bun, `better-sqlite3` is an optional peer dependency on Node; the store is unavailable on Workers (no SQLite, no persistent filesystem). On Bun the store needs 1.4.4 or later, the framework's `engines.bun` floor. An older Bun keeps running a multi-statement `exec` past a statement that fails, so a migration that fails partway is recorded as applied; opening a store there rejects with `ConfigurationError` (`data.reason: 'unsupported_bun_version'`) naming both versions, before any file is created. Bun does not enforce `engines` itself, at install or at run.
+The MirrorService owns the source-agnostic half of a local mirror — the embedded store, the sync-state machine, the runner — so a server supplies only the two parts that are irreducibly per-source: the **ingester** (a `sync` generator) and the **schema**. It targets the embedded-SQLite tier (~10⁴–10⁷ rows). Node/Bun only: `bun:sqlite` is built-in on Bun, `better-sqlite3` is an optional peer dependency on Node; the store is unavailable on Workers (no SQLite, no persistent filesystem). On Bun the store needs 1.4.4 or later, a floor of its own that does not follow the framework's `engines.bun`. An older Bun keeps running a multi-statement `exec` past a statement that fails, so a migration that fails partway is recorded as applied; opening a store there rejects with `ConfigurationError` (`data.reason: 'unsupported_bun_version'`) naming both versions, before any file is created.
 
 Import from `@cyanheads/mcp-ts-core/mirror`.
 

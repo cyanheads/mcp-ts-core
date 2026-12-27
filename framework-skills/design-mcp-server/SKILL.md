@@ -4,7 +4,7 @@ description: >
   Design the tool surface, resources, and service layer for a new MCP server. Use when starting a new server, planning a major feature expansion, or when the user describes a domain/API they want to expose via MCP. Produces a design doc at docs/design.md that drives implementation.
 metadata:
   author: cyanheads
-  version: "2.38"
+  version: "2.39"
   audience: external
   type: workflow
 ---
@@ -88,7 +88,7 @@ Probe with real data; write the design with made-up data. Every example value th
 
 ### 2. Map User Goals, Then Domain Operations
 
-Start with **user goals**, not endpoints. Enumerate the outcomes an agent (and its human) will actually try to accomplish with this server — usually 3–10, scaled to domain size. These drive the workflow tools that form the spine of the surface. Endpoint-inventory-first design produces 1:1 API mirrors; goal-first design produces tools agents reach for. For internal-only servers, goals map to capabilities rather than endpoints — e.g., "format markdown to GFM," "tokenize text by model," "compute file hash."
+Start with **user goals**, not endpoints. Enumerate the outcomes an agent (and its human) will actually try to accomplish with this server — usually 3–10, scaled to domain size. Write them as the questions and tasks its name and audience will bring, including ones the endpoints from Step 1 don't seem to cover. These drive the workflow tools that form the spine of the surface. Endpoint-inventory-first design produces 1:1 API mirrors; goal-first design produces tools agents reach for. For internal-only servers, goals map to capabilities rather than endpoints — e.g., "format markdown to GFM," "tokenize text by model," "compute file hash."
 
 Example user goals for a project management server:
 
@@ -96,6 +96,14 @@ Example user goals for a project management server:
 - Create a task in a project, assign it, and notify the owner
 - Mark a task complete and log the outcome
 - Audit a project's overdue work
+
+**When the server wraps an external source, check the goals against it before settling the tool list.** Try each question live, with the strongest query the source allows. For one it can't answer, look closest first:
+
+1. fields, modes, and endpoints of the same API that the design leaves out;
+2. the publisher's other APIs, bulk files, and feeds;
+3. another open source, keyed by an identifier this one already returns.
+
+Add a source to the first version only when a live request to it answered the question, its terms allow the use, a sample shows what it adds, and it fits as a field, a filter, or one tool. Otherwise record the question and the reason under Known Limitations. A goal the main source already answers needs no second one.
 
 Then enumerate the underlying **domain operations** the system supports, grouped by noun. These are the raw material workflow tools compose and single-action tools back-fill where workflows don't cover an edge case.
 
@@ -306,7 +314,7 @@ Every `.describe()` is prompt text the LLM reads. Parameters should convey: what
 
 - **Constrain the type.** Enums and literals over free strings. Regex validation for formatted IDs. Ranges for numeric bounds.
 - **The input root is already strict.** `tool()` applies `.strict()` at the root and advertises `additionalProperties: false`, so an unknown top-level key is rejected by name instead of silently stripped; nested objects still strip unless made strict themselves. Open the root with `.passthrough()` (Zod 4 also spells it `.loose()`; `tool()` honors either) only on a tool that deliberately proxies arbitrary upstream parameters (a raw-query tool), and say so in its description.
-- **A blank optional string is unset.** Form-based clients send every optional field they display as `""`. Treat the blank as omitted — left off the upstream request, never forwarded as `param=`, which some APIs read differently from omission — and never design a `.min(1)` onto an optional field to catch it. `add-tool` has the schema pattern that keeps a validator on the field.
+- **A blank optional string is unset.** Form-based clients send every optional field they display as `""`. Treat the blank as omitted — left off the upstream request, never forwarded as `param=`, which some APIs read differently from omission — and never design a `.min(1)` onto an optional field to catch it. On a `readOnlyHint: true` tool the framework drops a blank that the field's validator refuses; on a tool that writes, `add-tool` has the wrapper that keeps a validator on the field.
 - **Numeric bounds earn their `.max()`.** An output-only ceiling the content already bounds (`maxSections`, a character budget) takes none: a larger value means no limit. A count input (`limit`, `per_page`, `max_results`) takes none either. It advertises a default and a minimum, and the handler clamps a larger value to the one per-call cap with a notice naming the requested and applied values. A second `.max()` above that cap protects nothing, because the clamp already maps every value to the cap, and it advertises a number the tool never serves. The cap is the upstream's own page maximum, set lower only for a stated reason, such as a per-item upstream call or an upstream maximum so large that one page would run to megabytes. The description gives the default and states the cap once: "Default 25; a larger value returns at most 100 and says so." **Keep defaults conservative**, about 25 for short records and 10 or fewer for heavy ones, and never equal to the cap: the number a model reads pulls it toward asking for more. An ID array on a read keeps a hard `.max()` against absurd input. Up to that ceiling, a read (or an operation whose contract allows partial completion) processes the first items to its per-call cap and names the remainder, disclosed like a capped list (below), since a rejection for a value with one obvious reading only costs the caller a round trip. A write, destructive, or otherwise atomic batch over its cap rejects before doing anything, naming the cap, so its `.max()` is the cap itself: doing the first items and naming the rest splits one intended operation in two and leaves the caller to work out which items changed.
 - **Use JSON-Schema-serializable types only.** The MCP SDK serializes schemas to JSON Schema for `tools/list`, `input` on its input side and `output` on its output side. Types like `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()` throw at runtime on either side, as does a `.transform()` in `output`; one in `input` lists as its input type. Use structural equivalents (e.g., `z.string().describe('ISO 8601 date')` instead of `z.date()`).
 - **Explain costs and tradeoffs** when a parameter choice has meaningful consequences.
@@ -338,7 +346,7 @@ nctIds: z.union([z.string(), z.array(z.string()).max(5)])
 | Spelled-out vs. abbreviated name | `"Houston, Texas"` → `"Houston, TX"` | Normalize against the bundled name table |
 | Entity name where the upstream wants an ID | `"Springfield"` → three place IDs | Resolve it inside the tool; when several records match, return them with their IDs, never a pick |
 
-These are **value**-level, and the mappings are domain knowledge — settle them per input in the design doc's param table. Argument **key** names are not: the framework rewrites declared and case-style key aliases and drops client-added root keys before the schema sees the arguments, and, against the tool's own schema after a failed parse, repairs a JSON-stringified array or object, an integer sent for a string, a number or boolean sent as a string, and a lone string sent for a list, and deletes `null` sent for an optional field — so an ID field stays `z.string()`, never a `string | number` union, a list field stays `z.array()`, never a `string | string[]` union, and an optional field never needs `.nullish()` to absorb a client that sends `null` for unset. A delimiter-joined list is still yours to split: the framework never wraps a string holding a comma or a line break. Don't re-implement any of that per server — see `add-tool` § *Three things the framework fixes before the schema sees the arguments*.
+These are **value**-level, and the mappings are domain knowledge — settle them per input in the design doc's param table. Argument **key** names are not: the framework rewrites declared and case-style key aliases and drops client-added root keys before the schema sees the arguments, and, against the tool's own schema after a failed parse, repairs a JSON-stringified array or object, an integer sent for a string, a number or boolean sent as a string, a lone string sent for a list, a listed option in another case or padded, and a string its pattern refused for surrounding whitespace, and deletes `null`, or `""` on a read-only tool, sent for an optional field — so an ID field stays `z.string()`, never a `string | number` union, a list field stays `z.array()`, never a `string | string[]` union, and an optional field never needs `.nullish()` to absorb a client that sends `null` for unset. A delimiter-joined list is still yours to split: the framework never wraps a string holding a comma or a line break. Don't re-implement any of that per server — see `add-tool` § *Three things the framework fixes before the schema sees the arguments*.
 
 This resolves one submitted value to one canonical value, and does not loosen the strict token match in [MCP-side list filtering](#mcp-side-list-filtering), which scores a query against many candidate names.
 
@@ -592,7 +600,7 @@ What this server does, what system it wraps, who it's for.
 
 ## User Goals
 
-1. Numbered outcomes agents will accomplish (from Step 2) — every tool in the surface traces back to one
+1. Numbered outcomes agents will accomplish (from Step 2), each naming the tool and source that answers it — every tool in the surface traces back to one
 
 ## Tools — detail
 
@@ -648,7 +656,7 @@ Each step is independently testable.
 ## Domain Mapping          <!-- nouns × operations → API endpoints; include when ≥3 nouns each with ≥3 operations -->
 ## Workflow Analysis        <!-- how tools chain for real tasks; include when any tool makes ≥3 upstream calls -->
 ## Design Decisions         <!-- rationale for consolidation, naming, tradeoffs; include when a choice would otherwise be opaque -->
-## Known Limitations        <!-- inherent API/data constraints the server can't solve; include when a constraint visibly caps utility -->
+## Known Limitations        <!-- inherent API/data constraints the server can't solve, and Step 2 questions left unanswered, each with its reason; include when a constraint visibly caps utility or a question went unanswered -->
 ## API Reference            <!-- query language, pagination, rate limits; include when worth documenting -->
 ```
 
@@ -700,6 +708,7 @@ Items without an `If …:` prefix apply to every design. Conditional items only 
 - [ ] External APIs/dependencies researched and verified (docs fetched, SDKs identified, terms of use read — storage, redistribution, AI use, attribution, credential model)
 - [ ] **If wrapping an external API:** live API probed (at minimum: one list/search, one single-item GET, one error case, one unknown-param request, one in-range request with no data)
 - [ ] User goals enumerated first (3–10 outcomes agents will accomplish, scaled to domain size), then domain operations mapped as raw material
+- [ ] **If wrapping an external source:** each question tried against it before the tool list was settled; one it can't answer was looked for closest first, then covered or listed under Known Limitations with its reason
 - [ ] Each operation classified as tool, resource, prompt, or excluded
 - [ ] Catastrophically irreversible operations excluded from the tool surface (stay in vendor UI) — not just `destructiveHint`
 - [ ] Every tool checked in both directions — small additions folded into the tool they belong to, overloaded tools split, niche ones deferred

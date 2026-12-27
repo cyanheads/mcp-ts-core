@@ -4,7 +4,7 @@ description: >
   Testing patterns for MCP tool/resource handlers using `createMockContext` and Vitest. Covers mock context options, handler testing, McpError assertions, format testing, Vitest config setup, and test isolation conventions.
 metadata:
   author: cyanheads
-  version: "1.21"
+  version: "1.22"
   audience: external
   type: reference
 ---
@@ -135,7 +135,7 @@ toolContractSuite(searchTool, {
 });
 ```
 
-Use `runToolContract(definition, input, { context })` from `/testing` when a custom test runner or an imperative assertion is a better fit. It intentionally skips transport auth and telemetry; those belong in transport/integration tests. Every failure comes back as the error result a client would receive, except a handler's `UrlElicitationRequiredError` (`-32042`): production hands that back to the SDK as a protocol error, so `runToolContract` rejects with the `ProtocolError` it hands back — its code, message, and `data` minus `data.requestId`, not the thrown instance — and a test asserts `{ code: -32042, data: { elicitations } }` rather than `instanceof UrlElicitationRequiredError`. An input round is no failure: production returns a handler's `ctx.requestInput(...)` as an `input_required` result, not a `CallToolResult`, so `runToolContract` rejects with the input-required signal, and `expectInputRequired(() => runToolContract(definition, input, { context }))` returns exactly what the handler factory returns — on an aborted `context.signal` too — with `requestState` unsealed.
+Use `runToolContract(definition, input, { context, input: switches })` from `/testing` when a custom test runner or an imperative assertion is a better fit. `input` takes the switches the server passes to `createApp({ input })`, here and as a `toolContractSuite` option that applies to every case; without it every stage is on, so a server running `coerce: false` would pass a test for a call its deployment rejects. The runner intentionally skips transport auth and telemetry; those belong in transport/integration tests. Every failure comes back as the error result a client would receive, except a handler's `UrlElicitationRequiredError` (`-32042`): production hands that back to the SDK as a protocol error, so `runToolContract` rejects with the `ProtocolError` it hands back — its code, message, and `data` minus `data.requestId`, not the thrown instance — and a test asserts `{ code: -32042, data: { elicitations } }` rather than `instanceof UrlElicitationRequiredError`. An input round is no failure: production returns a handler's `ctx.requestInput(...)` as an `input_required` result, not a `CallToolResult`, so `runToolContract` rejects with the input-required signal, and `expectInputRequired(() => runToolContract(definition, input, { context }))` returns exactly what the handler factory returns — on an aborted `context.signal` too — with `requestState` unsealed.
 
 A declared reason thrown without a hint — a bare `ctx.fail('reason')` or a service throw carrying `{ reason }` — comes back with the entry's `recovery` as `data.recovery.hint` and a `Recovery:` line in `content[]`, as in production. The one production field it leaves out is `data.requestId` (and the `request <id>` term closing `content[]`), since there is no real request; a test asserting the factory's envelope instead expects both. Calling `definition.handler(...)` directly returns the `McpError` exactly as the throw site built it — no fill, no request id.
 
@@ -213,7 +213,7 @@ interface MockContextOptions<TErrors extends readonly ErrorContract[] | undefine
 
 - **Keys** match `^[a-zA-Z0-9_.\-/]+$` and may not contain `..`. Colons are rejected, so `cache:v1:abc` throws `McpError(ValidationError)` in the test exactly as it would in a deployment; use `cache/v1/abc`.
 - **Values** round-trip as JSON, as on every persistent provider. A read returns a fresh object in its JSON form — a `Date` reads back as its ISO string — so a test cannot pass on identity or on a `Date`/`Map` surviving storage. A value JSON cannot encode (`bigint`, a cyclic reference, a top-level `undefined`, function, or symbol) rejects with `McpError(SerializationError)`.
-- **TTL** is honored. An entry written with `{ ttl: 30 }` reads back as `null` once 30 seconds elapse — drive the clock with `vi.useFakeTimers()` to assert expiry.
+- **TTL** is honored. An entry written with `{ ttl: 30 }` reads back as `null` once 30 seconds elapse — drive the clock with `vi.useFakeTimers()` to assert expiry. The timer that frees expired entries on Node and Bun, which `BoundedCache` shares, is not among the fake ones: it adds nothing to `vi.getTimerCount()`, and `vi.runAllTimersAsync()` does not run the clock forward to a TTL, so move it with `vi.advanceTimersByTime()` or `vi.setSystemTime()`. To test the freeing itself, call `vi.resetModules()` and `vi.useFakeTimers()` before importing the module.
 - **`getMany` / `setMany` / `deleteMany` / `list`** validate every key and prefix, and `list` paginates with the same opaque cursors.
 - **Cancellation** applies: once `ctx.signal` aborts, state operations reject.
 
@@ -398,6 +398,8 @@ describe('form-client payloads', () => {
 ```
 
 The pattern: parse through the schema (confirms Zod accepts the payload), call the handler, assert the empty-value case produces correct results — no errors, no corrupted downstream queries. Same applies to optional arrays: test with `[]` to verify the handler skips rather than passes through.
+
+`input.parse()` runs the schema alone, so it skips the framework's repairs: a `""` that a read-only tool's optional field refuses fails here and succeeds in a deployment. Test that case through `runToolContract(myTool, { sort: '' })`.
 
 ---
 

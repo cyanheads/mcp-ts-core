@@ -4,7 +4,7 @@ description: >
   DataCanvas primitive reference — a Tier 3 SQL/analytical workspace for tabular MCP servers, backed by DuckDB. Use when registering tables from upstream APIs, running ad-hoc SQL across them, and exporting results. Covers the acquire → register → query → export flow, per-table TTL, the token-sharing pattern for multi-agent collaboration, env config, and Cloudflare Workers fail-closed behavior.
 metadata:
   author: cyanheads
-  version: "2.19"
+  version: "2.20"
   audience: external
   type: reference
 ---
@@ -78,9 +78,9 @@ A canvas is identified by an opaque 10-character URL-safe `canvasId` (~10¹⁸ k
 | **Omitted** | Framework mints a fresh canvasId, returns it in the tool output. Caller surfaces it to the user / next tool call / another agent. |
 | **Existing id (own tenant)** | Resolves to that canvas, slides TTL forward, returns `isNew: false`. |
 | **Existing id (other tenant)** | Throws `NotFound` — uniform with unknown to avoid leaking existence across tenants. |
-| **Unknown id** | Throws `NotFound` (`data.reason: 'canvas_not_found'`) with a recovery hint to re-run the producing tool or re-check the id, which a tool that declares the reason replaces with its own. |
+| **Unknown id** | Throws `NotFound` (`data.reason: 'canvas_not_found'`) with a recovery hint to re-run the producing tool or re-check the id, which a tool that declares the reason replaces with its own. An id whose canvas expired, was dropped, or was [evicted](#reclaim-at-the-cap) reads the same. |
 | **Malformed id** | Throws `ValidationError` (`data.reason: 'canvas_id_malformed'`) before any lookup, with a hint naming the format. A value that cannot be an id is an input error; only a well-formed id that is absent is a lookup miss. |
-| **Omitted, tenant at its cap** | Throws `RateLimited` (`data.reason: 'canvas_capacity_exhausted'`, `retryable: true`) carrying `tenantId`, `activeCount`, and `cap`. The hint names no tool: it leads with reusing an id the caller already holds — the one reclaim path present in every configuration — then retrying once idle canvases expire. |
+| **Omitted, tenant at its cap** | Over HTTP with `MCP_AUTH_MODE=none`, mints in place of an idle canvas when there is one to [evict](#reclaim-at-the-cap). Otherwise throws `RateLimited` (`data.reason: 'canvas_capacity_exhausted'`, `retryable: true`) carrying `tenantId`, `activeCount`, and `cap`. The hint names no tool: it leads with reusing an id the caller already holds — the one path present in every configuration — then retrying, in 10 minutes where idle canvases are evicted and once they expire where they are not. |
 
 When auth is enabled, the effective scope is the composite `(tenantId, canvasId)`. In `MCP_AUTH_MODE=none`, `tenantId` collapses to `'default'` and the canvasId is the only differentiator — entropy + TTL + the framework's rate limiter make brute-force discovery operationally infeasible. **Designed for public-data servers (BrAPI, OpenFEC, etc.). Don't put PII on a no-auth canvas.**
 
@@ -100,7 +100,7 @@ input: z.object({
 }),
 ```
 
-The two halves are independent. On a tool that adopts the shape, `"x"` or a table name like `"df_abc123"` fails as `InvalidParams` (-32602) with the framework's own `reason: 'invalid_arguments'`, and the handler never runs — so `canvas_id_malformed` never fires there. The rejection's message, `data.issues[0].message`, and recovery hint carry the schema's own sentence rather than the bare pattern: *Expected a canvas ID exactly as an earlier response on this server returned it: 10 characters of letters, digits, hyphens, and underscores. A table name is not a canvas ID.* A check message is not part of the emitted JSON Schema, so the advertised `inputSchema` stays `pattern` plus `description`. It covers tools that have not adopted it and ids the registry receives from somewhere other than a validated argument, `importFrom`'s source id in particular. Adopting the shape does not change any existing server's advertised schema until that server adopts it.
+The two halves are independent. On a tool that adopts the shape, `"x"` or a table name like `"df_abc123"` fails as `InvalidParams` (-32602) with the framework's own `reason: 'invalid_arguments'`, and the handler never runs — so `canvas_id_malformed` never fires there. The rejection's message, `data.issues[0].message`, and recovery hint carry the schema's own sentence rather than the bare pattern: *Expected a canvas ID exactly as an earlier response on this server returned it: 10 characters of letters, digits, hyphens, and underscores. A table name is not a canvas ID.* A check message is not part of the emitted JSON Schema, so the advertised `inputSchema` stays `pattern` plus `description`. It covers tools that have not adopted it and ids the registry receives from somewhere other than a validated argument, `importFrom`'s source id in particular. Adopting the shape does not change any existing server's advertised schema until that server adopts it. On a `readOnlyHint: true` tool, a blank `canvas_id` from a form client reads as omitted and starts a fresh canvas; on any other tool it is rejected.
 
 ---
 
@@ -111,12 +111,21 @@ The two halves are independent. On a tool that adopts the shape, `"x"` or a tabl
 | Sliding TTL | 24 h, extended on every operation | `CANVAS_TTL_MS` |
 | Absolute cap from creation | 7 days | `CANVAS_ABSOLUTE_CAP_MS` |
 | Per-tenant active cap | 500 canvases (one shared tenant under `MCP_AUTH_MODE=none`) | `CANVAS_MAX_CANVASES_PER_TENANT` |
+| [Reclaim at the cap](#reclaim-at-the-cap) | Over HTTP with `MCP_AUTH_MODE=none`, a canvas idle for 10 minutes | — |
 | Sweeper interval | 60 s | `CANVAS_SWEEPER_INTERVAL_MS` (0 to disable) |
 | Persistence | In-memory only | — (v1; restart drops all canvases) |
 
 The sweeper runs as an `unref`'d `setInterval` — does not keep the event loop alive on its own. Shutdown via `core.canvas.shutdown(ctx)` (called automatically from `ServerHandle.shutdown()`) stops the sweeper and tears down every active DuckDB instance.
 
-Dropping a canvas, expiring it, a failed create, and shutdown all remove the canvas at once, so a call made afterwards rejects `canvas_not_found`. A call already running on it settles with its own result: the canvas's DuckDB instance and connections close once the last such call settles, and the teardown returns without waiting for it. With nothing in flight, the canvas is closed before the teardown returns. Each call honors its own `signal`, so shutdown needs no bound on the calls it leaves running.
+With OTel on, `mcp.canvas.active`, `mcp.canvas.memory`, and `mcp.canvas.events` report the open canvases, what their tables and queries hold, and how each one began and ended (`api-telemetry` § Open canvases, in-memory storage, caches). The sweeper takes the memory readings, so with it disabled `mcp.canvas.memory` is absent. A custom `IDataCanvasProvider` reports memory by implementing the optional `memoryBytes(canvasId)`.
+
+Dropping a canvas, expiring it, evicting it, a failed create, and shutdown all remove the canvas at once, so a call made afterwards rejects `canvas_not_found`. A call already running on it settles with its own result: the canvas's DuckDB instance and connections close once the last such call settles, and the teardown returns without waiting for it. With nothing in flight, the canvas is closed before the teardown returns. Each call honors its own `signal`, so shutdown needs no bound on the calls it leaves running.
+
+### Reclaim at the cap
+
+Over HTTP with `MCP_AUTH_MODE=none` one tenant holds every caller's canvases, so a caller at the cap may own none of them. A mint at the cap there first evicts the canvas unused for longest, provided it has gone at least 10 minutes without a use and no operation is running on it. A use is an acquire of its id, or the start or the end of an operation, so a canvas is safe during a long query and for 10 minutes after it. When every canvas is in use or was used within those 10 minutes, the mint is refused with `canvas_capacity_exhausted`.
+
+The evicted canvas is closed before the new one is created, and its id answers `canvas_not_found`. The eviction is logged at `info` with the canvas ID and its idle time. `expiresAt` on such a server is the latest a canvas lasts, not a promise that it will. An authenticated tenant fills its own cap and stdio has one caller, so both are refused at the cap and never lose a canvas to it.
 
 ### Scratch directory
 
@@ -180,7 +189,10 @@ Register an in-memory or async-iterable rowset as a canvas table.
 ```ts
 await instance.registerTable('germplasm', rows);
 
-// Explicit schema for AsyncIterable (required — sniffer can't peek).
+// An AsyncIterable stages the same way, its column types following the rows.
+await instance.registerTable('all_pages', fetchAllPages());
+
+// Explicit schema: fixed types, and a value that doesn't fit one is refused.
 await instance.registerTable('big_dataset', asyncRows, {
   schema: [
     { name: 'id', type: 'BIGINT' },
@@ -193,7 +205,34 @@ await instance.registerTable('big_dataset', asyncRows, {
 await instance.registerTable('recent_fetch', rows, { ttlMs: 30 * 60 * 1000 });
 ```
 
-**Schema inference** when `schema` is omitted: sniffer materializes the first 100 rows, unions JS-side types per column, and maps to DuckDB types. All inferred columns are **always nullable** — a sample can prove a column is nullable, but can never prove NOT NULL (a null may appear past the sniff window). Pass an explicit `schema` when `NOT NULL` enforcement is required. Fall-backs to `VARCHAR` for ambiguous unions (string mixed with numerics). Numeric widening: `INTEGER + DOUBLE → DOUBLE`, `INTEGER + BIGINT → BIGINT`. Column ordering follows first-appearance.
+**Schema inference** when `schema` is omitted, for an array, a generator, or an async source: the keys of the first 100 rows (`CANVAS_SCHEMA_SNIFF_ROWS`) become the columns, in order of first appearance, and each column takes the narrowest type that holds every value registered in it. A later value that doesn't fit the type so far retypes the column inside the registration's transaction, so 100 whole numbers and then `2.5` stage as `DOUBLE`, and a later `'n/a'` or `''` makes the column `VARCHAR`, its earlier numbers reading `1` and `2.5`. After those rows, a number sent as text (`'7'`, `'2.5'`) in a numeric column counts as that number. `describe()` reports the final type.
+
+| Values in the column | Type |
+|:--|:--|
+| Whole numbers, bigints of 64 bits | `BIGINT` |
+| Decimals, `NaN` or an infinity, a number past 64 bits, whole numbers beside any of them | `DOUBLE` |
+| Booleans only | `BOOLEAN` |
+| Arrays, objects, or `Date`s, numbers and booleans beside them | `JSON` |
+| Nulls only, or any mix no type above holds unchanged: text, a boolean beside a number, a bigint past 2^53 beside a decimal, a bigint past 64 bits, `NaN` beside an object | `VARCHAR` |
+
+SQL that does arithmetic on a column that became `VARCHAR` fails as `invalid_sql` with a hint to use `TRY_CAST(column AS DOUBLE)`. `min`, `max`, and `ORDER BY` don't fail: they compare text, where `'99'` is above `'149'`, so SQL a server writes over a column that can hold a blank or a marker casts there too. Inferred columns are **always nullable** — rows can prove a column nullable, but can never prove NOT NULL; pass an explicit `schema` to enforce it. A key that first appears after those first rows is not staged.
+
+**A declared `schema` is enforced**, one built by `inferSchemaFromRows` included. A value with one reading in its column's type converts; any other rejects the registration with `ValidationError` (`data.reason: 'invalid_value_for_type'`, `data.column`, `data.type`), and the previous table stays.
+
+| Column | Converts | Rejects |
+|:--|:--|:--|
+| `BOOLEAN` | booleans, `0` and `1`; `true`/`t`/`yes`/`y`/`on`/`1` and `false`/`f`/`no`/`n`/`off`/`0` in any case | other numbers and strings, arrays, objects |
+| `DOUBLE` | numbers, bigints, and numeric strings (nearest double); `NaN` and infinities, as numbers or strings; booleans as `1`/`0` | blank or non-numeric strings, finite values that overflow (`'1e400'`), arrays, plain objects |
+| `INTEGER`, `BIGINT` | whole values in range: numbers, bigints, strings (`'+42'`, `'007'`, `'1.0'`, `'1e3'`, `'0x10'`), booleans as `1`/`0` | fractions, out-of-range values, blank or non-numeric strings, arrays, plain objects |
+| `VARCHAR` | anything as text; an array or plain object as JSON, a `Date` as ISO 8601 | an object JSON can't hold (a cycle) |
+| `JSON` | a string as JSON text, unchanged; any other value as JSON, a bigint as its digits | a cycle, a function, a symbol |
+| `TIMESTAMP` | `Date`, epoch milliseconds as a number, epoch microseconds as a bigint, date strings | anything else |
+| `DATE` | `Date`, epoch milliseconds as a number, date strings | anything else |
+| `BLOB` | `Uint8Array`, `Buffer`, `ArrayBuffer`, any other view | anything else |
+
+`null` and `undefined` stage as NULL in every type. In a numeric column an object converts by its primitive form, a `Date` as its epoch milliseconds. Map an upstream's blanks and markers (`''`, `'N/A'`) to `null` before declaring a numeric column, or omit `schema` and let the column widen. `inferSchemaFromRows` over every row being registered gives the types a registration without a schema ends at, except that a column mixing numbers with numbers sent as text is always `VARCHAR`; over a sample, it declares types a later row may be refused for.
+
+**Timestamps are UTC.** Every canvas runs with DuckDB's `TimeZone` set to `UTC` whatever the host's zone, so a `TIMESTAMP` column of UTC instants compares with `now()` correctly and `CAST(… AS TIMESTAMPTZ)` shifts nothing. A date-time string with no zone (`2026-01-02T03:04:05`, or with a space) is read as UTC; one that names its zone stores that instant. The first canvas also sets `@duckdb/node-api`'s process-wide `DuckDBTimestampTZValue.timezoneOffsetInMinutes` to `0`, so a server's own calls to that package get UTC text too.
 
 **Per-table TTL (`ttlMs`)** — optional sliding TTL for this table specifically. When set:
 - The sweep loop drops the table (and clears its bookkeeping) when its window expires.
@@ -202,7 +241,7 @@ await instance.registerTable('recent_fetch', rows, { ttlMs: 30 * 60 * 1000 });
 - Tables registered without `ttlMs` inherit the canvas lifecycle exactly as before (no change to default behavior).
 - `instance.describe()` surfaces `TableInfo.expiresAt` (ISO 8601) for tables that have a per-table TTL; absent otherwise.
 
-**Replacement is atomic.** Registering an existing name replaces the table in one transaction: other calls read the previous table until the new one commits, and a source that throws, a value that fails conversion, or an abort rolls back to the previous table and its TTL — or, on a first registration, to no table. A sync source the call stops reading early is closed, so its `finally` runs. Two registrations of one name at once fail the second with DuckDB's write-write conflict, a `DatabaseError` carrying the engine message, and the first commits.
+**Replacement is atomic.** Registering an existing name replaces the table in one transaction: other calls read the previous table until the new one commits, and a source that throws, a value that fails conversion, or an abort rolls back to the previous table and its TTL — or, on a first registration, to no table. That holds once a column has been retyped, too. A source the call stops reading early is closed after the rollback, so its `finally` runs. Two registrations of one name at once fail the second with DuckDB's write-write conflict, a `DatabaseError` carrying the engine message, and the first commits.
 
 **A view in the way.** Registering a name a staged view holds, in any letter case, rejects with `ValidationError` (`data.reason: 'table_view_clash'`, `data.tableName` the name as sent) and a hint to choose another name for the table or drop the view first; the view stays staged. `spillover()` registers through `registerTable`, so a `tableName` a view holds rejects the same way.
 
@@ -214,13 +253,13 @@ Run SQL across registered tables. Returns at most `rowLimit` rows (default 10 00
 
 `columns` lists the keys of each row, in projection order. A name the projection repeats gets a suffix in both: `SELECT 1 AS a, 2 AS a` returns `columns: ['a', 'a:1']` and `{ a: 1, 'a:1': 2 }`. The suffix is not checked against the other names: a projection that also names a column `a:1` itself keeps only the later value, so give repeated columns aliases of their own. A `registerAs` table keeps the column names DuckDB gives it (`a`, `a_1`), and `columns` and the rows carry those.
 
-Querying a table that does not exist throws `NotFound` (`data.reason: 'missing_table'`, `data.tableName` carrying the full name as DuckDB reports it, spaces included) with a recovery hint to re-run the tool that staged the table or list what is currently staged. This happens when a table has expired (per-table TTL), been dropped, or the name is mistyped. The error is `NotFound`, not `ValidationError` — agents should re-stage, not fix the SQL shape. Only a read qualifies: a statement DuckDB parses as a SELECT, whatever it opens with — `SELECT`, `WITH`, DuckDB's FROM-first `FROM`, `VALUES`, `TABLE`, `PIVOT … IN (…)`, `UNPIVOT`, `SUMMARIZE`, `DESCRIBE`, `SHOW`, a parenthesised query, or any of them behind a comment. A `DROP`, `DELETE`, `INSERT`, `UPDATE`, or `ALTER` naming a missing table is `non_select_statement`, refused before it is prepared, since re-staging would not make it pass. A name holding a path separator (`/` or `\`) is never a staged table: it is refused as a file reference (`sql_read_only`, below) whether or not anything exists there, while a dotted name DuckDB looked up as a table (`"a.b"`, `"main.gone"`) stays `missing_table`. A well-formed but unknown or expired `canvas_id` fails the same way (`data.reason: 'canvas_not_found'`, with its own recovery hint) — thrown by `acquire()` and every canvas operation. An id that fails the format check is a different failure: `ValidationError` with `data.reason: 'canvas_id_malformed'`, raised before the lookup on each of the three entry points that take a caller-supplied id — `acquire`, `drop` (which previously reported it as a silent `false`), and `importFrom`'s source id.
+Querying a table that does not exist throws `NotFound` (`data.reason: 'missing_table'`, `data.tableName` carrying the full name as DuckDB reports it, spaces included) with a recovery hint to re-run the tool that staged the table or check the name against the one that tool returned. This happens when a table has expired (per-table TTL), been dropped, or the name is mistyped. The error is `NotFound`, not `ValidationError` — agents should re-stage, not fix the SQL shape. Only a read qualifies: a statement DuckDB parses as a SELECT, whatever it opens with — `SELECT`, `WITH`, DuckDB's FROM-first `FROM`, `VALUES`, `TABLE`, `PIVOT … IN (…)`, `UNPIVOT`, `SUMMARIZE`, `DESCRIBE`, `SHOW`, a parenthesised query, or any of them behind a comment. A `DROP`, `DELETE`, `INSERT`, `UPDATE`, or `ALTER` naming a missing table is `non_select_statement`, refused before it is prepared, since re-staging would not make it pass. A name holding a path separator (`/` or `\`) is never a staged table: it is refused as a file reference (`sql_read_only`, below) whether or not anything exists there, while a dotted name DuckDB looked up as a table (`"a.b"`, `"main.gone"`) stays `missing_table`. A well-formed but unknown or expired `canvas_id` fails the same way (`data.reason: 'canvas_not_found'`, with its own recovery hint) — thrown by `acquire()` and every canvas operation. An id that fails the format check is a different failure: `ValidationError` with `data.reason: 'canvas_id_malformed'`, raised before the lookup on each of the three entry points that take a caller-supplied id — `acquire`, `drop` (which previously reported it as a silent `false`), and `importFrom`'s source id.
 
 A `SELECT` that fails to parse or prepare for any other reason — a syntax error, a mistyped column, an unknown scalar or table function, type, or collation, a schema the canvas does not have, an invalid expression — throws `ValidationError` (`data.reason: 'invalid_sql'`) and preserves the DuckDB detail in `data.binderMessage` (e.g. `Referenced column "x" not found...`, often with a candidate suggestion). The error message carries the same text without the `LINE 1: …` line DuckDB quotes from the SQL or the signatures it lists for a function call that matches none (a built-in macro such as `split_part` keeps its one or two), except for a syntax error, which only that line locates. The recovery hint follows the engine's error class: a `Parser Error` asks for the syntax fix (and `AS` before an alias that is a keyword), a `Catalog Error` for the function, type, collation, or schema name it reports missing, an `Invalid Input Error` or a `Conversion Error` for the constant argument it rejects (before any row is read, a conversion fails only on a constant, such as a `date_trunc` specifier), an `IO Error` for a read-only `SELECT` over the staged tables, a `Binder Error` that wants an explicit cast for the cast (`TRY_CAST(column AS DOUBLE)` for numbers in a text column, `CAST(x AS VARCHAR)` for text) or, since DuckDB words it the same way, the number of arguments, and anything else — a binder error such as an unknown column — for the column or function the message names. This is distinct from `non_select_statement`, reserved for statements that genuinely aren't `SELECT`s — here the shape is fine, so the agent should fix the SQL the message names. Every read listed under `missing_table` above counts as a `SELECT` here, DuckDB's FROM-first form (`FROM t`, `FROM t SELECT a`) included: one that fails to prepare is classified from DuckDB's own parse of it, never from its first word. A statement DuckDB cannot parse has no parse to go on, so its opening decides: past its leading comments, whitespace, and opening parentheses, one of those read keywords makes it `invalid_sql` with the parser message, and anything else `non_select_statement`.
 
 A `SELECT` that prepares and then fails on the staged data throws `ValidationError` (`data.reason: 'sql_execution_error'`) with the engine message preserved and a hint for its class. The split follows DuckDB's own execution-error classes, matched on the message prefix: `Conversion Error` (wrap the cast in `TRY_CAST`, or filter out the rows), `Invalid Input Error` (correct the argument if it is a constant in the SQL, such as a regex pattern or format string, which some functions reject only as they run — a regex pattern on v2.0, which v1.5 rejects at prepare; otherwise filter out the rows, or use the function's `TRY` variant), `Out of Range Error` (cast to a wider type such as `HUGEINT` or `DOUBLE`, or filter out the rows), and `Binder Error`, which reaches this split only from a statement that already prepared (correct the argument it names, such as a zero step or an infinite bound in `range` or `generate_series`, or define again a view whose table was staged again without the column the view reads). An export or import that reads a view fails the same way when the view does. `sql_read_only` and `sql_parse_error` are matched the same way: DuckDB's `Permission Error` or a write refused in `read-only mode`, and `Parser Error`, bare or behind the `Failed to extract statements:` wrapper the Node client puts on statement extraction. DuckDB v1.5 cannot keep a `DESCRIBE`, `SUMMARIZE`, or `SHOW` as a table or view, so one sent with `registerAs` or to `registerView` fails there as `sql_parse_error` and leaves nothing behind; v2.0 keeps it. A SELECT that names a file is `sql_read_only` (`"<path>" names a file, not a staged table.`) with a hint pointing back to the staged tables and nothing from the file in the rejection — or `denied_function` when it reads the file through a named reader; any other statement is `non_select_statement` before it is prepared, whatever it names. Each fails the same way whether or not the file exists, can be read, or holds what its reader expects, and whether the path is inside the canvas's [engine file access](#engine-file-access) or outside it: the gate's parse-tree layer decides it, not the engine's refusal or the file's state. Engine faults (`IO Error`, `INTERNAL Error`, `Out of Memory Error`, and anything unmatched) stay `DatabaseError` whatever their text says, so an export, import, or spill failing on I/O — `Permission denied`, `Read-only file system` — is never reported to the caller as bad SQL. An out-of-memory message is cut before the `SET` advice DuckDB appends, none of which a canvas accepts. A query's, `registerAs` included, or a `registerView`'s carries `query_out_of_memory` and a hint to filter rows before unnesting or aggregating, select fewer or narrower columns, aggregate in stages, or ask the operator to raise `CANVAS_DEFAULT_MEMORY_LIMIT_MB`; the canvas and everything staged on it stay usable. Calls running at once share the canvas's memory, so a small query beside a large one can fail this way too, while its SQL is still being checked included, and the hint says it may only need a retry. An export's carries `export_out_of_memory` (see [export](#instanceexporttablename-target-options)). A table missing while a statement runs — a view an export or import reads, after its table was dropped — is the `missing_table` `NotFound` that `query()` gives. Every engine message the provider throws has the export root and the [scratch directory](#scratch-directory) replaced with `[path]`, leaving only the part below them (the caller's own export name); the raw engine error stays on `cause` for logs. `DUCKDB_ERROR_REASONS` exports these, and `view_unreadable` (a view `describe()` cannot read — see [describe](#instancedescribeoptions--instancedropname--instanceclear)), alongside `SQL_GATE_REASONS`.
 
-**Every gate and engine rejection carries `data.recovery.hint`**, which the framework mirrors into `content[]` as a `Recovery:` line — so the guidance reaches `structuredContent`-only and `content[]`-only clients alike. The hints name a capability, never a framework method: an MCP client sees only the consuming server's tool names, so `registerTable()` or `describe()` in a hint is guidance it cannot follow. Write your own hints the same way (see `api-errors`). Most of these hints are defaults: a tool that declares the reason in `errors[]` (with `thrownBy: 'service'`) sends its own `recovery` instead, which can name the tool that stages the data. A hint chosen from the failure itself stays whatever the tool declares: every `sql_execution_error` and `export_out_of_memory` hint, an `invalid_sql` hint for a syntax error, a missing function, a rejected constant, or a type mismatch, and the `PIVOT` and bare-`current_schema` hints. A rejection that quotes a table or view name — `missing_table`, `register_as_clash`, `view_table_clash`, `table_view_clash`, `import_view_clash`, and each view `view_unreadable` names — passes the name as `literals`, so `content[]` renders it as code a model can copy back exactly, while `structuredContent.error` keeps the raw message; a tool that rewraps one keeps that rendering only by passing the name as `literals` itself.
+**Every gate and engine rejection carries `data.recovery.hint`**, which the framework mirrors into `content[]` as a `Recovery:` line — so the guidance reaches `structuredContent`-only and `content[]`-only clients alike. The hints name a capability, never a framework method: an MCP client sees only the consuming server's tool names, so `registerTable()` or `describe()` in a hint is guidance it cannot follow. None asks for a listing of what is staged, which a server can refuse to callers it does not authenticate: they point at the names the staging tools returned. Write your own hints the same way (see `api-errors`). Most of these hints are defaults: a tool that declares the reason in `errors[]` (with `thrownBy: 'service'`) sends its own `recovery` instead, which can name the tool that stages the data. A hint chosen from the failure itself stays whatever the tool declares: every `sql_execution_error` and `export_out_of_memory` hint, an `invalid_sql` hint for a syntax error, a missing function, a rejected constant, or a type mismatch, and the `PIVOT` and bare-`current_schema` hints. A rejection that quotes a table or view name — `missing_table`, `register_as_clash`, `view_table_clash`, `table_view_clash`, `import_view_clash`, and each view `view_unreadable` names — passes the name as `literals`, so `content[]` renders it as code a model can copy back exactly, while `structuredContent.error` keeps the raw message; a tool that rewraps one keeps that rendering only by passing the name as `literals` itself.
 
 ```ts
 const result = await instance.query(`
@@ -344,7 +383,7 @@ Rows are returned via DuckDB's `getRowObjectsJson()` for JSON-safe serialization
 | `TINYINT`, `SMALLINT`, `INTEGER`, `UTINYINT`, `USMALLINT`, `UINTEGER`, `FLOAT`, `DOUBLE` | `number` |
 | `BIGINT`, `UBIGINT`, `HUGEINT`, `UHUGEINT`, `BIGNUM`, `DECIMAL` | `string` (lossless for values outside JS Number range; a `DECIMAL` keeps its scale, `"12.345"`) |
 | `BOOLEAN` | `boolean` |
-| `DATE`, `TIMESTAMP` and its variants | `string` (`TIMESTAMP WITH TIME ZONE` in the server process's time zone) |
+| `DATE`, `TIMESTAMP` and its variants | `string` (`TIMESTAMP WITH TIME ZONE` in UTC, `2026-01-01 00:00:00+00`) |
 | `INTERVAL` | `{ months, days, micros }`, `micros` a string |
 | `BLOB`, `GEOMETRY` | `string` (bytes outside printable ASCII as `\xNN` escapes) |
 | `LIST`, `ARRAY` (`T[]`, `T[n]`) | array |
@@ -405,40 +444,44 @@ import { getCanvas } from '@/services/canvas-accessor.js';
 /** Fetch an upstream dataset, inline a preview, spill the full result to a canvas table. */
 export const fetchDataset = tool('fetch_dataset', {
   description:
-    'Fetch a dataset and stage it on a DataCanvas. Returns an inline preview plus a ' +
-    'canvas_id + table you can query with dataframe_query for the full result set.',
+    'Fetch a dataset. Returns every row when they fit inline, otherwise a preview plus the canvas_id and table to query with dataframe_query for the full result set.',
   annotations: { readOnlyHint: true },
   input: z.object({
     query: z.string().describe('Upstream search/filter expression'),
     canvas_id: CanvasIdSchema.optional().describe(
-      'Canvas ID from a prior call. Omit to start fresh — the response returns a new one.',
+      'Canvas ID from a prior call, to stage beside its tables. Omit to start fresh — the response returns a new one when it stages rows.',
     ),
   }),
   output: z.object({
-    canvas_id: z.string().describe('Canvas ID — pass to dataframe_query or another fetch call'),
-    table_name: z.string().describe('Canvas table holding the full result (empty when not spilled)'),
+    canvas_id: z.string().optional().describe('Canvas ID — pass to dataframe_query or another fetch call. Absent when nothing was staged'),
+    table_name: z.string().optional().describe('Canvas table holding the full result. Absent when nothing was staged'),
     spilled: z.boolean().describe('True when the result exceeded the preview and was staged'),
     preview: z.array(z.record(z.string(), z.unknown())).describe('Inline rows — the immediate answer'),
     row_count: z.number().describe('Rows staged on the canvas (preview length when not spilled)'),
+    truncated: z.boolean().describe('True when the source holds rows that were neither returned nor staged; narrow the query to reach them'),
   }),
   async handler(input, ctx) {
     const canvas = getCanvas();
     if (!canvas) throw new Error('DataCanvas is not enabled. Set CANVAS_PROVIDER_TYPE=duckdb.');
 
-    const instance = await canvas.acquire(input.canvas_id, ctx);
+    // An id the caller sent is resolved before the fetch, so a bad one fails even when the rows fit.
+    const held = input.canvas_id ? await canvas.acquire(input.canvas_id, ctx) : undefined;
     const result = await spillover({
-      canvas: instance,
+      canvas: held ?? (() => canvas.acquire(undefined, ctx, { signal: ctx.signal })), // minted only on overflow
       source: fetchUpstream(input.query), // any AsyncIterable<Row> | Iterable<Row>
       previewChars: 100_000, // ≈ 25k tokens inline
       signal: ctx.signal,
     });
 
     return {
-      canvas_id: instance.canvasId,
-      table_name: result.spilled ? result.handle.tableName : '',
+      ...(result.spilled && {
+        canvas_id: result.canvas.canvasId,
+        table_name: result.handle.tableName,
+      }),
       spilled: result.spilled,
       preview: result.previewRows,
       row_count: result.spilled ? result.handle.rowCount : result.previewRows.length,
+      truncated: result.truncated ?? false,
     };
   },
 });
@@ -513,7 +556,7 @@ async function purgeTableRecords(ctx: Context): Promise<void> {
 }
 ```
 
-The fetcher stages through `stagingCanvas(ctx)` and writes `df-meta/<table>` after `registerTable`; the dataframe tools go through `liveCanvas(ctx)` and answer "nothing staged" on `undefined` instead of minting an empty canvas. A narrower scope — one canvas per session — passes its own `stateKey` and keys its records under the same scope, so a purge touches only that canvas's records. Several server instances over one storage backend need each tenant routed to one of them ([scope](#canvasacquiresharedctx-options--canvasinstance)).
+The fetcher stages through `stagingCanvas(ctx)`, passed to `spillover()` as `canvas: () => stagingCanvas(ctx)`, and writes `df-meta/<table>` once the table is registered; the dataframe tools go through `liveCanvas(ctx)` and answer "nothing staged" on `undefined` instead of minting an empty canvas. A narrower scope — one canvas per session — passes its own `stateKey` and keys its records under the same scope, so a purge touches only that canvas's records. Several server instances over one storage backend need each tenant routed to one of them ([scope](#canvasacquiresharedctx-options--canvasinstance)).
 
 ### When the simple shape is enough
 
@@ -582,7 +625,7 @@ A handler produces a tabular result that's too big to inline: a paginated REST c
 import { spillover } from '@cyanheads/mcp-ts-core/canvas';
 
 const result = await spillover({
-  canvas: instance,
+  canvas: () => canvas.acquire(undefined, ctx, { signal: ctx.signal }), // or an acquired instance
   source: fetchAllPages(),         // any AsyncIterable<Row> or Iterable<Row>
   previewChars: 100_000,           // ≈ 25k tokens of inline rows
   caps: { maxRows: 50_000 },       // hard upper bound on registered rows
@@ -592,14 +635,27 @@ const result = await spillover({
 
 if (result.spilled) {
   // result.previewRows  → inline these in the response
-  // result.handle.tableName → surface so the agent can SQL the full set
+  // result.canvas.canvasId, result.handle.tableName → surface so the agent can SQL the full set
   // result.truncated    → true if caps.maxRows was hit before the source exhausted
+} else if (result.truncated) {
+  // result.previewRows  → only the rows that fit: the canvas cap refused the factory, so say that rows are missing
 } else {
   // result.previewRows  → entire source fit; no canvas table was created
 }
 ```
 
-The discriminated union narrows on `result.spilled` — no runtime checks needed.
+The union narrows on `result.spilled`, then on `result.truncated`. `spilled: false` alone does not mean the whole source is here once `canvas` is a factory; `truncated` says so.
+
+### Factory or instance
+
+| `canvas` | Acquired | At the canvas cap |
+|:--|:--|:--|
+| A factory, `() => Promise<CanvasInstance>` | At most once, when the overflow sentinel arrives | `spillover()` returns `{ spilled: false, truncated: true, previewRows }` |
+| An instance | By you, before the call | Your `acquire()` throws `canvas_capacity_exhausted` |
+
+Pass a factory. Acquiring first leaves a canvas behind on every call that stages nothing (rows that fit, no matches, an upstream error), and each holds a cap slot until it expires. Acquire first when the caller sent a `canvas_id`, since a factory would leave a bad one unnoticed whenever the rows fit, or when the tool is no use without the table and a refusal should fail it.
+
+Any other rejection of the factory reaches you unchanged, with the source closed. The canvas stays yours: a spill that fails after the factory ran leaves it open. Drop it with `canvas.drop(canvasId, ctx)` when the factory minted it for this call alone; `isNew` does not prove that, since it is also `true` on a canvas `acquireShared()` has just stored for other calls to use.
 
 ### Sizing the preview
 
@@ -617,7 +673,7 @@ Heuristic: ~4 chars per token for typical JSON. Refine empirically per tool if t
 
 1. **Drain.** Pull rows, accumulating `JSON.stringify(row).length` per row, until the running total would exceed `previewChars` (the row that crosses the budget is the **overflow sentinel**) or the source exhausts.
 2. **Source fit.** Drain finished under budget — return `{ spilled: false, previewRows }`. No canvas call was made.
-3. **Source overflows.** The sentinel proves there are more rows than fit. Build a merged iterable of *(buffered preview rows + sentinel + remaining iterator)*, hand it to `canvas.registerTable`, return `{ spilled: true, previewRows, handle, truncated }`.
+3. **Source overflows.** The sentinel proves there are more rows than fit. Call the factory if `canvas` is one, build a merged iterable of *(buffered preview rows + sentinel + remaining iterator)*, hand it to the canvas's `registerTable`, return `{ spilled: true, canvas, previewRows, handle, truncated }`.
 
 The merged iterable streams — the helper does not double-buffer the full source.
 
@@ -625,14 +681,14 @@ The merged iterable streams — the helper does not double-buffer the full sourc
 
 | Source | Schema | Behavior |
 |:-------|:-------|:---------|
-| Sync or async | Caller-supplied | Forwarded to `registerTable` as-is |
-| Sync or async | Omitted | Helper infers via `inferSchemaFromRows` over preview buffer + sentinel |
+| Sync or async | Caller-supplied | Forwarded to `registerTable`, which enforces it |
+| Sync or async | Omitted | The keys of the preview rows and the sentinel become the columns; `registerTable` infers their types from every row staged |
 
-Pass `schema` explicitly whenever a column's type can't be read off the first rows — a fractional column whose leading values are all `0` or `null` sniffs as `BIGINT` (or `VARCHAR`), and the appender then truncates or stringifies every later value without an error. The sniff window is only as large as the preview budget, so shrinking `previewChars` widens the exposure; the same applies to `registerTable` called without a schema. Derive the schema from the row type once and pass it to both calls.
+Without a schema, the types follow the whole source, not the preview: a column of zeros in the preview whose tail holds `2.5` stages as `DOUBLE`, and one whose tail holds `'n/a'` as `VARCHAR`. Pass `schema` when a column must keep one type whatever arrives (SQL written against it, a `TIMESTAMP` or `DATE` column, `NOT NULL`), and convert what doesn't fit first: a value the type has no reading for fails the spill with `invalid_value_for_type`.
 
 ### Cancellation and partial state
 
-`signal.abort()` throws on the next iteration of the preview drain or the spill drain. A partial drain is never registered: `registerTable` rolls an abort or failure back, so the canvas is left as it was, a table of the same name included. Every early exit — the `maxRows` cap, an abort, a failed registration — closes the source, so a generator's `finally` (closing a paginated stream, releasing a cursor) runs; a source that ran out or threw is not closed again.
+`signal.abort()` throws on the next iteration of the preview drain or the spill drain. A partial drain is never registered: `registerTable` rolls an abort or failure back, so the canvas is left as it was, a table of the same name included. A call that fails or is cancelled before the overflow never calls a `canvas` factory. Every early exit — the `maxRows` cap, a refused factory, an abort, a failed registration — closes the source, so a generator's `finally` (closing a paginated stream, releasing a cursor) runs; a source that ran out or threw is not closed again.
 
 ### When *not* to use spillover
 
@@ -656,7 +712,7 @@ Pass `schema` explicitly whenever a column's type can't be read off the first ro
 - **In-memory only.** Server restart drops all canvases. For public-data servers, restart is rare and re-fetching upstream data is cheap. Disk persistence is a v2 concern.
 - **Single process.** Tokens issued by one process are not portable to another. Multi-process distributed canvases are out of scope.
 - **Read-only relative to upstream.** Canvas mutations (register, drop, clear, query+registerAs) all stay behind typed methods. Arbitrary SQL cannot mutate.
-- **No OTel in v1.** Canvas operations are not instrumented at the framework level. Add manually via `ctx.log` if needed.
+- **No spans for operations.** Metrics cover how many canvases are open, their memory, and their lifecycle, not each query or registration. The tool call's own span times those. Add `withSpan` or `ctx.log` where one call runs several.
 
 ---
 
@@ -678,7 +734,8 @@ Pass `schema` explicitly whenever a column's type can't be read off the first ro
 - [ ] Canvas accessor module created (`src/services/canvas-accessor.ts` or equivalent)
 - [ ] Accessor wired in `setup()` callback via `setCanvas(core.canvas)`
 - [ ] Handler guards for canvas availability (`if (!canvas) throw ...`)
-- [ ] `canvas_id` accepted as optional input, returned in output
+- [ ] `canvas_id` accepted as optional input, returned in output whenever rows are staged
+- [ ] `spillover()` gets a factory, not an instance acquired for every call, unless the caller sent a `canvas_id`; its `truncated` reaches the output
 - [ ] A `dataframe_query` tool is registered in this server whenever any tool emits a `canvas_id` — a token with no query tool is dead output. Register `dataframe_describe` too (lets the agent discover staged table/column names), and `dataframe_drop` behind its opt-in env flag — wrapped in `disabledTool()` while the flag is off
 - [ ] Canvas earns its keep: the staged data is analytical (an agent would SQL it), not a discovery/search surface of categorical metadata
 - [ ] SQL queries are read-only (enforced by the five-layer gate, but don't attempt writes)
