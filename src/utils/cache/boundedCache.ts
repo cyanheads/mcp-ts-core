@@ -90,8 +90,11 @@ interface Load<V> {
 export class BoundedCache<V extends NonNullable<unknown> | null> {
   readonly name: string;
   readonly #entries = new Map<string, Entry<V>>();
-  /** The load whose result may be stored under each key, and which later callers join. */
-  readonly #loads = new Map<string, Load<V>>();
+  /**
+   * The loads running for each key whose result may still be stored: one, which later callers join,
+   * or on Workers one for each caller that missed. A write to the key takes them all out.
+   */
+  readonly #loads = new Map<string, Set<Load<V>>>();
   readonly #maxBytes: number;
   readonly #maxEntries: number;
   readonly #maxEntryBytes: number;
@@ -112,7 +115,8 @@ export class BoundedCache<V extends NonNullable<unknown> | null> {
   constructor(options: BoundedCacheOptions<V>) {
     const { maxBytes, maxEntries, maxEntryBytes = maxBytes, name, sizeOf, ttlMs } = options;
     for (const [option, limit] of Object.entries({ maxBytes, maxEntries, maxEntryBytes })) {
-      if (limit === undefined || (Number.isSafeInteger(limit) && limit > 0)) continue;
+      if (option === 'maxEntries' && limit === undefined) continue;
+      if (Number.isSafeInteger(limit) && Number(limit) > 0) continue;
       throw configurationError(
         `BoundedCache "${name}": ${option} must be a positive safe integer, got ${limit}.`,
       );
@@ -248,7 +252,7 @@ export class BoundedCache<V extends NonNullable<unknown> | null> {
     signal?.throwIfAborted();
     const held = this.get(key);
     if (held !== undefined) return held;
-    const running = runtimeCaps.isWorkerLike ? undefined : this.#loads.get(key);
+    const [running] = runtimeCaps.isWorkerLike ? [] : (this.#loads.get(key) ?? []);
     return await this.#wait(running ?? this.#start(key, load), signal);
   }
 
@@ -262,13 +266,14 @@ export class BoundedCache<V extends NonNullable<unknown> | null> {
   }
 
   #start(key: string, load: (signal: AbortSignal) => Promise<V>): Load<V> {
-    const controller = new AbortController();
+    const { promise, resolve } = Promise.withResolvers<V>();
     const started: Load<V> = {
-      controller,
+      controller: new AbortController(),
       key,
-      outcome: Promise.try(load, controller.signal).then(
+      outcome: promise.then(
         (value) => {
-          if (this.#loads.get(key) === started) this.set(key, value);
+          // Of a key's loads the first to finish is stored, since `set` takes the others out.
+          if (this.#loads.get(key)?.has(started)) this.set(key, value);
           return value;
         },
         (error: unknown) => {
@@ -278,7 +283,11 @@ export class BoundedCache<V extends NonNullable<unknown> | null> {
       ),
       waiters: 0,
     };
-    this.#loads.set(key, started);
+    // Listed before `load` runs, which can write the key before it first waits.
+    const running = this.#loads.get(key);
+    if (running) running.add(started);
+    else this.#loads.set(key, new Set([started]));
+    resolve(Promise.try(load, started.controller.signal));
     return started;
   }
 
@@ -301,9 +310,10 @@ export class BoundedCache<V extends NonNullable<unknown> | null> {
     }
   }
 
-  /** Keeps `load` from storing its result or being joined, unless a newer one has its key. */
+  /** Keeps `load` from storing its result or being joined, and leaves its key's other loads. */
   #forget(load: Load<V>): void {
-    if (this.#loads.get(load.key) === load) this.#loads.delete(load.key);
+    const running = this.#loads.get(load.key);
+    if (running?.delete(load) && running.size === 0) this.#loads.delete(load.key);
   }
 
   #fits(bytes: number): boolean {

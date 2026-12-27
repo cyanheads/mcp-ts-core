@@ -19,11 +19,17 @@ const stringBytes = (text: string): number => 16 + 2 * text.length;
 const boxedNumberBytes = (value: unknown): number =>
   typeof value === 'number' && (value | 0) !== value ? 16 : 0;
 
+/** Whether `value` is an `ArrayBuffer` or a `SharedArrayBuffer`, which not every runtime has. */
+const isBuffer = (value: object): value is ArrayBufferLike =>
+  value instanceof ArrayBuffer ||
+  (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer);
+
 /**
  * About how many bytes `value` holds. A string costs 16 plus 2 a character; an object, array, `Map`
  * or `Set` 32; each field or element 8, and 16 more for a field holding a number that is no 32-bit
- * integer; each `Map` entry 48 and `Set` entry 32; a buffer or typed array the length of its whole
- * `ArrayBuffer`. Each object counts once however often it is reached, so a cyclic value ends.
+ * integer; each `Map` entry 48 and `Set` entry 32; a buffer, shared or not, its length, and a typed
+ * array that of the whole buffer under it. Each object counts once however often it is reached, so a
+ * cyclic value ends.
  *
  * Not seen: the document a short string was cut from, a class's private fields, closures, and the
  * body of a stream or `Response`.
@@ -46,7 +52,7 @@ export function estimateHeapBytes(value: unknown, limitBytes: number): number {
     // Each collection is charged before it is walked, so one past the limit costs no walk.
     if (ArrayBuffer.isView(next)) {
       pending.push(next.buffer);
-    } else if (next instanceof ArrayBuffer) {
+    } else if (isBuffer(next)) {
       bytes += next.byteLength;
     } else if (next instanceof Map) {
       bytes += 48 * next.size;

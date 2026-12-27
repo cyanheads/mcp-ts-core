@@ -198,6 +198,8 @@ describe('limits', () => {
     ['maxBytes', 1.5],
     ['maxBytes', Number.POSITIVE_INFINITY],
     ['maxBytes', '64'],
+    ['maxBytes', undefined],
+    ['maxBytes', null],
     ['maxEntries', Number.NaN],
     ['maxEntries', 0],
     ['maxEntryBytes', Number.NaN],
@@ -428,6 +430,23 @@ describe('shared loads', () => {
       calls[1]?.resolve('second load');
       await expect(after).resolves.toBe(later);
       expect([calls.length, cache.get('k')]).toEqual([loads, later]);
+    },
+  );
+
+  it.each([
+    ['set', (cache: BoundedCache<string>) => cache.set('k', 'written'), 'written'],
+    ['delete', (cache: BoundedCache<string>) => cache.delete('k'), undefined],
+    ['clear', (cache: BoundedCache<string>) => cache.clear(), undefined],
+  ] as const)(
+    '%s() called by the loader itself, before it first waits, keeps its result out of the cache',
+    async (_method, change, held) => {
+      const cache = createCache<string>();
+      const load = async () => {
+        change(cache);
+        return 'loaded';
+      };
+      await expect(cache.getOrLoad('k', load)).resolves.toBe('loaded');
+      expect(cache.get('k')).toBe(held);
     },
   );
 

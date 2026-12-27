@@ -47,17 +47,45 @@ describe('BoundedCache under workerd', () => {
     };
   }
 
-  it('runs a load for each concurrent miss, and still stores a value', async () => {
+  it('runs a load for each concurrent miss, and stores the first value to arrive', async () => {
     const { cache, calls, first, load, second } = await twoMisses();
     expect(calls).toHaveLength(2);
 
-    calls[0]?.resolve('first');
-    await expect(first).resolves.toBe('first');
     calls[1]?.resolve('second');
     await expect(second).resolves.toBe('second');
     await expect(cache.getOrLoad('k', load)).resolves.toBe('second');
+    calls[0]?.resolve('first');
+    await expect(first).resolves.toBe('first');
+    expect(cache.get('k')).toBe('second');
     expect(calls).toHaveLength(2);
   });
+
+  it('keeps the value of one load when the one started after it fails', async () => {
+    const { cache, calls, first, second } = await twoMisses();
+    calls[0]?.resolve('first');
+    await expect(first).resolves.toBe('first');
+    expect(cache.get('k')).toBe('first');
+
+    calls[1]?.reject(new Error('down'));
+    await expect(second).rejects.toThrow('down');
+    expect(cache.get('k')).toBe('first');
+  });
+
+  it.each([
+    ['set', (cache: BoundedCacheClass<string>) => cache.set('k', 'written'), 'written'],
+    ['delete', (cache: BoundedCacheClass<string>) => cache.delete('k'), undefined],
+    ['clear', (cache: BoundedCacheClass<string>) => cache.clear(), undefined],
+  ] as const)(
+    '%s() keeps every load running for the key from storing its value',
+    async (_method, change, held) => {
+      const { cache, calls, first, second } = await twoMisses();
+      change(cache);
+      calls[0]?.resolve('first');
+      calls[1]?.resolve('second');
+      await expect(Promise.all([first, second])).resolves.toEqual(['first', 'second']);
+      expect(cache.get('k')).toBe(held);
+    },
+  );
 
   it('aborts only the load of the caller that leaves', async () => {
     const caller = new AbortController();

@@ -34,6 +34,8 @@ describe('estimateHeapBytes', () => {
       new Uint8Array(MIB).subarray(0, 8),
       MIB + 64,
     ],
+    ['a SharedArrayBuffer', new SharedArrayBuffer(1000), 1032],
+    ['a 1 MiB view of a SharedArrayBuffer', new Uint8Array(new SharedArrayBuffer(MIB)), MIB + 64],
   ])('counts %s', (_label, value, bytes) => {
     expect(estimate(value)).toBe(bytes);
   });
