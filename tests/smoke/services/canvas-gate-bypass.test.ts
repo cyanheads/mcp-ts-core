@@ -1538,6 +1538,11 @@ describe('canvas · SQL gate refuses reads only the engine or the plan walk can 
       "SELECT * FROM histogram('main.duckdb_tables', table_name)",
       'duckdb_tables',
     ],
+    [
+      'histogram over pg_am written with quotes inside the name',
+      `SELECT * FROM histogram('pg"_am"', amname)`,
+      'pg_am',
+    ],
   ])('refuses %s under denySystemCatalogs (#958)', async (_label, sql, catalog) => {
     const err = await refusalOf(() => instance.query(sql, { denySystemCatalogs: true }));
     expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
@@ -1658,24 +1663,29 @@ describe('canvas · the string source of histogram() and histogram_values() (#95
   });
 
   it.each(MACROS)('%s() refuses every other qualified source string', async (macro) => {
-    for (const source of ['memory.main.t', 'memory.t', 'MAIN.t', 'temp.csv', 'main.a.csv']) {
+    for (const [source, name] of [
+      ['memory.main.t', 'memory.main.t'],
+      ['memory.t', 'memory.t'],
+      ['MAIN.t', 'MAIN.t'],
+      ['temp.csv', 'temp.csv'],
+      ['main.a.csv', 'main.a.csv'],
+      ['main."a.csv"', 'main.a.csv'],
+    ]) {
       const err = await refusalOf(() => instance.query(`SELECT * FROM ${macro}('${source}', x)`));
       expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
       expect(err.data?.reason).toBe('sql_read_only');
-      expect(err.message).toBe(
-        `Canvas SQL rejected: "${source}" names a file, not a staged table.`,
-      );
+      expect(err.message).toBe(`Canvas SQL rejected: "${name}" names a file, not a staged table.`);
     }
   });
 
-  // The gate reads 'main.<name>' as a staged table because the engine never
-  // resolves that source to a file; 'temp.<name>' shows the same lookup can.
-  it('DuckDB never reads a main-qualified source as a file', async () => {
+  // The engine drops a `main` qualifier and looks up the bare table name, so
+  // the gate reads 'main.<name>' as a staged table unless <name> is a file's.
+  it('DuckDB reads a main-qualified source as a file only when its table name is one', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'canvas-gate-main-'));
     const plain = await DuckDBInstance.create(':memory:');
     const connection = await plain.connect();
     try {
-      for (const name of ['main.csv', 'temp.csv']) {
+      for (const name of ['main.csv', 'temp.csv', 'a.csv']) {
         await writeFile(join(dir, name), `label,n\n${MARKER},1\n`);
       }
       await connection.run(`SET file_search_path = '${dir}'`);
@@ -1687,7 +1697,11 @@ describe('canvas · the string source of histogram() and histogram_values() (#95
             'Table with name csv does not exist',
           );
         }
-        expect((await read('temp.csv')).currentRowCount, macro).toBeGreaterThan(0);
+        for (const source of ['temp.csv', 'main."a.csv"']) {
+          expect((await read(source)).currentRowCount, `${macro} over ${source}`).toBeGreaterThan(
+            0,
+          );
+        }
       }
     } finally {
       connection.closeSync();

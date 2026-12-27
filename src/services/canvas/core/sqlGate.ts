@@ -834,13 +834,17 @@ function macroSourceArg(call: CallArguments): unknown {
 
 /**
  * A string `source` naming a table in the `main` schema, either part quoted or
- * not: the table is group 1 unquoted, group 2 quoted with `""` for a quote.
- * The match is exact because `main.<name>` is the one qualified form DuckDB
- * (v1.5.6 and v2.0.1) never falls back to reading as a file: under any other
- * built-in schema or catalog it reads `<qualifier>.<name>` from disk when the
- * table is missing, and v1.5.6 does so for `MAIN.<name>` too.
+ * not: the table is group 1 unquoted, group 2 quoted. DuckDB (v1.5.6 and
+ * v2.0.1) drops a `main` qualifier and looks up the bare table name, so
+ * `main.csv` never reaches a file, while `main."a.csv"` reads `a.csv` when the
+ * table is missing and is refused for the dot in its table name.
+ *
+ * The match is exact: under any other built-in schema or catalog DuckDB reads
+ * `<qualifier>.<name>` from disk when the table is missing, and v1.5.6, which
+ * drops only a lowercase `main`, does so for `MAIN.<name>` too. A quote inside
+ * the table name is left unmatched, since no canvas name holds one.
  */
-const MAIN_QUALIFIED_SOURCE = /^(?:main|"main")\.(?:([^".]+)|"((?:[^"]|"")+)")$/;
+const MAIN_QUALIFIED_SOURCE = /^(?:main|"main")\.(?:([^".]+)|"([^"]+)")$/;
 
 /**
  * The static table/file reference named by a {@link TABLE_SOURCE_MACROS}
@@ -855,8 +859,8 @@ const MAIN_QUALIFIED_SOURCE = /^(?:main|"main")\.(?:([^".]+)|"((?:[^"]|"")+)")$/
 function macroSourceParts(expr: unknown): { qualifiers: string[]; table: string } | undefined {
   const literal = constantString(expr);
   if (literal !== undefined) {
-    const [, bare, quoted] = MAIN_QUALIFIED_SOURCE.exec(literal) ?? [];
-    const table = bare ?? quoted?.replaceAll('""', '"');
+    const main = MAIN_QUALIFIED_SOURCE.exec(literal);
+    const table = main?.[1] ?? main?.[2];
     return table === undefined
       ? { qualifiers: [], table: literal }
       : { qualifiers: ['main'], table };
@@ -992,6 +996,9 @@ export function findFileReference(parseTree: unknown, skip?: string): string | u
  * `histogram('duckdb_tables', table_name) WHERE false`). Layer 0 strips string
  * literals before scanning, so a string-literal `source` passes layer 0 and
  * reaches `query_table()` inside the macro.
+ *
+ * The name is compared without its quotes: `query_table()` parses it again, and
+ * DuckDB versions differ on a quote inside a name.
  */
 export function assertNoMacroSystemCatalogs(parseTree: unknown): void {
   if (parseTree === null || typeof parseTree !== 'object') return;
@@ -999,7 +1006,7 @@ export function assertNoMacroSystemCatalogs(parseTree: unknown): void {
   if (macro !== undefined) {
     const parts = macroSourceParts(macroSourceArg(macro.call));
     if (parts !== undefined) {
-      assertNoSystemCatalogs([...parts.qualifiers, parts.table].join('.'));
+      assertNoSystemCatalogs([...parts.qualifiers, parts.table].join('.').replaceAll('"', ''));
     }
   }
   for (const value of Object.values(parseTree)) {

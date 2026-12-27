@@ -1079,18 +1079,13 @@ describe('sqlGate · findFileReference', () => {
     expect(findFileReference(tree, 'b')).toBe('a.b');
   });
 
-  it.each([
-    'main.t',
-    'main."t"',
-    '"main".t',
-    '"main"."t"',
-    'main."staged rows"',
-    'main."say ""hi"""',
-    'main.csv',
-  ])('reads the macro source string %j as a table in the main schema', (source) => {
-    const from = macroFrom('histogram', constant(source), columnRef('x'));
-    expect(findFileReference(parseTree(selectNode([], from)))).toBeUndefined();
-  });
+  it.each(['main.t', 'main."t"', '"main".t', '"main"."t"', 'main."staged rows"', 'main.csv'])(
+    'reads the macro source string %j as a table in the main schema',
+    (source) => {
+      const from = macroFrom('histogram', constant(source), columnRef('x'));
+      expect(findFileReference(parseTree(selectNode([], from)))).toBeUndefined();
+    },
+  );
 
   it.each([
     'MAIN.t',
@@ -1100,6 +1095,7 @@ describe('sqlGate · findFileReference', () => {
     'main.a.csv',
     'main/t',
     '"main.t"',
+    'main."say ""hi"""',
     'main.',
   ])('finds the macro source string %j as a file', (source) => {
     const from = macroFrom('histogram_values', constant(source), columnRef('x'));
@@ -1140,6 +1136,16 @@ describe('sqlGate · assertNoMacroSystemCatalogs', () => {
       'histogram over a main-qualified metadata view',
       macroFrom('histogram', constant('main."duckdb_tables"'), columnRef('table_name')),
       'duckdb_tables',
+    ],
+    [
+      'a metadata view name with quotes inside a string source',
+      macroFrom('histogram', constant('"pg""_am"'), columnRef('amname')),
+      'pg_am',
+    ],
+    [
+      'a metadata view name with quotes inside an identifier source',
+      macroFrom('histogram_values', columnRef('pg"_am"'), columnRef('amname')),
+      'pg_am',
     ],
   ])('rejects %s as system_catalog_access', (_label, from, catalog) => {
     const err = gateRejection(() => assertNoMacroSystemCatalogs(parseTree(selectNode([], from))));
