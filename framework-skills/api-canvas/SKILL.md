@@ -225,12 +225,12 @@ SQL that does arithmetic on a column that became `VARCHAR` fails as `invalid_sql
 | `DOUBLE` | numbers, bigints, and numeric strings (nearest double); `NaN` and infinities, as numbers or strings; booleans as `1`/`0` | blank or non-numeric strings, finite values that overflow (`'1e400'`), arrays, plain objects |
 | `INTEGER`, `BIGINT` | whole values in range: numbers, bigints, strings (`'+42'`, `'007'`, `'1.0'`, `'1e3'`, `'0x10'`), booleans as `1`/`0` | fractions, out-of-range values, blank or non-numeric strings, arrays, plain objects |
 | `VARCHAR` | anything as text; an array or plain object as JSON, a `Date` as ISO 8601 | an object JSON can't hold (a cycle) |
-| `JSON` | a string as JSON text, unchanged; any other value as JSON, a bigint as its digits | a cycle, a function, a symbol |
+| `JSON` | a string of JSON text, unchanged; any other value as JSON, a bigint as its digits | text DuckDB can't read as JSON (`''`, `'plain text'`), found once every row is in; a cycle, a function, a symbol |
 | `TIMESTAMP` | `Date`, epoch milliseconds as a number, epoch microseconds as a bigint, date strings | anything else |
 | `DATE` | `Date`, epoch milliseconds as a number, date strings | anything else |
 | `BLOB` | `Uint8Array`, `Buffer`, `ArrayBuffer`, any other view | anything else |
 
-`null` and `undefined` stage as NULL in every type. In a numeric column an object converts by its primitive form, a `Date` as its epoch milliseconds. Map an upstream's blanks and markers (`''`, `'N/A'`) to `null` before declaring a numeric column, or omit `schema` and let the column widen. `inferSchemaFromRows` over every row being registered gives the types a registration without a schema ends at, except that a column mixing numbers with numbers sent as text is always `VARCHAR`; over a sample, it declares types a later row may be refused for.
+`null` and `undefined` stage as NULL in every type. In a numeric column an object converts by its primitive form, a `Date` as its epoch milliseconds. Map an upstream's blanks and markers (`''`, `'N/A'`) to `null` before declaring a numeric or `JSON` column, or omit `schema` and let the column widen. `inferSchemaFromRows` over every row being registered gives the types a registration without a schema ends at, except that a column mixing numbers with numbers sent as text is always `VARCHAR`; over a sample, it declares types a later row may be refused for.
 
 **Timestamps are UTC.** Every canvas runs with DuckDB's `TimeZone` set to `UTC` whatever the host's zone, so a `TIMESTAMP` column of UTC instants compares with `now()` correctly and `CAST(… AS TIMESTAMPTZ)` shifts nothing. A date-time string with no zone (`2026-01-02T03:04:05`, or with a space) is read as UTC; one that names its zone stores that instant. The first canvas also sets `@duckdb/node-api`'s process-wide `DuckDBTimestampTZValue.timezoneOffsetInMinutes` to `0`, so a server's own calls to that package get UTC text too.
 
@@ -369,7 +369,7 @@ Each entry's `columns` are `DescribedColumn`s: `ColumnSchema` plus `engineType`,
 
 `registerTable`, `query`, `export`, `describe`, `registerView`, and `importFrom` accept `options.signal: AbortSignal`. `query`, `export`, `describe`, and `importFrom` run their engine work on a fresh DuckDB connection per call, so `connection.interrupt()` cancels exactly that call without disturbing other ops on the same canvas.
 
-An abort at any point before one of those calls settles rejects it with `Timeout` (`data.reason: 'cancelled'`), never with rows: already aborted at the call, landing during the read-only gate, or arriving before the engine has begun a statement (DuckDB discards an interrupt it receives then, so the provider re-issues it once the statement starts). A cancelled `registerAs` leaves no table behind, and a cancelled `importFrom` no target table. A path export's commit point is the rename that publishes it: an abort before the rename leaves the target as it found it, and one after it is not honored. `registerView` rejects the same way up to its view DDL, which is catalog-only and commits once begun. `registerTable` checks the signal between rows and rethrows the signal's own reason (an `AbortError` by default) unchanged.
+An abort at any point before one of those calls settles rejects it with `Timeout` (`data.reason: 'cancelled'`), never with rows: already aborted at the call, landing during the read-only gate, or arriving before the engine has begun a statement (DuckDB discards an interrupt it receives then, so the provider re-issues it once the statement starts). A cancelled `registerAs` leaves no table behind, and a cancelled `importFrom` no target table. A path export's commit point is the rename that publishes it: an abort before the rename leaves the target as it found it, and one after it is not honored. `registerView` rejects the same way up to its view DDL, which is catalog-only and commits once begun. `registerTable` checks the signal between rows and once more before it commits, and rethrows the signal's own reason (an `AbortError` by default) unchanged.
 
 ---
 
@@ -644,7 +644,7 @@ if (result.spilled) {
 }
 ```
 
-The union narrows on `result.spilled`, then on `result.truncated`. `spilled: false` alone does not mean the whole source is here once `canvas` is a factory; `truncated` says so.
+The union narrows on `result.spilled`, then on `result.truncated`. `spilled: false` alone does not mean the whole source is here once `canvas` is a factory; `truncated` says so. Read `result.canvas` by name: it is not enumerable, so the result's JSON and `{ ...result }` leave it out.
 
 ### Factory or instance
 
@@ -682,13 +682,13 @@ The merged iterable streams — the helper does not double-buffer the full sourc
 | Source | Schema | Behavior |
 |:-------|:-------|:---------|
 | Sync or async | Caller-supplied | Forwarded to `registerTable`, which enforces it |
-| Sync or async | Omitted | The keys of the preview rows and the sentinel become the columns; `registerTable` infers their types from every row staged |
+| Sync or async | Omitted | The preview rows and the sentinel stand in for the first 100 rows of [`registerTable`](#instanceregistertablename-rows-options), however many they are: their keys become the columns and their values the first types, which every later row can change |
 
-Without a schema, the types follow the whole source, not the preview: a column of zeros in the preview whose tail holds `2.5` stages as `DOUBLE`, and one whose tail holds `'n/a'` as `VARCHAR`. Pass `schema` when a column must keep one type whatever arrives (SQL written against it, a `TIMESTAMP` or `DATE` column, `NOT NULL`), and convert what doesn't fit first: a value the type has no reading for fails the spill with `invalid_value_for_type`.
+Without a schema, the types follow the whole source, not the preview: a column of zeros in the preview whose tail holds `2.5` stages as `DOUBLE`, and one whose tail holds `'n/a'` as `VARCHAR`. A number sent as text (`'7'`) makes a column of numbers `VARCHAR` when the preview or the sentinel holds it, and counts as that number after them. Pass `schema` when a column must keep one type whatever arrives (SQL written against it, a `TIMESTAMP` or `DATE` column, `NOT NULL`), and convert what doesn't fit first: a value the type has no reading for fails the spill with `invalid_value_for_type`.
 
 ### Cancellation and partial state
 
-`signal.abort()` throws on the next iteration of the preview drain or the spill drain. A partial drain is never registered: `registerTable` rolls an abort or failure back, so the canvas is left as it was, a table of the same name included. A call that fails or is cancelled before the overflow never calls a `canvas` factory. Every early exit — the `maxRows` cap, a refused factory, an abort, a failed registration — closes the source, so a generator's `finally` (closing a paginated stream, releasing a cursor) runs; a source that ran out or threw is not closed again.
+`signal.abort()` throws as the next row of the preview drain or the spill drain arrives, or as the source ends, so a source that stops early on the same signal is never taken for a whole one. A partial drain is never registered: `registerTable` rolls an abort or failure back, so the canvas is left as it was, a table of the same name included. A call that fails or is cancelled before the overflow never calls a `canvas` factory. Every early exit — the `maxRows` cap, a refused factory, an abort, a failed registration — closes the source, so a generator's `finally` (closing a paginated stream, releasing a cursor) runs; a source that ran out or threw is not closed again.
 
 ### When *not* to use spillover
 

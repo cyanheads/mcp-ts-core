@@ -2992,14 +2992,18 @@ describe('canvas · column values (#660)', () => {
       JSON: [
         [{ a: 1 }, '{"a":1}'],
         [[1, 2], '[1,2]'],
-        ['{"b" : 1}', '{"b" : 1}'],
-        ['plain text', 'plain text'],
+        // Text stays as it is, the forms DuckDB reads and `JSON.parse` does not included.
+        ...[
+          ...['{"b" : 1}', ' [1]\n', '"text"', 'null', '{"n":123456789012345678901234567890}'],
+          ...['NaN', '-Infinity', 'inf', '{"a":NaN}', '[1,]', '{"a":1,}'],
+        ].map((text) => [text, text] as const),
         [42, '42'],
         [true, 'true'],
         [1n, '1'],
         [{ a: [9_007_199_254_740_993n] }, '{"a":[9007199254740993]}'],
         [DATE, '"2026-01-02T03:04:05.678Z"'],
         [{ a: undefined, b: 1 }, '{"b":1}'],
+        [{ a: '\ud800', b: '😀' }, '{"a":"\ufffd","b":"😀"}'],
       ],
     };
 
@@ -3047,7 +3051,11 @@ describe('canvas · column values (#660)', () => {
         { a: 1 },
       ],
       VARCHAR: [cyclic, [cyclic]],
-      JSON: [cyclic, () => 1, Symbol('x')],
+      JSON: [
+        ...[cyclic, () => 1, Symbol('x')],
+        // Text DuckDB reads no JSON in, a lone surrogate's escape `JSON.parse` takes included.
+        ...['plain text', '', ' ', '{bad', '{} {}', "{'a':1}", 'True', '"\\ud800"'],
+      ],
       TIMESTAMP: ['n/a', '', true, [], new Date(Number.NaN), 1e300, 2n ** 63n],
       DATE: ['n/a', '', true, [], new Date(Number.NaN), 1e300, 1n],
     };
@@ -3124,6 +3132,39 @@ describe('canvas · column values (#660)', () => {
         column: 'b',
         type: 'INTEGER',
       });
+    });
+
+    // DuckDB finds unreadable text in the rows already appended, past the first chunk of them here.
+    it('names the JSON column whose text is no JSON, and leaves the text out of the message', async () => {
+      const rows = Array.from({ length: 3_000 }, (_, i) => ({
+        i,
+        a: '{"k":1}',
+        b: '[2]',
+        c: null,
+      }));
+      const schema = [
+        { name: 'i', type: 'INTEGER' as const },
+        { name: 'a', type: 'JSON' as const },
+        { name: 'b', type: 'JSON' as const },
+        { name: 'c', type: 'JSON' as const },
+      ];
+      await instance.registerTable('documents', rows, { schema });
+      const error = await rejectionOf(
+        instance.registerTable(
+          'documents',
+          rows.map((row) => (row.i === 1_500 ? { ...row, b: `secret ${'x'.repeat(5_000)}` } : row)),
+          { schema },
+        ),
+      );
+      expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(error.data).toEqual({ reason: 'invalid_value_for_type', column: 'b', type: 'JSON' });
+      expect(error.message).toBe(
+        'Cannot append string to JSON column "b". Expected JSON text, or a value that is not a string.',
+      );
+      const { rows: read } = await instance.query(
+        "SELECT count(*) AS n, sum(CAST(a->>'$.k' AS INTEGER)) AS k, any_value(json_type(b)) AS b FROM documents",
+      );
+      expect(read).toEqual([{ n: '3000', k: '3000', b: 'ARRAY' }]);
     });
 
     it('enforces a schema inferSchemaFromRows built from fewer rows than are registered', async () => {
@@ -3350,6 +3391,42 @@ describe('canvas · column values (#660)', () => {
       }
     });
 
+    it.each(SOURCES.slice(1))(
+      'stages each state of one object %s hands over again and again, inside the sample and past it',
+      async (_kind, open) => {
+        const reused: Row = {};
+        const states = [...counting, 10, 11].map((v) => ({ v }));
+        const rows = {
+          *[Symbol.iterator]() {
+            for (const state of states) yield Object.assign(reused, state);
+          },
+        };
+        await instance.registerTable('reused', open(rows as unknown as Row[]));
+        expect(await texts('reused')).toEqual([...countingText, '10', '11']);
+      },
+    );
+
+    // A retype reads each stored value as JSON, which half a surrogate pair is not.
+    it('holds an object with half a surrogate pair, then text', async () => {
+      const rows = [...counting.map(() => ({ v: { a: '\ud800' } })), { v: { a: 1 } }];
+      await instance.registerTable('halves', rows);
+      const { rows: read } = await instance.query(
+        "SELECT DISTINCT json_type(v) AS type, v->>'$.a' AS a FROM halves ORDER BY a",
+      );
+      expect(read).toEqual([
+        { type: 'OBJECT', a: '1' },
+        { type: 'OBJECT', a: '\ufffd' },
+      ]);
+
+      await instance.registerTable('halves', [...rows, { v: 'text' }]);
+      expect(await typesOf('halves')).toEqual(['VARCHAR']);
+      expect(await texts('halves')).toEqual([
+        ...counting.map(() => '{"a":"\ufffd"}'),
+        '{"a":1}',
+        'text',
+      ]);
+    });
+
     it('refuses an empty async source the way it refuses an empty array', async () => {
       async function* none(): AsyncGenerator<Row> {}
       for (const empty of [[], none()]) {
@@ -3373,7 +3450,12 @@ describe('canvas · column values (#660)', () => {
       ['past the sample', 12, false],
       ['after a column was retyped', 12, true],
     ] as const;
-    const FAILURES = ['throws', 'is aborted', 'yields a value nothing holds'] as const;
+    const FAILURES = [
+      'throws',
+      'is aborted',
+      'is aborted as it ends',
+      'yields a value nothing holds',
+    ] as const;
     const CASES = STAGES.flatMap(([stage, whole, widen]) =>
       FAILURES.flatMap((failure) =>
         (['a generator', 'an async generator'] as const).map(
@@ -3393,7 +3475,8 @@ describe('canvas · column values (#660)', () => {
             for (let v = 0; v < whole; v++) yield { v, j: { v } };
             if (widen) yield { v: 2.5, j: null };
             if (failure === 'throws') throw new Error('upstream');
-            if (failure === 'is aborted') controller.abort();
+            if (failure.startsWith('is aborted')) controller.abort();
+            if (failure === 'is aborted as it ends') return;
             yield { v: 3, j: failure === 'is aborted' ? null : cyclic };
             yield { v: 4, j: null };
           } finally {
@@ -3417,6 +3500,7 @@ describe('canvas · column values (#660)', () => {
           {
             throws: { message: 'upstream' },
             'is aborted': { name: 'AbortError' },
+            'is aborted as it ends': { name: 'AbortError' },
             'yields a value nothing holds': {
               data: { reason: 'invalid_value_for_type', column: 'j', type: 'JSON' },
             },
@@ -3427,6 +3511,26 @@ describe('canvas · column values (#660)', () => {
         expect(await texts('kept')).toEqual(['1', '2']);
       },
     );
+
+    it('keeps the previous table when the signal aborts between the last row and the commit', async () => {
+      await instance.registerTable('kept', [{ v: 1 }, { v: 2 }]);
+      const controller = new AbortController();
+      const original = DuckDBAppender.prototype.closeSync;
+      const spy = vi.spyOn(DuckDBAppender.prototype, 'closeSync').mockImplementationOnce(function (
+        this: DuckDBAppender,
+      ) {
+        original.call(this);
+        controller.abort();
+      });
+      try {
+        await expect(
+          instance.registerTable('kept', [{ v: 3 }], { signal: controller.signal }),
+        ).rejects.toMatchObject({ name: 'AbortError' });
+      } finally {
+        spy.mockRestore();
+      }
+      expect(await texts('kept')).toEqual(['1', '2']);
+    });
 
     it('closes a sampled source whose key is no column name', async () => {
       let closed = 0;

@@ -1,14 +1,16 @@
 /**
- * @fileoverview The writer that appends a registration's rows to a table and
- * retypes a column between two of them. It does not know the registration's
- * transaction, which the provider opens, commits, and rolls back around it.
+ * @fileoverview The writer that appends a registration's rows to a table,
+ * retypes a column between two of them, and has the engine check the text its
+ * JSON columns were given. It does not know the registration's transaction, which
+ * the provider opens, commits, and rolls back around it.
  * @module src/services/canvas/providers/duckdb/tableWriter
  */
 
 import type { Row } from '../../core/rowSource.js';
 import { cellOf, type RetypedColumn } from '../../core/schemaSniffer.js';
+import { quoteIdentifier } from '../../core/sqlGate.js';
 import type { ColumnSchema } from '../../types.js';
-import { appendValue, retypeColumnSql } from './columnValues.js';
+import { appendValue, jsonTextRefusal, retypeColumnSql } from './columnValues.js';
 
 type DuckDBModule = typeof import('@duckdb/node-api');
 type DuckDBAppender = InstanceType<DuckDBModule['DuckDBAppender']>;
@@ -67,6 +69,29 @@ export class TableWriter {
   /** Writes the rows still buffered. */
   close(): void {
     this.flush('closeSync');
+  }
+
+  /**
+   * Refuses text in a `JSON` column that DuckDB reads no JSON in, once
+   * {@link close} has written every row. The appender stores any text there, and
+   * a later query's JSON functions need text they can read. The engine is the
+   * judge: it reads forms `JSON.parse` refuses (`NaN`, a trailing comma) and
+   * refuses one it takes, the escape of half a surrogate pair.
+   */
+  async checkJsonText(columns: readonly ColumnSchema[]): Promise<void> {
+    const names = columns.filter(({ type }) => type === 'JSON').map(({ name }) => name);
+    if (names.length === 0) return;
+    const { classify, connection, ref } = this.target;
+    const checks = names.map((name) => `bool_and(json_valid(${quoteIdentifier(name)}))`);
+    let valid: readonly unknown[] | undefined;
+    try {
+      const reader = await connection.runAndReadAll(`SELECT ${checks.join(', ')} FROM ${ref}`);
+      [valid] = reader.getRows();
+    } catch (err) {
+      throw classify(err);
+    }
+    const refused = names.find((_name, i) => valid?.[i] === false);
+    if (refused !== undefined) throw jsonTextRefusal(refused);
   }
 
   /** Releases the appender of a registration that has failed, whose rows are rolled back. */

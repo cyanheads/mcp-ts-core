@@ -34,8 +34,8 @@ import {
 
 import { canvasNotFound } from '../../core/CanvasRegistry.js';
 import type { IDataCanvasProvider } from '../../core/IDataCanvasProvider.js';
-import { type Row, RowSource } from '../../core/rowSource.js';
-import { SchemaInference } from '../../core/schemaSniffer.js';
+import { type Row, RowSource, SampledRows } from '../../core/rowSource.js';
+import { readSample, SchemaInference } from '../../core/schemaSniffer.js';
 import {
   assertNoDeniedFunctions,
   assertNoDeniedParsedFunctions,
@@ -464,7 +464,7 @@ export class DuckdbProvider implements IDataCanvasProvider {
     try {
       const plan = options?.schema
         ? { sample: [], schema: options.schema }
-        : await this.guessSchema(source, options?.signal);
+        : await this.guessSchema(rows, source, options?.signal);
       return await this.stageRows(record, duck, name, source, plan, options?.signal);
     } catch (err) {
       // A source the call stopped reading is closed so its `finally` runs (#661),
@@ -475,18 +475,21 @@ export class DuckdbProvider implements IDataCanvasProvider {
     }
   }
 
-  /** Reads the first `schemaSniffRows` rows of `source`, or all there are, and infers their columns. */
+  /**
+   * Infers the columns from the sample `rows` brings, whose rows `source` still
+   * yields, or else from the first `schemaSniffRows` rows of `source`.
+   */
   private async guessSchema(
+    rows: RegisterRows,
     source: RowSource,
     signal: AbortSignal | undefined,
   ): Promise<StagingPlan> {
-    const sample: Row[] = [];
-    do {
-      const next = await source.next();
-      signal?.throwIfAborted();
-      if (next.done) break;
-      sample.push(next.value);
-    } while (sample.length < this.options.schemaSniffRows);
+    if (rows instanceof SampledRows) {
+      // Following a sampled row again as it is staged changes no type: its values are counted.
+      const inference = new SchemaInference(rows.sample);
+      return { inference, sample: [], schema: inference.schema };
+    }
+    const sample = await readSample(source, this.options.schemaSniffRows, signal);
     const inference = new SchemaInference(sample);
     return { inference, sample, schema: inference.schema };
   }
@@ -567,6 +570,10 @@ export class DuckdbProvider implements IDataCanvasProvider {
           writer.discard();
           throw err;
         }
+        // Only a declared JSON column holds text as the caller sent it: text turns a guessed one to VARCHAR.
+        if (!inference) await writer.checkJsonText(schema);
+        // The last point an abort is honored: one can land as the source ends, past its last row.
+        signal?.throwIfAborted();
         await engine(conn.run('COMMIT'));
         return {
           tableName: name,

@@ -4,14 +4,15 @@
  * tags to native types when needed. A column takes the narrowest type that
  * holds every value seen in it unchanged, `VARCHAR` when no narrower one does.
  * {@link inferSchemaFromRows} reads a whole set of rows; a provider that stages
- * a source as it arrives keeps a {@link SchemaInference} over it, and retypes a
- * column when a later value does not fit.
+ * a source as it arrives takes its first rows with {@link readSample}, keeps a
+ * {@link SchemaInference} over the rest, and retypes a column when a later value
+ * does not fit.
  * @module src/services/canvas/core/schemaSniffer
  */
 
 import { validationError } from '@/types-global/errors.js';
 import type { ColumnSchema, ColumnType } from '../types.js';
-import type { Row } from './rowSource.js';
+import type { Row, RowSource } from './rowSource.js';
 
 /**
  * A row's value in a column, `undefined` where it has none. A name every object
@@ -20,6 +21,42 @@ import type { Row } from './rowSource.js';
  */
 export function cellOf(row: Row, name: string): unknown {
   return name in Object.prototype && !Object.hasOwn(row, name) ? undefined : row[name];
+}
+
+/**
+ * The first `count` rows of `source`, or all it has, each as a record of its
+ * cells under every key of the sample. A row's cells are read before the next
+ * row is asked for, so a source can hand over one object again and again. The
+ * exception is a key a row only answers, as through a getter of its class, when
+ * no row up to it lists that key: it is read once the sample is complete. One the
+ * object itself lists by then was put there for a later row.
+ */
+export async function readSample(
+  source: RowSource,
+  count: number,
+  signal?: AbortSignal,
+): Promise<Row[]> {
+  const names = new Set<string>();
+  const taken: { cells: Row; row: Row }[] = [];
+  do {
+    const next = await source.next();
+    signal?.throwIfAborted();
+    if (next.done) break;
+    const row = next.value;
+    for (const name of Object.keys(row)) names.add(name);
+    // No prototype, so `__proto__` is a key like any other.
+    const cells: Row = Object.create(null);
+    for (const name of names) cells[name] = cellOf(row, name);
+    taken.push({ cells, row });
+  } while (taken.length < count);
+  for (const { cells, row } of taken) {
+    for (const name of names) {
+      if (name in cells) continue;
+      const added = Object.prototype.propertyIsEnumerable.call(row, name);
+      cells[name] = added ? undefined : cellOf(row, name);
+    }
+  }
+  return taken.map(({ cells }) => cells);
 }
 
 /** What a value needs of the column that holds it, one bit per kind so a column can collect them. */

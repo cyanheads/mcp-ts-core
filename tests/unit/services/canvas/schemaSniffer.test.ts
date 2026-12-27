@@ -8,7 +8,12 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { inferSchemaFromRows, SchemaInference } from '@/services/canvas/core/schemaSniffer.js';
+import { type Row, RowSource } from '@/services/canvas/core/rowSource.js';
+import {
+  inferSchemaFromRows,
+  readSample,
+  SchemaInference,
+} from '@/services/canvas/core/schemaSniffer.js';
 
 /** 2^53 + 1, which a DOUBLE rounds to 2^53. */
 const PAST_DOUBLE = 9_007_199_254_740_993n;
@@ -74,6 +79,119 @@ describe('inferSchemaFromRows', () => {
 
   it('throws on empty input', () => {
     expect(() => inferSchemaFromRows([])).toThrow(/empty input/i);
+  });
+});
+
+describe('readSample', () => {
+  /** A row whose `name` its class answers from a field no copy of the row would carry. */
+  class Reading {
+    [column: string]: unknown;
+    #name = '';
+    constructor(id: number) {
+      this.move(id);
+    }
+    move(id: number): this {
+      this.id = id;
+      this.#name = `row-${id}`;
+      return this;
+    }
+    get name() {
+      return this.#name;
+    }
+  }
+
+  it.each(['a generator', 'an async generator'])(
+    'reads each cell before the next row is asked for, from %s that reuses one object',
+    async (kind) => {
+      function* sync(): Generator<Row> {
+        const row: Row = {};
+        for (const v of [1, 2, 3]) {
+          row.v = v;
+          yield row;
+        }
+      }
+      async function* async() {
+        yield* sync();
+      }
+      const source = new RowSource<Row>(kind === 'a generator' ? sync() : async());
+      expect(await readSample(source, 10)).toEqual([{ v: 1 }, { v: 2 }, { v: 3 }]);
+    },
+  );
+
+  it('gives a row no value for a key its object gained after it was read', async () => {
+    function* source(): Generator<Row> {
+      const row: Row = { v: 1 };
+      yield row;
+      yield Object.assign(row, { v: 2, note: 'later' });
+    }
+    expect(await readSample(new RowSource(source()), 10)).toEqual([
+      { v: 1, note: undefined },
+      { v: 2, note: 'later' },
+    ]);
+  });
+
+  it('gives every row each key of the sample, one it answers through a getter included', async () => {
+    const rows: Row[] = [new Reading(1), { id: 2, name: 'row-2', note: 'x' }, new Reading(3)];
+    expect(await readSample(new RowSource(rows), 10)).toEqual([
+      { id: 1, name: 'row-1', note: undefined },
+      { id: 2, name: 'row-2', note: 'x' },
+      { id: 3, name: 'row-3', note: undefined },
+    ]);
+  });
+
+  it('reads a getter of a reused object as each row arrives, once a row has listed its key', async () => {
+    function* source(): Generator<Row> {
+      yield { id: 0, name: 'row-0' };
+      const cursor = new Reading(1);
+      yield cursor;
+      yield cursor.move(2);
+    }
+    expect(await readSample(new RowSource(source()), 10)).toEqual([
+      { id: 0, name: 'row-0' },
+      { id: 1, name: 'row-1' },
+      { id: 2, name: 'row-2' },
+    ]);
+  });
+
+  it('holds a key named like an Object.prototype member only from a row that owns it', async () => {
+    const rows: Row[] = [{ a: 1 }, JSON.parse('{"__proto__":"p","constructor":"c"}')];
+    const sample = await readSample(new RowSource(rows), 10);
+    expect(sample.map((row) => Object.entries(row))).toEqual([
+      [
+        ['a', 1],
+        ['__proto__', undefined],
+        ['constructor', undefined],
+      ],
+      [
+        ['a', undefined],
+        ['__proto__', 'p'],
+        ['constructor', 'c'],
+      ],
+    ]);
+    expect(inferSchemaFromRows(sample).map((column) => column.name)).toEqual([
+      'a',
+      '__proto__',
+      'constructor',
+    ]);
+  });
+
+  it('stops at the count it is given and leaves the rest in the source', async () => {
+    const source = new RowSource([{ v: 1 }, { v: 2 }, { v: 3 }]);
+    expect(await readSample(source, 2)).toEqual([{ v: 1 }, { v: 2 }]);
+    expect(source.next()).toEqual({ done: false, value: { v: 3 } });
+  });
+
+  it('throws when the signal aborts while a row is read, or as the source ends', async () => {
+    for (const last of [true, false]) {
+      const controller = new AbortController();
+      const reason = new Error('cancelled');
+      async function* source(): AsyncGenerator<Row> {
+        yield { v: 1 };
+        controller.abort(reason);
+        if (!last) yield { v: 2 };
+      }
+      await expect(readSample(new RowSource(source()), 10, controller.signal)).rejects.toBe(reason);
+    }
   });
 });
 

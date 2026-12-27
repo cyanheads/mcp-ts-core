@@ -59,6 +59,7 @@ export function appendValue(
       appender.appendBoolean(toBoolean(value, name));
       return;
     case 'JSON':
+      // Whether a string is JSON is the engine's to say, once every row is in.
       appender.appendVarchar(typeof value === 'string' ? value : toJsonText(value, name, type));
       return;
     case 'TIMESTAMP':
@@ -113,6 +114,11 @@ function refusal(value: unknown, column: string, type: ColumnType, expected: str
   );
 }
 
+/** The {@link refusal} of text in a `JSON` column that the engine reads no JSON in. */
+export function jsonTextRefusal(column: string): McpError {
+  return refusal('', column, 'JSON', 'JSON text, or a value that is not a string');
+}
+
 /**
  * The text a VARCHAR column stores: an array or a plain object as JSON, a
  * `Date` as ISO 8601, and anything else as JavaScript writes it, an object with
@@ -131,8 +137,8 @@ export function toVarchar(value: unknown, column: string): string {
 }
 
 /**
- * A value's JSON, a bigint written as its digits. Refuses one JSON has no form
- * for: a cycle, a function, a symbol.
+ * A value's JSON, a bigint written as its digits and half a surrogate pair as
+ * U+FFFD. Refuses one JSON has no form for: a cycle, a function, a symbol.
  *
  * @internal Exported for unit testing.
  */
@@ -144,7 +150,7 @@ export function toJsonText(value: unknown, column: string, type: ColumnType): st
   } catch (err) {
     cause = err;
   }
-  if (text !== undefined) return text;
+  if (text !== undefined) return withoutHalfPairs(text);
   throw validationError(
     `Cannot append ${describeValueType(value)} to ${type} column "${column}". It has no JSON form.`,
     { reason: 'invalid_value_for_type', column, type },
@@ -164,6 +170,19 @@ function stringify(value: unknown): string | undefined {
       typeof held === 'bigint' ? rawJSON(String(held)) : held,
     );
   }
+}
+
+/**
+ * JSON text with half a surrogate pair written as U+FFFD, which is how DuckDB
+ * stores one in a VARCHAR column. `JSON.stringify` writes a whole pair as itself
+ * and half of one as an escape (`\ud800`), and DuckDB reads no JSON that holds it.
+ */
+function withoutHalfPairs(json: string): string {
+  if (!json.includes('\\ud')) return json;
+  // One escape at a time, so a backslash's own escape before the letters `ud800` stays.
+  return json.replace(/\\(?:(ud[89a-f][\da-f]{2})|.)/g, (escaped, half?: string) =>
+    half === undefined ? escaped : '\ufffd',
+  );
 }
 
 /**
@@ -279,15 +298,18 @@ export function toBoolean(value: unknown, column: string): boolean {
 
 const MS_PER_DAY = 86_400_000;
 
-/** An ISO 8601 date-time that names no zone, its date and time split by `T` or a space. */
-const ZONELESS_DATE_TIME = /^(?:\d{4}|[+-]\d{6})-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/;
+/** An ISO 8601 date-time that names no zone: a `T` of either case, or whitespace, before its time. */
+const ZONELESS_DATE_TIME =
+  /^(?:\d{4}|[+-]\d{6})-\d{2}-\d{2}(?:T|\s+)\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/i;
 
 /**
  * `Date.parse`, which reads a date-time with no zone in the host's own, here
- * reading it as UTC like a date with no time.
+ * reading it as UTC like a date with no time. Whitespace around the text is
+ * dropped first: with it, `Date.parse` reads a date alone in the host's zone too.
  */
 function parseDateMs(text: string): number {
-  return Date.parse(ZONELESS_DATE_TIME.test(text) ? `${text}Z` : text);
+  const trimmed = text.trim();
+  return Date.parse(ZONELESS_DATE_TIME.test(trimmed) ? `${trimmed}Z` : trimmed);
 }
 
 /**

@@ -152,6 +152,110 @@ describe('canvas · spillover into DuckDB', () => {
     expect(rows.map((row) => row.amount)).toEqual(['0', '39', '2.5', 'n/a']);
   });
 
+  /**
+   * The rows a column is first typed from are the preview and the overflow row,
+   * not the 10 the provider samples here: a number sent as text among them makes
+   * the column text, and one after them counts as that number. A `{"v":N}` row
+   * of one digit is 7 characters.
+   */
+  it.each<{
+    label: string;
+    maxRows?: number;
+    previewChars: number;
+    staged: { top: unknown; type: string; values: unknown[] };
+    values: unknown[];
+  }>([
+    {
+      label: 'a number sent as text right after a preview shorter than the sample',
+      values: [2, 9, '10'],
+      previewChars: 7,
+      staged: { type: 'BIGINT', top: '10', values: ['2', '9', '10'] },
+    },
+    {
+      label: 'a decimal right after a preview shorter than the sample',
+      values: [2, 9, 2.5],
+      previewChars: 7,
+      staged: { type: 'DOUBLE', top: 9, values: [2, 9, 2.5] },
+    },
+    {
+      label: 'a marker right after a preview shorter than the sample',
+      values: [2, 9, 'n/a'],
+      previewChars: 7,
+      staged: { type: 'VARCHAR', top: 'n/a', values: ['2', '9', 'n/a'] },
+    },
+    {
+      label: 'a number sent as text late in a preview longer than the sample',
+      values: [...Array<number>(12).fill(1), '9', 2, 3, 10],
+      previewChars: 12 * 7 + 9 + 7,
+      staged: {
+        type: 'VARCHAR',
+        top: '9',
+        values: [...Array<string>(12).fill('1'), '9', '2', '3', '10'],
+      },
+    },
+    {
+      label: 'a decimal the preview holds past the row cap',
+      values: [1, 2, 2.5, 3],
+      previewChars: 7 + 7 + 9,
+      maxRows: 2,
+      staged: { type: 'DOUBLE', top: 2, values: [1, 2] },
+    },
+    {
+      label: 'a number sent as text after a first row that is over the budget alone',
+      values: [1, '10', 9],
+      previewChars: 1,
+      staged: { type: 'BIGINT', top: '10', values: ['1', '10', '9'] },
+    },
+  ])('types a column that brings $label', async ({ maxRows, previewChars, staged, values }) => {
+    const result = await spillover({
+      canvas: instance,
+      source: values.map((v) => ({ v })),
+      previewChars,
+      ...(maxRows !== undefined && { caps: { maxRows } }),
+      tableName: 'spill_typed',
+    });
+
+    expect(result.spilled).toBe(true);
+    const top = await instance.query(
+      'SELECT typeof(max(v)) AS type, max(v) AS top FROM spill_typed',
+    );
+    const { rows } = await instance.query('SELECT v FROM spill_typed');
+    expect({ ...top.rows[0], values: rows.map((row) => row.v) }).toEqual(staged);
+  });
+
+  it('stages each state of one object the source hands over again after the preview', async () => {
+    async function* source() {
+      yield { v: 1 };
+      yield { v: 2 };
+      const reused = { v: 3 };
+      yield reused;
+      reused.v = 4;
+      yield reused;
+    }
+    await spillover({ canvas: instance, source: source(), previewChars: 7, tableName: 'reused' });
+    const { rows } = await instance.query('SELECT v FROM reused');
+    expect(rows.map((row) => row.v)).toEqual(['1', '2', '3', '4']);
+  });
+
+  it('stages a `__proto__` column a row past the sample brings', async () => {
+    const source: Record<string, unknown>[] = Array.from({ length: 12 }, () => ({ a: 1 }));
+    source.push(JSON.parse('{"a":3,"__proto__":"hello","z":99}'), { a: 4 });
+    const result = await spillover({
+      canvas: instance,
+      source,
+      previewChars: 12 * 7 + 34,
+      tableName: 'spill_proto',
+    });
+
+    if (!result.spilled) throw new Error('expected a spill');
+    expect(result.previewRows).toHaveLength(13);
+    expect(result.handle.columns).toEqual(['a', '__proto__', 'z']);
+    const { rows } = await instance.query(
+      'SELECT "__proto__" AS own FROM spill_proto WHERE a IN (3, 4) ORDER BY a',
+    );
+    expect(rows).toEqual([{ own: 'hello' }, { own: null }]);
+  });
+
   // The provider samples 10 rows here, fewer than the preview holds.
   it('stages every column the preview shows, one that first appears late in it included', async () => {
     const source = Array.from({ length: 40 }, (_, id) => ({

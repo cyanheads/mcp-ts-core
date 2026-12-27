@@ -14,7 +14,7 @@ import { McpError, validationError } from '@/types-global/errors.js';
 import { CANVAS_CAPACITY_EXHAUSTED_REASON } from '@/utils/internal/error-handler/mappings.js';
 import { idGenerator } from '@/utils/security/idGenerator.js';
 import type { CanvasInstance } from './core/CanvasInstance.js';
-import { type Row, RowSource } from './core/rowSource.js';
+import { type Row, RowSource, SampledRows } from './core/rowSource.js';
 import { cellOf } from './core/schemaSniffer.js';
 import { assertValidIdentifier } from './core/sqlGate.js';
 import type { ColumnSchema, RegisterTableResult } from './types.js';
@@ -52,8 +52,9 @@ export interface SpilloverOptions<T extends Row> {
   /**
    * Explicit table schema. Forwarded to canvas, which enforces it. When
    * omitted, the columns are the keys of the preview rows and the overflow
-   * sentinel, and the canvas infers their types from the whole source (see
-   * {@link RegisterTableOptions.schema}).
+   * sentinel, which stand in for the first N rows of
+   * {@link RegisterTableOptions.schema}: their values type each column first, and
+   * a later one that does not fit changes the type.
    */
   schema?: ColumnSchema[];
   /**
@@ -102,7 +103,11 @@ export interface SpilloverRefusedResult<T> {
 
 /** Return value when the source exceeded the preview budget and was spilled to a canvas table. */
 export interface SpilloverSpillResult<T> {
-  /** The canvas holding the table: the instance passed, or the one the factory returned. */
+  /**
+   * The canvas holding the table: the instance passed, or the one the factory
+   * returned. Not enumerable, so the result's JSON and a spread of it leave the
+   * canvas out; read it by name.
+   */
   canvas: CanvasInstance;
   /** Result from `canvas.registerTable` — `tableName`, `rowCount`, `columns`. */
   handle: RegisterTableResult;
@@ -217,8 +222,10 @@ async function drainAndSpill<T extends Row>(
   let overflowSentinel: T | undefined;
 
   while (true) {
-    opts.signal?.throwIfAborted();
     const next = await source.next();
+    // A source that ends on the same abort may hold more, so it has not fit; and a
+    // call cancelled while the overflow row is read mints no canvas.
+    opts.signal?.throwIfAborted();
     if (next.done) break;
     const row = next.value;
     const rowChars = safeJsonLength(row);
@@ -238,8 +245,6 @@ async function drainAndSpill<T extends Row>(
   // ---------------- Phase 2: spill the remainder to canvas ---------------
   let { canvas } = opts;
   if (typeof canvas === 'function') {
-    // An abort can land while the sentinel is read; a cancelled call mints nothing.
-    opts.signal?.throwIfAborted();
     try {
       canvas = await canvas();
     } catch (err) {
@@ -257,20 +262,23 @@ async function drainAndSpill<T extends Row>(
     signal: opts.signal,
     truncationFlag,
   });
+  const rows = opts.schema ? merged : new SampledRows([...previewBuffer, overflowSentinel], merged);
 
-  const handle = await canvas.registerTable(tableName, merged, {
+  const handle = await canvas.registerTable(tableName, rows, {
     ...(opts.schema !== undefined && { schema: opts.schema }),
     ...(opts.signal !== undefined && { signal: opts.signal }),
     ...(opts.ttlMs !== undefined && { ttlMs: opts.ttlMs }),
   });
 
-  return {
+  const spill: SpilloverSpillResult<T> = {
     spilled: true,
     canvas,
     previewRows: previewBuffer,
     handle,
     truncated: truncationFlag.hit,
   };
+  // The instance leads to the registry, the provider's options, and the request context.
+  return Object.defineProperty(spill, 'canvas', { enumerable: false });
 }
 
 /** Whether `err` is the registry refusing a mint at the tenant's canvas cap. */
@@ -282,19 +290,15 @@ function isCapacityRefusal(err: unknown): boolean {
  * `previewed` with its first row naming every key of the preview and the
  * sentinel: one it has no value for is `undefined`, which stages as NULL, and
  * one it answers without listing, as through a getter of its class, keeps that
- * value. The canvas takes its columns from the first rows it is handed, which
- * can be fewer than the preview holds, and a key only a later one brings would
- * otherwise be left out.
+ * value. A provider that samples the rows it is handed, not
+ * {@link SampledRows.sample}, can stop before the preview does, and would leave
+ * out a key only a later row brings.
  */
 function withEveryKey<T extends Row>(previewed: readonly T[], sentinel: T): readonly T[] {
   const [first, ...rest] = previewed;
   if (first === undefined) return previewed;
-  const named: Row = { ...first };
-  for (const row of [...rest, sentinel]) {
-    for (const key of Object.keys(row)) {
-      if (!Object.hasOwn(named, key)) named[key] = cellOf(first, key);
-    }
-  }
+  const keys = new Set([...previewed, sentinel].flatMap((row) => Object.keys(row)));
+  const named = Object.fromEntries(Array.from(keys, (key) => [key, cellOf(first, key)]));
   return [named as T, ...rest];
 }
 
@@ -365,8 +369,10 @@ async function* mergedRows<T extends Row>(args: MergedRowsArgs<T>): AsyncIterabl
   yielded += 1;
 
   while (true) {
+    // An abort lands while the provider stages a row, or while the source reads or ends.
     args.signal?.throwIfAborted();
     const next = await args.remaining.next();
+    args.signal?.throwIfAborted();
     if (next.done) return;
     if (capHit()) {
       // Cap hit AND the source still had more — honest truncation.

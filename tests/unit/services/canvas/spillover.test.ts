@@ -301,6 +301,29 @@ describe('spillover · signal.abort()', () => {
     await shutdown();
   });
 
+  // A source that stops because the same signal aborted holds fewer rows than it had.
+  it.each([
+    ['fits the preview', 1_000, false],
+    ['is being spilled', 1, true],
+  ])(
+    'throws when the signal aborts as a source that %s ends',
+    async (_label, previewChars, registers) => {
+      const { canvas, harness, shutdown } = await freshCanvas();
+      const ctrl = new AbortController();
+      async function* gen(): AsyncIterable<Row> {
+        yield { i: 0 };
+        yield { i: 1 };
+        ctrl.abort();
+      }
+      await expect(
+        spillover({ canvas, source: gen(), previewChars, signal: ctrl.signal }),
+      ).rejects.toMatchObject({ name: 'AbortError' });
+      expect(vi.mocked(harness.provider.registerTable).mock.calls).toHaveLength(registers ? 1 : 0);
+      expect(harness.capture.last).toBeUndefined();
+      await shutdown();
+    },
+  );
+
   // The provider rolls a failed registration back to the canvas as it was, so
   // a drop here would delete the table a failed replacement kept (#659).
   it('drops nothing and closes the source when registration throws (#659, #661)', async () => {
@@ -403,6 +426,19 @@ describe('spillover · schema', () => {
       await shutdown();
     },
   );
+
+  it('names a `__proto__` key a later row holds as its own in the first row too', async () => {
+    const { canvas, harness, shutdown } = await freshCanvas();
+    const later = JSON.parse('{"a":2,"__proto__":"hello"}') as Row;
+    await spillover({ canvas, source: [{ a: 1 }, later, { a: 3 }], previewChars: 40 });
+
+    const [first] = harness.capture.last?.rows ?? [];
+    expect(Object.entries(first ?? {})).toEqual([
+      ['a', 1],
+      ['__proto__', undefined],
+    ]);
+    await shutdown();
+  });
 
   it('passes through caller-supplied schema unchanged', async () => {
     const { canvas, harness, shutdown } = await freshCanvas();
@@ -858,6 +894,28 @@ describe('spillover · canvas factory (#501)', () => {
 
     if (!result.spilled) throw new Error('expected a spill');
     expect(result.canvas).toBe(canvas);
+    await shutdown();
+  });
+
+  // A tool that returns the result, or spreads it into its output, must not send the canvas's
+  // registry, provider options, and request context along.
+  it('leaves the canvas out of the JSON of a spill and of a copy, and still hands it over by name', async () => {
+    const { canvas, shutdown } = await freshCanvas();
+    const result = await spillover({
+      canvas,
+      source: [{ i: 0 }, { i: 1 }],
+      previewChars: 7,
+      tableName: 'quiet',
+    });
+
+    if (!result.spilled) throw new Error('expected a spill');
+    const json =
+      '{"spilled":true,"previewRows":[{"i":0}],"handle":{"tableName":"quiet","rowCount":2,"columns":["i"]},"truncated":false}';
+    expect(JSON.stringify(result)).toBe(json);
+    expect(JSON.stringify({ ...result })).toBe(json);
+    const { canvas: named, ...rest } = result;
+    expect(named).toBe(canvas);
+    expect(JSON.stringify(rest)).toBe(json);
     await shutdown();
   });
 

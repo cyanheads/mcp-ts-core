@@ -1,11 +1,30 @@
 /**
- * @fileoverview The caller's side of a table registration: a row, and the
- * source rows are pulled from one at a time and which is closed at most once.
+ * @fileoverview The caller's side of a table registration: a row, the source
+ * rows are pulled from one at a time and which is closed at most once, and rows
+ * that bring the sample their columns are read from.
  * @module src/services/canvas/core/rowSource
  */
 
 /** Row shape — mirrors what registerTable accepts. */
 export type Row = Record<string, unknown>;
+
+/**
+ * Rows whose first ones were read before they are handed on, as `spillover()`
+ * reads its preview. A provider that infers a schema can take its columns and
+ * their first types from `sample` instead of a sample of its own. Iterating
+ * yields the sampled rows too, up to any cap, so to a provider that does not look
+ * for a sample these are rows like any other.
+ */
+export class SampledRows implements AsyncIterable<Row> {
+  constructor(
+    readonly sample: readonly Row[],
+    private readonly rows: AsyncIterable<Row>,
+  ) {}
+
+  [Symbol.asyncIterator](): AsyncIterator<Row> {
+    return this.rows[Symbol.asyncIterator]();
+  }
+}
 
 /** A caller's rows, pulled one at a time. */
 export class RowSource<T extends Row = Row> {

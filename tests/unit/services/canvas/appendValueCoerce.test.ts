@@ -1,6 +1,6 @@
 /**
- * @fileoverview Tests for the TIMESTAMP/DATE/BLOB coercion helpers used by the
- * DuckDB provider's appender. Pins the fail-fast behavior that replaced the
+ * @fileoverview Tests for the TIMESTAMP/DATE/BLOB/JSON coercion helpers used by
+ * the DuckDB provider's appender. Pins the fail-fast behavior that replaced the
  * silent `String(value)` fallback (issue #102) — Date objects now route to
  * proper micros/days, binary types route to Uint8Array, anything else throws.
  * @module tests/unit/services/canvas/appendValueCoerce.test
@@ -10,10 +10,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   toDateDays,
+  toJsonText,
   toTimestampMicros,
   toUint8Array,
 } from '@/services/canvas/providers/duckdb/columnValues.js';
 import { JsonRpcErrorCode, McpError } from '@/types-global/errors.js';
+import { CPU_COST_TIMEOUT_MS, expectLinearCost } from '../../../helpers/cpu-time.js';
 
 const COL = 'col';
 
@@ -42,9 +44,22 @@ describe.each([
     ['2026-01-02 23:30:00-08:00', Date.UTC(2026, 0, 3, 7, 30)],
     ['2026-01-02T03:04:05+0900', Date.UTC(2026, 0, 1, 18, 4, 5)],
     ['2026-01-02', Date.UTC(2026, 0, 2)],
-  ])('reads %s as the same instant and day', (text, ms) => {
-    expect(toTimestampMicros(text, COL)).toBe(BigInt(ms) * 1000n);
-    expect(toDateDays(text, COL)).toBe(Math.floor(ms / 86_400_000));
+    ['2026-01-02t03:04:05', Date.UTC(2026, 0, 2, 3, 4, 5)],
+    ['2026-01-02t23:30', Date.UTC(2026, 0, 2, 23, 30)],
+    ['+002026-01-02t03:04:05.5', Date.UTC(2026, 0, 2, 3, 4, 5, 500)],
+    ['2026-01-02t03:04:05z', Date.UTC(2026, 0, 2, 3, 4, 5)],
+    ['2026-01-02t03:04:05+09:00', Date.UTC(2026, 0, 1, 18, 4, 5)],
+    ['2026-01-02T24:00:00', Date.UTC(2026, 0, 3)],
+    ['2026-01-02t24:00', Date.UTC(2026, 0, 3)],
+    ['2026-01-02  03:04:05', Date.UTC(2026, 0, 2, 3, 4, 5)],
+    ['2026-01-02\t03:04:05', Date.UTC(2026, 0, 2, 3, 4, 5)],
+    ['2026-01', Date.UTC(2026, 0, 1)],
+    ['2026', Date.UTC(2026, 0, 1)],
+  ])('reads %j as the same instant and day, padded or not', (text, ms) => {
+    for (const padded of [text, ` ${text}`, `${text}\n`, `\u00a0${text}\t `]) {
+      expect(toTimestampMicros(padded, COL)).toBe(BigInt(ms) * 1000n);
+      expect(toDateDays(padded, COL)).toBe(Math.floor(ms / 86_400_000));
+    }
   });
 
   // Not the ISO form, so read as `Date.parse` reads it, in the host's zone.
@@ -52,6 +67,57 @@ describe.each([
     expect(toTimestampMicros('January 2, 2026 03:04:05', COL)).toBe(
       BigInt(Date.UTC(2026, 0, 2, 3, 4, 5) + offsetMinutes * 60_000) * 1000n,
     );
+  });
+});
+
+// Each shape is one the readers of whitespace could go over again from every position.
+it.each([
+  ['a date, spaces, then a letter', (size: number) => `2026-01-02${' '.repeat(size)}x`],
+  ['spaces around a letter', (size: number) => `${' '.repeat(size)}x${' '.repeat(size)}`],
+  [
+    'a fraction of digits, then a letter',
+    (size: number) => `2026-01-02T03:04:05.${'1'.repeat(size)}x`,
+  ],
+])(
+  'refuses %s at a cost that grows with the length',
+  (_shape, textOf) => {
+    expectLinearCost((size) => {
+      const text = textOf(size);
+      expect(() => toTimestampMicros(text, COL)).toThrow(McpError);
+      return () => {
+        try {
+          toTimestampMicros(text, COL);
+        } catch {
+          /* Refused, as asserted above. */
+        }
+      };
+    });
+  },
+  CPU_COST_TIMEOUT_MS,
+);
+
+describe('toJsonText', () => {
+  // `JSON.stringify` escapes half a surrogate pair, and DuckDB reads no JSON that holds one.
+  it.each([
+    ['a value', { a: '\ud800' }, '{"a":"\ufffd"}'],
+    ['a key', { '\udc00k': 1 }, '{"\ufffdk":1}'],
+    ['two halves in the wrong order', ['\udc00\ud800'], '["\ufffd\ufffd"]'],
+    [
+      'a value beside a bigint',
+      { a: '\ud800', b: 2n ** 60n },
+      '{"a":"\ufffd","b":1152921504606846976}',
+    ],
+    ['a value after a backslash', '\\\ud800', '"\\\\\ufffd"'],
+  ])('writes half a surrogate pair in %s as U+FFFD', (_label, value, text) => {
+    expect(toJsonText(value, COL, 'JSON')).toBe(text);
+  });
+
+  it('keeps a whole pair, and text that only spells the escape', () => {
+    const value = { pair: '😀', spelled: '\\ud800', escapes: '"\n\u0000\\' };
+    expect(toJsonText(value, COL, 'JSON')).toBe(
+      '{"pair":"😀","spelled":"\\\\ud800","escapes":"\\"\\n\\u0000\\\\"}',
+    );
+    expect(JSON.parse(toJsonText(value, COL, 'JSON'))).toEqual(value);
   });
 });
 
