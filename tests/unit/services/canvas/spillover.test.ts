@@ -377,6 +377,33 @@ describe('spillover · schema', () => {
     await shutdown();
   });
 
+  it.each<{ label: string; first: Row }>([
+    {
+      label: 'a getter of its class',
+      first: new (class {
+        [column: string]: unknown;
+        readonly id = 1;
+        get name() {
+          return `row-${this.id}`;
+        }
+      })(),
+    },
+    {
+      label: 'a key it does not enumerate',
+      first: Object.defineProperty({ id: 1 }, 'name', { value: 'row-1' }),
+    },
+  ])(
+    "keeps the first row's value for a later row's key it answers through $label",
+    async ({ first }) => {
+      const { canvas, harness, shutdown } = await freshCanvas();
+      const source = [first, { id: 2, name: 'row-2' }, { id: 3, name: 'y'.repeat(50) }];
+      await spillover({ canvas, source, previewChars: 40 });
+
+      expect(harness.capture.last?.rows[0]).toEqual({ id: 1, name: 'row-1' });
+      await shutdown();
+    },
+  );
+
   it('passes through caller-supplied schema unchanged', async () => {
     const { canvas, harness, shutdown } = await freshCanvas();
     const explicit: ColumnSchema[] = [

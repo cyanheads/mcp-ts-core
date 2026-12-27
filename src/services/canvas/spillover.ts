@@ -15,6 +15,7 @@ import { CANVAS_CAPACITY_EXHAUSTED_REASON } from '@/utils/internal/error-handler
 import { idGenerator } from '@/utils/security/idGenerator.js';
 import type { CanvasInstance } from './core/CanvasInstance.js';
 import { type Row, RowSource } from './core/rowSource.js';
+import { cellOf } from './core/schemaSniffer.js';
 import { assertValidIdentifier } from './core/sqlGate.js';
 import type { ColumnSchema, RegisterTableResult } from './types.js';
 
@@ -279,18 +280,22 @@ function isCapacityRefusal(err: unknown): boolean {
 
 /**
  * `previewed` with its first row naming every key of the preview and the
- * sentinel, those it lacked `undefined`, which stages as NULL. The canvas takes
- * its columns from the first rows it is handed, which can be fewer than the
- * preview holds, and a key only a later one brings would otherwise be left out.
+ * sentinel: one it has no value for is `undefined`, which stages as NULL, and
+ * one it answers without listing, as through a getter of its class, keeps that
+ * value. The canvas takes its columns from the first rows it is handed, which
+ * can be fewer than the preview holds, and a key only a later one brings would
+ * otherwise be left out.
  */
 function withEveryKey<T extends Row>(previewed: readonly T[], sentinel: T): readonly T[] {
   const [first, ...rest] = previewed;
   if (first === undefined) return previewed;
-  const absent: Row = {};
+  const named: Row = { ...first };
   for (const row of [...rest, sentinel]) {
-    for (const key of Object.keys(row)) if (!Object.hasOwn(first, key)) absent[key] = undefined;
+    for (const key of Object.keys(row)) {
+      if (!Object.hasOwn(named, key)) named[key] = cellOf(first, key);
+    }
   }
-  return [{ ...first, ...absent }, ...rest];
+  return [named as T, ...rest];
 }
 
 function validatePreviewChars(value: number): void {
