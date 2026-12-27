@@ -833,14 +833,34 @@ function macroSourceArg(call: CallArguments): unknown {
 }
 
 /**
+ * A string `source` naming a table in the `main` schema, either part quoted or
+ * not: the table is group 1 unquoted, group 2 quoted with `""` for a quote.
+ * The match is exact because `main.<name>` is the one qualified form DuckDB
+ * (v1.5.6 and v2.0.1) never falls back to reading as a file: under any other
+ * built-in schema or catalog it reads `<qualifier>.<name>` from disk when the
+ * table is missing, and v1.5.6 does so for `MAIN.<name>` too.
+ */
+const MAIN_QUALIFIED_SOURCE = /^(?:main|"main")\.(?:([^".]+)|"((?:[^"]|"")+)")$/;
+
+/**
  * The static table/file reference named by a {@link TABLE_SOURCE_MACROS}
  * `source` expression: a plain string literal or a `COLUMN_REF` identifier.
  * `undefined` for a computed expression, cast, parameter, subquery, or missing
  * argument — anything whose target is not known from the statement itself.
+ *
+ * DuckDB parses a string `source` as a qualified name, but only
+ * {@link MAIN_QUALIFIED_SOURCE} is split here. Any other string stays whole, so
+ * one holding a dot counts as a file and is refused whether or not it exists.
  */
 function macroSourceParts(expr: unknown): { qualifiers: string[]; table: string } | undefined {
   const literal = constantString(expr);
-  if (literal !== undefined) return { qualifiers: [], table: literal };
+  if (literal !== undefined) {
+    const [, bare, quoted] = MAIN_QUALIFIED_SOURCE.exec(literal) ?? [];
+    const table = bare ?? quoted?.replaceAll('""', '"');
+    return table === undefined
+      ? { qualifiers: [], table: literal }
+      : { qualifiers: ['main'], table };
+  }
   if (expr === null || typeof expr !== 'object') return;
   const ref = expr as { class?: unknown; column_names?: unknown };
   if (

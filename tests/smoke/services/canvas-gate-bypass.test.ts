@@ -1533,6 +1533,11 @@ describe('canvas · SQL gate refuses reads only the engine or the plan walk can 
       "SELECT * FROM histogram('pg_am', nonexistent_col)",
       'pg_am',
     ],
+    [
+      'histogram over a main-qualified duckdb_tables',
+      "SELECT * FROM histogram('main.duckdb_tables', table_name)",
+      'duckdb_tables',
+    ],
   ])('refuses %s under denySystemCatalogs (#958)', async (_label, sql, catalog) => {
     const err = await refusalOf(() => instance.query(sql, { denySystemCatalogs: true }));
     expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
@@ -1615,6 +1620,14 @@ describe('canvas · SQL gate refuses reads only the engine or the plan walk can 
       'SELECT * FROM histogram(main.t, x)',
     ],
     [
+      "histogram('main.t', x) over a qualified staged table (#958)",
+      "SELECT * FROM histogram('main.t', x)",
+    ],
+    [
+      `histogram_values('"main"."t"', x) over a qualified staged table (#958)`,
+      `SELECT * FROM histogram_values('"main"."t"', x)`,
+    ],
+    [
       'histogram with named args over a staged table (#958)',
       "SELECT * FROM histogram(col_name := x, source := 't')",
     ],
@@ -1627,5 +1640,59 @@ describe('canvas · SQL gate refuses reads only the engine or the plan walk can 
   ])('answers %s', async (_label, sql) => {
     const result = await instance.query(sql);
     expect(result.rows.length).toBeGreaterThan(0);
+  });
+});
+
+describe('canvas · the string source of histogram() and histogram_values() (#958)', () => {
+  const MACROS = ['histogram', 'histogram_values'] as const;
+
+  it.each(MACROS)('%s() reports a main-qualified miss as a missing table', async (macro) => {
+    for (const table of ['gone', 'csv']) {
+      const err = await refusalOf(() =>
+        instance.query(`SELECT * FROM ${macro}('main.${table}', n)`),
+      );
+      expect(err.code).toBe(JsonRpcErrorCode.NotFound);
+      expect(err.data?.reason).toBe('missing_table');
+      expect(err.data?.tableName).toBe(table);
+    }
+  });
+
+  it.each(MACROS)('%s() refuses every other qualified source string', async (macro) => {
+    for (const source of ['memory.main.t', 'memory.t', 'MAIN.t', 'temp.csv', 'main.a.csv']) {
+      const err = await refusalOf(() => instance.query(`SELECT * FROM ${macro}('${source}', x)`));
+      expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(err.data?.reason).toBe('sql_read_only');
+      expect(err.message).toBe(
+        `Canvas SQL rejected: "${source}" names a file, not a staged table.`,
+      );
+    }
+  });
+
+  // The gate reads 'main.<name>' as a staged table because the engine never
+  // resolves that source to a file; 'temp.<name>' shows the same lookup can.
+  it('DuckDB never reads a main-qualified source as a file', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'canvas-gate-main-'));
+    const plain = await DuckDBInstance.create(':memory:');
+    const connection = await plain.connect();
+    try {
+      for (const name of ['main.csv', 'temp.csv']) {
+        await writeFile(join(dir, name), `label,n\n${MARKER},1\n`);
+      }
+      await connection.run(`SET file_search_path = '${dir}'`);
+      for (const macro of MACROS) {
+        const read = (source: string) =>
+          connection.runAndReadAll(`SELECT * FROM ${macro}('${source}', n)`);
+        for (const source of ['main.csv', '"main".csv', 'main."csv"', '"main"."csv"']) {
+          await expect(read(source), `${macro} over ${source}`).rejects.toThrow(
+            'Table with name csv does not exist',
+          );
+        }
+        expect((await read('temp.csv')).currentRowCount, macro).toBeGreaterThan(0);
+      }
+    } finally {
+      connection.closeSync();
+      plain.closeSync();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

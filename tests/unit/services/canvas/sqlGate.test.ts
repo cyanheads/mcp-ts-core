@@ -990,6 +990,12 @@ const tableRef = (table_name: string, schema_name = '', catalog_name = '') => ({
   catalog_name,
 });
 
+/** A `histogram()` or `histogram_values()` table macro reading `children`. */
+const macroFrom = (fn: 'histogram' | 'histogram_values', ...children: unknown[]) => ({
+  type: 'TABLE_FUNCTION',
+  function: call(fn, ...children),
+});
+
 describe('sqlGate · findFileReference', () => {
   it.each([
     ['a quoted path', tableRef('/srv/exports/a.csv'), '/srv/exports/a.csv'],
@@ -1072,14 +1078,45 @@ describe('sqlGate · findFileReference', () => {
     expect(findFileReference(tree, 'srv.f.csv')).toBe('a.b');
     expect(findFileReference(tree, 'b')).toBe('a.b');
   });
+
+  it.each([
+    'main.t',
+    'main."t"',
+    '"main".t',
+    '"main"."t"',
+    'main."staged rows"',
+    'main."say ""hi"""',
+    'main.csv',
+  ])('reads the macro source string %j as a table in the main schema', (source) => {
+    const from = macroFrom('histogram', constant(source), columnRef('x'));
+    expect(findFileReference(parseTree(selectNode([], from)))).toBeUndefined();
+  });
+
+  it.each([
+    'MAIN.t',
+    'memory.t',
+    'memory.main.t',
+    'temp.csv',
+    'main.a.csv',
+    'main/t',
+    '"main.t"',
+    'main.',
+  ])('finds the macro source string %j as a file', (source) => {
+    const from = macroFrom('histogram_values', constant(source), columnRef('x'));
+    expect(findFileReference(parseTree(selectNode([], from)))).toBe(source);
+  });
+
+  it.each([
+    ['main."a.csv"', 'main.a.csv'],
+    ['main."a/b"', 'main.a/b'],
+    ['main.a/b', 'main.a/b'],
+  ])('finds the file-shaped table in the macro source string %j', (source, name) => {
+    const from = macroFrom('histogram', constant(source), columnRef('x'));
+    expect(findFileReference(parseTree(selectNode([], from)))).toBe(name);
+  });
 });
 
 describe('sqlGate · assertNoMacroSystemCatalogs', () => {
-  const macroFrom = (fn: 'histogram' | 'histogram_values', ...children: unknown[]) => ({
-    type: 'TABLE_FUNCTION',
-    function: call(fn, ...children),
-  });
-
   it.each([
     [
       'histogram positional string literal',
@@ -1097,6 +1134,11 @@ describe('sqlGate · assertNoMacroSystemCatalogs', () => {
     [
       'histogram over duckdb_tables',
       macroFrom('histogram', constant('DUCKDB_TABLES'), columnRef('table_name')),
+      'duckdb_tables',
+    ],
+    [
+      'histogram over a main-qualified metadata view',
+      macroFrom('histogram', constant('main."duckdb_tables"'), columnRef('table_name')),
       'duckdb_tables',
     ],
   ])('rejects %s as system_catalog_access', (_label, from, catalog) => {
