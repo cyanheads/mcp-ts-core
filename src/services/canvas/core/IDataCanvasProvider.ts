@@ -111,7 +111,8 @@ export interface IDataCanvasProvider {
    * any letter case, throws `ValidationError` (`table_view_clash`). A declared
    * `schema` is enforced, a value it has no reading for throwing
    * `ValidationError` (`invalid_value_for_type`); without one, for either kind
-   * of source, the column types follow the values.
+   * of source, the provider infers it and the column types follow the values.
+   * `spillover()` passes only a schema its own caller declared.
    */
   registerTable(
     canvasId: string,
