@@ -1183,7 +1183,7 @@ export class DuckdbProvider implements IDataCanvasProvider {
       throw this.classify(err, record);
     } finally {
       signal?.removeEventListener('abort', interrupt);
-      // Optional: `@duckdb/node-api` 1.x, which the peer range allows, cannot close a reader.
+      // Optional: `@duckdb/node-api` before 1.5.6-r.2, which the peer range allows, cannot close a reader.
       for (const reader of streamed) closeQuietly(() => reader.closeSync?.());
       closeQuietly(() => conn.closeSync());
     }

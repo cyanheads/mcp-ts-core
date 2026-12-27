@@ -77,7 +77,9 @@ export function appendValue(
  * The statement that retypes a column in place, `tableRef` the table as SQL
  * names it. The stored values end as {@link appendValue} would have written
  * them in the new type, so a column holds one spelling of a value whichever
- * side of the change it arrived on.
+ * side of the change it arrived on. The exception is a number past 2^53 in a
+ * `BIGINT` column turned to text: it keeps every digit, and JavaScript writes
+ * the same number rounded (`2 ** 62` ends in `7904`, then in `8000`).
  */
 export function retypeColumnSql(tableRef: string, { from, name, to }: RetypedColumn): string {
   const ref = quoteIdentifier(name);

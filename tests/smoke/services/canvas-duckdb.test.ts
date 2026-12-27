@@ -2290,7 +2290,7 @@ describe('canvas · DuckDB round trip', () => {
       vi.restoreAllMocks();
     });
 
-    // `@duckdb/node-api` 1.x cannot close a reader.
+    // Not every `@duckdb/node-api` 1.x can close a reader: 1.5.6-r.2 is the first.
     it.skipIf(duckdbVersion().startsWith('v1.'))(
       'releases its engine resources when it returns, before its connection closes',
       async () => {
