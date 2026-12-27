@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.13.29](changelog/0.13.x/0.13.29.md) — 2026-12-27
+
+Inferred canvas columns widen for later values, declared ones refuse a value they have no reading for, and spillover() can wait for an overflow before it opens a canvas. Adds BoundedCache, metrics for what a server holds in memory, three argument repairs, and Bun 1.5.0 images.
+
 ## [0.13.28](changelog/0.13.x/0.13.28.md) — 2026-12-26 · 🛡️ Security
 
 Hardens the DuckDB SQL gate, upgrades MCP SDK to ^2.6.0 and fast-check to 5.x, standardizes Retry-After and upstream/default recovery hints, guards against split @opentelemetry/api installs, and fixes argument pre-validation, BigInt error projection, and DuckDB error handling.

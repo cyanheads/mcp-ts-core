@@ -1,6 +1,6 @@
 # mcp-ts-core - Directory Structure
 
-Generated on: 2026-12-25 16:09:24
+Generated on: 2026-12-27 08:34:20
 
 ```text
 mcp-ts-core/
@@ -271,7 +271,6 @@ mcp-ts-core/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── public-api-contract-update.ts
 │   ├── public-api-contract.ts
 │   ├── release-github.ts
@@ -303,6 +302,7 @@ mcp-ts-core/
 │   │   │   └── usageReportingSettings.ts
 │   │   ├── app.ts
 │   │   ├── context.ts
+│   │   ├── gauges.ts
 │   │   ├── gcPressure.ts
 │   │   ├── index.ts
 │   │   ├── serverManifest.ts
@@ -352,7 +352,8 @@ mcp-ts-core/
 │   │   │   │   │   ├── prevalidation.ts
 │   │   │   │   │   ├── rejection.ts
 │   │   │   │   │   ├── repair.ts
-│   │   │   │   │   └── telemetry.ts
+│   │   │   │   │   ├── telemetry.ts
+│   │   │   │   │   └── valueRepair.ts
 │   │   │   │   ├── deferredSchema.ts
 │   │   │   │   ├── disabled-tool.ts
 │   │   │   │   ├── headerParam.ts
@@ -431,13 +432,16 @@ mcp-ts-core/
 │   │   │   │   ├── CanvasRegistry.ts
 │   │   │   │   ├── DataCanvas.ts
 │   │   │   │   ├── IDataCanvasProvider.ts
+│   │   │   │   ├── rowSource.ts
 │   │   │   │   ├── schemaSniffer.ts
 │   │   │   │   └── sqlGate.ts
 │   │   │   ├── providers/
 │   │   │   │   └── duckdb/
+│   │   │   │       ├── columnValues.ts
 │   │   │   │       ├── duckdbErrors.ts
 │   │   │   │       ├── DuckdbProvider.ts
-│   │   │   │       └── exportWriter.ts
+│   │   │   │       ├── exportWriter.ts
+│   │   │   │       └── tableWriter.ts
 │   │   │   ├── index.ts
 │   │   │   ├── spillover.ts
 │   │   │   └── types.ts
@@ -506,6 +510,10 @@ mcp-ts-core/
 │   ├── types-global/
 │   │   └── errors.ts
 │   ├── utils/
+│   │   ├── cache/
+│   │   │   ├── boundedCache.ts
+│   │   │   ├── cacheUsage.ts
+│   │   │   └── estimateHeapBytes.ts
 │   │   ├── formatting/
 │   │   │   ├── codeSpan.ts
 │   │   │   ├── diffFormatter.ts
@@ -526,15 +534,18 @@ mcp-ts-core/
 │   │   │   │   └── types.ts
 │   │   │   ├── boundedProjection.ts
 │   │   │   ├── encoding.ts
+│   │   │   ├── expirySweep.ts
 │   │   │   ├── jsonByteLength.ts
 │   │   │   ├── lazyImport.ts
 │   │   │   ├── logger.ts
 │   │   │   ├── logValue.ts
 │   │   │   ├── observabilityCap.ts
 │   │   │   ├── performance.ts
+│   │   │   ├── refusalLog.ts
 │   │   │   ├── requestContext.ts
 │   │   │   ├── runtime.ts
 │   │   │   ├── startupBanner.ts
+│   │   │   ├── stdioLogSink.ts
 │   │   │   ├── telemetryMessages.ts
 │   │   │   └── versionTriple.ts
 │   │   ├── metrics/
@@ -544,6 +555,7 @@ mcp-ts-core/
 │   │   │   ├── httpError.ts
 │   │   │   ├── pacer.ts
 │   │   │   ├── responseBody.ts
+│   │   │   ├── responseDecoding.ts
 │   │   │   ├── retry.ts
 │   │   │   ├── retryAfter.ts
 │   │   │   └── upstreamRecovery.ts
@@ -708,11 +720,13 @@ mcp-ts-core/
 │   │   └── validation.test.ts
 │   ├── fixtures/
 │   │   ├── auth-scoped-server.js
+│   │   ├── canvas-capacity-server.js
 │   │   ├── failure-payload-server.js
 │   │   ├── http-protocol-session-server.js
 │   │   ├── load-http-server.js
 │   │   ├── load-tools.js
 │   │   ├── load-worker.js
+│   │   ├── logger-close-server.js
 │   │   ├── logger-levels.js
 │   │   ├── mcp-app-render-server.js
 │   │   ├── mcp-app-server.js
@@ -741,16 +755,19 @@ mcp-ts-core/
 │   │   ├── http-helpers.ts
 │   │   ├── index.ts
 │   │   ├── matchers.ts
+│   │   ├── metric-reader.ts
 │   │   ├── node-http.ts
 │   │   ├── oauth-jwks-fixture.ts
 │   │   ├── server-context.ts
 │   │   ├── server-process.ts
+│   │   ├── source-hooks.ts
 │   │   ├── standalone-worker.ts
 │   │   ├── stdio-session.ts
 │   │   └── tool-result.ts
 │   ├── integration/
 │   │   ├── bad-env-import.int.test.ts
 │   │   ├── cache-hints.int.test.ts
+│   │   ├── canvas-capacity.int.test.ts
 │   │   ├── completions.int.test.ts
 │   │   ├── env-file.int.test.ts
 │   │   ├── http-auth-sessions.test.ts
@@ -812,7 +829,8 @@ mcp-ts-core/
 │   │   │   ├── canvas-gate-bypass.test.ts
 │   │   │   ├── canvas-scratch.test.ts
 │   │   │   ├── canvas-shared.test.ts
-│   │   │   └── canvas-spillover.test.ts
+│   │   │   ├── canvas-spillover.test.ts
+│   │   │   └── canvas-timezone-child.ts
 │   │   ├── tools/
 │   │   │   ├── template-cat-fact.tool.test.ts
 │   │   │   ├── template-data-explorer.app-tool.test.ts
@@ -825,6 +843,7 @@ mcp-ts-core/
 │   │   └── http-memory.soak.test.ts
 │   ├── types/
 │   │   ├── canvas-describe.test-d.ts
+│   │   ├── canvas-spillover.test-d.ts
 │   │   ├── context-helpers.test-d.ts
 │   │   ├── error-contract.test-d.ts
 │   │   ├── fetch-mock.test-d.ts
@@ -866,6 +885,7 @@ mcp-ts-core/
 │   │   │   ├── context-state-bounds.test.ts
 │   │   │   ├── context-wire-level.test.ts
 │   │   │   ├── context.test.ts
+│   │   │   ├── gauges.test.ts
 │   │   │   ├── gcPressure.test.ts
 │   │   │   ├── serverManifest.test.ts
 │   │   │   └── worker.test.ts
@@ -996,7 +1016,6 @@ mcp-ts-core/
 │   │   │   ├── install-otel.test.ts
 │   │   │   ├── lint-mcp.test.ts
 │   │   │   ├── lint-packaging.test.ts
-│   │   │   ├── prune-musl-packages.test.ts
 │   │   │   ├── release-github.test.ts
 │   │   │   ├── shipped-scripts.test.ts
 │   │   │   └── tree.test.ts
@@ -1009,6 +1028,7 @@ mcp-ts-core/
 │   │   │   │   ├── DataCanvas.test.ts
 │   │   │   │   ├── duckdbTempRoot.test.ts
 │   │   │   │   ├── exportWriter.test.ts
+│   │   │   │   ├── rowSource.test.ts
 │   │   │   │   ├── schemaSniffer.test.ts
 │   │   │   │   ├── spillover.test.ts
 │   │   │   │   ├── sqlGate.test.ts
@@ -1091,6 +1111,10 @@ mcp-ts-core/
 │   │   ├── types-global/
 │   │   │   └── errors.test.ts
 │   │   └── utils/
+│   │       ├── cache/
+│   │       │   ├── boundedCache.test.ts
+│   │       │   ├── cacheUsage.test.ts
+│   │       │   └── estimateHeapBytes.test.ts
 │   │       ├── formatting/
 │   │       │   ├── diffFormatter.branches.test.ts
 │   │       │   ├── diffFormatter.test.ts
@@ -1112,6 +1136,7 @@ mcp-ts-core/
 │   │       │   ├── errorHandler.metrics.test.ts
 │   │       │   ├── errorHandler.unit.test.ts
 │   │       │   ├── execution-span-context.test.ts
+│   │       │   ├── expirySweep.test.ts
 │   │       │   ├── jsonByteLength.test.ts
 │   │       │   ├── lazyImport.test.ts
 │   │       │   ├── logger.fileSinks.test.ts
@@ -1124,7 +1149,8 @@ mcp-ts-core/
 │   │       │   ├── performance.test.ts
 │   │       │   ├── requestContext.test.ts
 │   │       │   ├── runtime.test.ts
-│   │       │   └── startupBanner.test.ts
+│   │       │   ├── startupBanner.test.ts
+│   │       │   └── stdioLogSink.test.ts
 │   │       ├── metrics/
 │   │       │   └── tokenCounter.test.ts
 │   │       ├── network/
@@ -1135,6 +1161,7 @@ mcp-ts-core/
 │   │       │   ├── httpError.test.ts
 │   │       │   ├── pacer.test.ts
 │   │       │   ├── responseBody.test.ts
+│   │       │   ├── responseDecoding.test.ts
 │   │       │   ├── retry.test.ts
 │   │       │   ├── retryAfter.test.ts
 │   │       │   └── upstreamRecovery.test.ts
@@ -1179,6 +1206,7 @@ mcp-ts-core/
 │   │       └── types/
 │   │           └── guards.test.ts
 │   ├── worker/
+│   │   ├── bounded-cache.worker.test.ts
 │   │   ├── create-worker-handler.worker.test.ts
 │   │   ├── encoding.worker.test.ts
 │   │   ├── fetch-with-timeout.worker.test.ts
