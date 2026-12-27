@@ -237,7 +237,9 @@ export interface CreateAppOptions<TSupabaseClient extends object = SupabaseClien
    * for its surrounding whitespace, `null` sent for an optional field, or, on a
    * tool declaring `readOnlyHint: true`, `""` sent for one. When that still
    * fails and the drop discarded a key, the stages rerun alias-first, kept only
-   * if the call then validates.
+   * if the call then validates. A call valid only with a string respelled or a
+   * `""` deleted takes that rerun's answer too, so it never runs without a value
+   * sent under a name the tool reads.
    *
    * Every stage is on with no configuration. An entry here either extends a
    * stage or turns it off for the whole server; nothing about the advertised

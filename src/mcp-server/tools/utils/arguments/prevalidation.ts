@@ -2,8 +2,9 @@
  * @fileoverview The pre-parse stages of tool argument handling — drop
  * client-added root keys (#453) and rewrite key aliases (#452) — run drop-first,
  * again to fill what a dropped alias names (#717), or alias-first for the retry
- * (#563), each attempt carrying what it changed for the parse to report or
- * record. Emits nothing itself.
+ * (#563), either of the last two also against what a repair settled, each
+ * attempt carrying what it changed for the parse to report or record. Emits
+ * nothing itself.
  * @module src/mcp-server/tools/utils/arguments/prevalidation
  */
 
@@ -12,6 +13,8 @@ import type { ZodObject, ZodRawShape, ZodType } from 'zod';
 import { isHeaderDesignated } from '../headerParam.js';
 import { inputVariants, isDiscriminatedUnionSchema, zodDef } from '../schemaShape.js';
 import type { AnyToolDefinition, ToolInputSchema } from '../toolDefinition.js';
+import { deletionOf, type RepairGates } from './repair.js';
+import type { DeletionKind } from './valueRepair.js';
 
 // ---------------------------------------------------------------------------
 // Options
@@ -163,6 +166,20 @@ export interface PrevalidatedArguments {
   readonly collisions?: () => readonly AliasCollision[] | undefined;
   /** Present only when a rewrite or an underscore-rule drop happened. */
   readonly report?: PrevalidationReport;
+  /**
+   * The deletions the alias stage made to let a key take the place of one that
+   * reads as unset ({@link applyAliases}). The parse counts them with its own
+   * repairs, which never see the value. Absent when it made none.
+   */
+  readonly unset?: readonly DeletionKind[];
+}
+
+/** What a parse that needed a repair settled, which the arguments as sent do not say. */
+export interface SettledArguments {
+  /** The arguments that parse accepted, its repairs written: a repaired discriminator selects the variant there. */
+  readonly args: unknown;
+  /** What the repair may do, which says the values it deletes. */
+  readonly gates: RepairGates;
 }
 
 // ---------------------------------------------------------------------------
@@ -176,6 +193,7 @@ interface VariantPlan {
   readonly keys: ReadonlySet<string>;
   /** The author declared `.passthrough()` / `.catchall(...)`, so extra keys are data. */
   readonly open: boolean;
+  readonly shape: ZodRawShape;
 }
 
 /** Everything the step needs about a definition's `input`, derived once. */
@@ -187,7 +205,7 @@ interface InputPlan {
   readonly discriminator: string | undefined;
   /** Some declared key is underscore-prefixed, which switches the underscore rule off. */
   readonly underscoreDeclared: boolean;
-  readonly variants: ReadonlyArray<{ plan: VariantPlan; schema: ZodObject<ZodRawShape> }>;
+  readonly variants: readonly VariantPlan[];
 }
 
 const plans = new WeakMap<object, InputPlan>();
@@ -241,7 +259,7 @@ function buildVariantPlan(schema: ZodObject<ZodRawShape>): VariantPlan {
     const fold = foldArgumentKey(key);
     folded.set(fold, folded.has(fold) ? null : key);
   }
-  return { folded, keys, open: isOpenObject(schema) };
+  return { folded, keys, open: isOpenObject(schema), shape: schema.shape };
 }
 
 /** Derives the plan for a definition's input root, memoized on the root schema. */
@@ -249,12 +267,9 @@ function planFor(input: ToolInputSchema): InputPlan {
   const cached = plans.get(input);
   if (cached) return cached;
 
-  const variants = inputVariants(input).map((schema) => ({
-    plan: buildVariantPlan(schema),
-    schema,
-  }));
+  const variants = inputVariants(input).map(buildVariantPlan);
   const allKeys = new Set<string>();
-  for (const variant of variants) for (const key of variant.plan.keys) allKeys.add(key);
+  for (const variant of variants) for (const key of variant.keys) allKeys.add(key);
 
   const discriminator = isDiscriminatedUnionSchema(input)
     ? (zodDef(input)?.discriminator as string | undefined)
@@ -262,7 +277,7 @@ function planFor(input: ToolInputSchema): InputPlan {
 
   const plan: InputPlan = {
     allKeys,
-    anyOpen: variants.some((variant) => variant.plan.open),
+    anyOpen: variants.some((variant) => variant.open),
     discriminator,
     underscoreDeclared: [...allKeys].some((key) => key.startsWith('_')),
     variants,
@@ -275,17 +290,18 @@ function planFor(input: ToolInputSchema): InputPlan {
  * The variant the arguments select, or `undefined` when nothing selects one.
  *
  * An object root has exactly one. A union root has no single declared-key set
- * until the discriminator is read, and a call whose discriminator is absent or
- * unrecognized fails on the discriminator either way — so the rewrite stage
- * declines rather than guessing a branch.
+ * until the discriminator is read, so where it is absent or unrecognized the
+ * rewrite stage declines rather than guessing a branch. A repair can still make
+ * an unrecognized one valid, and a second run is then given the arguments that
+ * parse accepted ({@link SettledArguments}).
  */
 function selectVariant(plan: InputPlan, args: Record<string, unknown>): VariantPlan | undefined {
-  if (plan.discriminator === undefined) return plan.variants[0]?.plan;
+  if (plan.discriminator === undefined) return plan.variants[0];
   if (!Object.hasOwn(args, plan.discriminator)) return undefined;
   const value = args[plan.discriminator];
   for (const variant of plan.variants) {
-    const field = variant.schema.shape[plan.discriminator] as ZodType | undefined;
-    if (field?.safeParse(value).success) return variant.plan;
+    const field = variant.shape[plan.discriminator] as ZodType | undefined;
+    if (field?.safeParse(value).success) return variant;
   }
   return undefined;
 }
@@ -297,9 +313,7 @@ function selectVariant(plan: InputPlan, args: Record<string, unknown>): VariantP
  */
 function namesArgument(def: AnyToolDefinition, plan: InputPlan, key: string): boolean {
   const fold = foldArgumentKey(key);
-  return (
-    plan.variants.some((variant) => variant.plan.folded.has(fold)) || aliasFoldsFor(def).has(fold)
-  );
+  return plan.variants.some((variant) => variant.folded.has(fold)) || aliasFoldsFor(def).has(fold);
 }
 
 /**
@@ -356,6 +370,13 @@ type StageOrder = 'alias-first' | 'drop-first' | 'fill-dropped';
  *   folded: `_meta` stays the client's, whatever a tool declares as `meta`. Nor
  *   is an underscore spelling of an alias, which stays a client artifact.
  *
+ * After a parse that needed a repair, the last two read what it `settled`. The
+ * variant is the one the arguments it accepted select, since the repair can be
+ * what makes the discriminator one a variant takes. And a target holding only
+ * a value the repair deletes ({@link deletionOf}) counts as absent, since a key
+ * declined for it would be lost beside a field that reads as unset. That value
+ * goes, and `unset` names its deletion.
+ *
  * Returns the rewrites in the order they were made, and again in argument order
  * for the rejection report, with each declined alias mapped to its target.
  * `heldTarget` reads the same rules for a key this stage left for the drop —
@@ -372,14 +393,19 @@ function applyAliases(
   options: InputHandlingOptions | undefined,
   order: StageOrder,
   discards: Discards,
+  settled: SettledArguments | undefined,
 ): AliasRewrite {
   const changes: PrevalidationChange[] = [];
+  const unset: DeletionKind[] = [];
   const declared = def.inputAliases;
   const caseStyle = options?.caseStyleAliases !== false;
   const aliasFirst = order === 'alias-first';
-  const variant = plan.anyOpen || (!declared && !caseStyle) ? undefined : selectVariant(plan, args);
+  const variant =
+    plan.anyOpen || (!declared && !caseStyle)
+      ? undefined
+      : selectVariant(plan, (settled?.args ?? args) as Record<string, unknown>);
   if (!variant) {
-    return { args, aliased: [], changes, declined: NO_DECLINES, heldTarget: NO_TARGET };
+    return { args, aliased: [], changes, declined: NO_DECLINES, heldTarget: NO_TARGET, unset };
   }
 
   let rewritten: Record<string, unknown> | undefined;
@@ -416,8 +442,16 @@ function applyAliases(
 
   const resolve = (alias: string, target: string, kind: AliasKind): void => {
     if (!Object.hasOwn(current(), alias) || !reaches(alias, target)) return;
-    if (Object.hasOwn(current(), target)) decline(alias, target);
-    else move(alias, target, kind);
+    if (Object.hasOwn(current(), target)) {
+      const field = variant.shape[target] as ZodType;
+      const deletion = settled && deletionOf(field, current()[target], settled.gates);
+      if (!deletion) {
+        decline(alias, target);
+        return;
+      }
+      unset.push(deletion);
+    }
+    move(alias, target, kind);
   };
 
   /** The declared key `key` spells in another case style. */
@@ -477,6 +511,7 @@ function applyAliases(
     changes,
     declined: declined ?? NO_DECLINES,
     heldTarget,
+    unset,
   };
 }
 
@@ -489,6 +524,8 @@ interface AliasRewrite {
   declined: ReadonlyMap<string, string>;
   /** The target a key the stage left for the drop stands for, when the arguments hold it. */
   heldTarget: (key: string) => string | undefined;
+  /** The deletion of each value a key took the place of because its field read it as unset. */
+  unset: DeletionKind[];
 }
 
 /** No alias declined. */
@@ -607,14 +644,16 @@ function dropKeys(
 /**
  * Runs both pre-parse stages under one order and collects what they changed.
  * The keys the drop takes are settled first, so the alias stage can leave them
- * to it, or claim them, as `order` says ({@link applyAliases}). Emits nothing:
- * the parse has not yet decided which attempt the handler receives.
+ * to it, or claim them, as `order` and `settled` say ({@link applyAliases}).
+ * Emits nothing: the parse has not yet decided which attempt the handler
+ * receives.
  */
 function runStages(
   def: AnyToolDefinition,
   args: unknown,
   options: InputHandlingOptions | undefined,
   order: StageOrder,
+  settled?: SettledArguments,
 ): PrevalidatedArguments {
   if (args === null || typeof args !== 'object' || Array.isArray(args)) {
     return { args, changes: [] };
@@ -627,12 +666,17 @@ function runStages(
   if (namesOnlyDeclaredKeys(plan, record)) return { args, changes: NO_CHANGES };
 
   const discards = discardsIn(def, record, plan, options);
-  const rewrite = applyAliases(def, record, plan, options, order, discards);
+  const rewrite = applyAliases(def, record, plan, options, order, discards, settled);
   const drop = dropKeys(rewrite.args, discards);
-  const changes = [...rewrite.changes, ...drop.changes];
-  return attempt(drop.args, changes, rewrite.aliased, drop.ignored, () =>
-    collisionsIn(record, rewrite, drop.ignored),
-  );
+  const { aliased, unset } = rewrite;
+  const { ignored } = drop;
+  return {
+    args: drop.args,
+    changes: [...rewrite.changes, ...drop.changes],
+    collisions: () => collisionsIn(record, rewrite, ignored),
+    ...((aliased.length > 0 || ignored.length > 0) && { report: { aliased, ignored } }),
+    ...(unset.length > 0 && { unset }),
+  };
 }
 
 /** No key rewritten or dropped. */
@@ -646,25 +690,12 @@ const NO_CHANGES: readonly PrevalidationChange[] = [];
  * here and runs neither stage.
  */
 function namesOnlyDeclaredKeys(plan: InputPlan, args: Record<string, unknown>): boolean {
-  const variant = plan.variants.length === 1 ? plan.variants[0]?.plan : selectVariant(plan, args);
+  const variant = plan.variants.length === 1 ? plan.variants[0] : selectVariant(plan, args);
   if (!variant) return false;
   for (const key in args) {
     if (!variant.keys.has(key)) return false;
   }
   return true;
-}
-
-/** One attempt, carrying a report only when a rewrite or an underscore-rule drop happened. */
-function attempt(
-  args: Record<string, unknown>,
-  changes: readonly PrevalidationChange[],
-  aliased: PrevalidationReport['aliased'],
-  ignored: PrevalidationReport['ignored'],
-  collisions: () => readonly AliasCollision[] | undefined,
-): PrevalidatedArguments {
-  return aliased.length === 0 && ignored.length === 0
-    ? { args, changes, collisions }
-    : { args, changes, collisions, report: { aliased, ignored } };
 }
 
 /**
@@ -689,28 +720,30 @@ export function prevalidateToolArguments(
  * `_q` alias (#717): the same stages, with that alias filling its target. The
  * value would otherwise be lost without a word, since the call validates
  * without it. Every other key the first order dropped stays dropped, as the
- * call never needed it.
+ * call never needed it. `settled` is given for a second reading of an attempt
+ * that needed a repair ({@link applyAliases}).
  *
- * `undefined` when the first attempt dropped no such alias, or none that this
- * order fills: something else the caller sent holds the target, or the selected
+ * `undefined` when that attempt dropped no such alias, or none that this order
+ * fills: something else the caller sent holds the target, or the selected
  * variant declares none.
  */
 export function prevalidateFillingDropped(
   def: AnyToolDefinition,
   args: unknown,
-  first: PrevalidatedArguments,
+  accepted: PrevalidatedArguments,
   options: InputHandlingOptions | undefined,
+  settled?: SettledArguments,
 ): PrevalidatedArguments | undefined {
   const { inputAliases } = def;
   const dropsAlias =
     inputAliases !== undefined &&
-    first.changes.some(
+    accepted.changes.some(
       (change) =>
         change.kind === 'dropped' &&
         change.rule === UNDERSCORE_RULE &&
         Object.hasOwn(inputAliases, change.key),
     );
-  return dropsAlias ? rerun(def, args, first, options, 'fill-dropped') : undefined;
+  return dropsAlias ? rerun(def, args, accepted, options, 'fill-dropped', settled) : undefined;
 }
 
 /**
@@ -718,20 +751,22 @@ export function prevalidateFillingDropped(
  * alias stage first, so a key the drop discarded — an underscore spelling of a
  * declared key, a key a declared alias names — reaches the rewrite. An
  * underscore-prefixed key the alias stage cannot resolve is still dropped after
- * it.
+ * it. An attempt only a respelled string or a deleted `""` made valid is
+ * retried the same way, on what that parse `settled` ({@link applyAliases}).
  *
  * `undefined` when there is nothing to retry: the attempt dropped no key, or
  * this order hands the parse the same arguments, which would only repeat the
- * attempt's failure.
+ * attempt.
  */
 export function prevalidateAliasFirst(
   def: AnyToolDefinition,
   args: unknown,
-  failed: PrevalidatedArguments,
+  previous: PrevalidatedArguments,
   options: InputHandlingOptions | undefined,
+  settled?: SettledArguments,
 ): PrevalidatedArguments | undefined {
-  return failed.changes.some((change) => change.kind === 'dropped')
-    ? rerun(def, args, failed, options, 'alias-first')
+  return previous.changes.some((change) => change.kind === 'dropped')
+    ? rerun(def, args, previous, options, 'alias-first', settled)
     : undefined;
 }
 
@@ -742,8 +777,9 @@ function rerun(
   previous: PrevalidatedArguments,
   options: InputHandlingOptions | undefined,
   order: StageOrder,
+  settled: SettledArguments | undefined,
 ): PrevalidatedArguments | undefined {
-  const next = runStages(def, args, options, order);
+  const next = runStages(def, args, options, order, settled);
   // `previous` dropped a key, so the arguments were an object, and every order hands back one.
   const same = sameArguments(
     next.args as Record<string, unknown>,

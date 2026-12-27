@@ -314,9 +314,8 @@ export function repairRepresentations(
     const within = at.sites.length > 0 ? { within: at.sites } : undefined;
     const sent = at.value;
     if (sent === null || (sent === '' && gates.blankAsUnset)) {
-      if (!unsetAt(input, args, path, sent, transforms)) continue;
-      if (sent === '' && isHeaderDesignated(input, path)) continue;
-      const kind = sent === null ? 'null_as_absent' : 'blank_as_absent';
+      const kind = unsetAt(input, args, path, sent, gates, transforms);
+      if (!kind || (sent === '' && isHeaderDesignated(input, path))) continue;
       found.push({ kind, path, sent, ...within });
     } else {
       const repair = repairValue(sent, issue);
@@ -749,7 +748,12 @@ function everyBranchRefuses({ issue, path }: LocatedIssue, reads: ValueRead[]): 
 function kindsOf(repairs: readonly Repair[]): readonly CoercionKind[] {
   const fired = new Set<CoercionKind>();
   for (const { kind } of repairs) fired.add(kind);
-  return (Object.keys(COERCION_KINDS) as CoercionKind[]).filter((kind) => fired.has(kind));
+  return inKindOrder(fired);
+}
+
+/** `kinds` in {@link COERCION_KINDS} order. */
+export function inKindOrder(kinds: ReadonlySet<CoercionKind>): readonly CoercionKind[] {
+  return (Object.keys(COERCION_KINDS) as CoercionKind[]).filter((kind) => kinds.has(kind));
 }
 
 /** The kinds a repair written in place carries ({@link inPlaceRepair}). */
@@ -833,34 +837,49 @@ function asUnionIssue(issue: ArgumentIssue, rivals: readonly ArgumentIssue[]): A
 }
 
 /**
- * Whether `sent` at `path` means the key is unset: the enclosing `z.object()`
- * declares the key, and its field refuses `sent` but accepts `undefined`
- * (`.optional()`, `.default()`). `.exactOptional()` fails the second test even
- * though its object accepts the key absent, so the value there keeps its
- * rejection. The field is asked by itself, so a value it accepts is never read
- * as unset over a rule of the object around it.
+ * The deletion `sent` at `path` takes, when it means the key is unset: the
+ * enclosing `z.object()` declares the key, and {@link deletionOf} says its
+ * field reads the value so.
  */
 function unsetAt(
   input: ToolInputSchema,
   args: unknown,
   path: readonly PropertyKey[],
   sent: '' | null,
+  gates: RepairGates,
   transforms: TransformCache,
-): boolean {
+): DeletionKind | undefined {
   const key = path.at(-1);
-  if (typeof key !== 'string') return false;
+  if (typeof key !== 'string') return;
   const shape = objectSchemaAt(input, path.slice(0, -1), args, transforms)?.shape;
-  if (!shape || !Object.hasOwn(shape, key)) return false;
-  const field = shape[key] as ZodType;
+  if (!shape || !Object.hasOwn(shape, key)) return;
+  return deletionOf(shape[key] as ZodType, sent, gates);
+}
+
+/**
+ * The deletion that reads `sent` as unset at a key `field` types: `null`, or
+ * `""` where `gates.blankAsUnset` allows it, which the field refuses while it
+ * accepts `undefined` (`.optional()`, `.default()`). `.exactOptional()` fails
+ * the second test even though its object accepts the key absent, so the value
+ * there keeps its rejection. The field is asked by itself, so a value it
+ * accepts is never read as unset over a rule of the object around it.
+ */
+export function deletionOf(
+  field: ZodType,
+  sent: unknown,
+  gates: RepairGates,
+): DeletionKind | undefined {
+  if (sent !== null && !(sent === '' && gates.blankAsUnset)) return;
   /**
    * An author check or transform that throws on `undefined` throws for the
    * omitted key too; here it only means the value keeps its rejection.
    */
   try {
-    return !field.safeParse(sent).success && field.safeParse(undefined).success;
+    if (field.safeParse(sent).success || !field.safeParse(undefined).success) return;
   } catch {
-    return false;
+    return;
   }
+  return sent === null ? 'null_as_absent' : 'blank_as_absent';
 }
 
 /**
@@ -871,6 +890,11 @@ const RESPELLS_A_STRING: ReadonlySet<CoercionKind> = new Set(['string_as_option'
 
 /** The kinds that give way to every other repair: a respelled string, and a deleted `""` (#933). */
 const YIELDS: ReadonlySet<CoercionKind> = new Set([...RESPELLS_A_STRING, 'blank_as_absent']);
+
+/** Whether `kinds` holds one that gives way to every other repair, so a call needing it is valid by no other. */
+export function anyYields(kinds: readonly CoercionKind[]): boolean {
+  return kinds.some((kind) => YIELDS.has(kind));
+}
 
 /**
  * The kinds that read a string as another type. Each is refused at a field

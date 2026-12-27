@@ -41,11 +41,17 @@
  * they validate, a declared `_q` alias the drop discarded still fills its
  * target if nothing else the caller sent did, and those arguments are parsed
  * instead (#717): dropped from an optional field, its value would be lost
- * without a word. Short of that a call the first order validates is settled, so
- * the retry never changes which calls validate. A call neither order validates
- * carries the last attempt's rejection, where the discarded keys reached their
- * targets: `_query` with a bad value is reported as validated under `query`,
- * with the value's own failure, not as a dropped key beside a missing field.
+ * without a word. A repair can change what a discarded key stands for — it can
+ * make a union root's discriminator select a variant, or delete the `null` or
+ * `""` that held the key's target — so a call a repair validates is read once
+ * more against the repaired arguments. One valid only with a string respelled
+ * or a `""` deleted would have failed without it, so it takes the alias-first
+ * retry and that retry's answer. Any other keeps its answer unless filling a
+ * declared `_q` alias validates too. Short of that a call the first order
+ * validates is settled. A call no order validates carries the last attempt's
+ * rejection, where the discarded keys reached their targets: `_query` with a
+ * bad value is reported as validated under `query`, with the value's own
+ * failure, not as a dropped key beside a missing field.
  *
  * All three are on by default and each has a server-level switch on
  * `createApp({ input })` / `createWorkerHandler({ input })`. None of them

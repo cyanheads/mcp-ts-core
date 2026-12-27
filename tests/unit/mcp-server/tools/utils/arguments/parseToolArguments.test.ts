@@ -2331,6 +2331,317 @@ describe('tool argument pre-validation', () => {
   });
 
   // -----------------------------------------------------------------------
+  // #717 — a repair settles which key a dropped one stands for
+  // -----------------------------------------------------------------------
+
+  describe('a key dropped from a call that validates only once repaired (#717)', () => {
+    /** {@link underscoreUnion} with its two tags as given, whatever type they are. */
+    const taggedBy = (one: string | number | boolean, other: string | number | boolean) =>
+      tool('prevalidation_underscore_tagged', {
+        description: 'Declares an underscore-prefixed alias of a key one variant takes.',
+        input: z.discriminatedUnion('mode', [
+          z.object({ mode: z.literal(one), query: z.string().optional().describe('Name.') }),
+          z.object({ mode: z.literal(other), id: z.string().optional().describe('ID.') }),
+        ]),
+        inputAliases: { _q: 'query' },
+        output: ok,
+        handler: record,
+      });
+
+    const filtersInput = z.object({
+      query: z.string().min(1).optional().describe('Search query.'),
+      sort: z.enum(['relevance', 'date']).optional().describe('Sort order.'),
+      maxResults: z.number().max(100).optional().describe('Most results.'),
+    });
+    /** Optional filters, each a value the schema can refuse, under every kind of name for one. */
+    const filters = tool('prevalidation_filters', {
+      description: 'Searches by optional filters.',
+      input: filtersInput,
+      inputAliases: {
+        _q: 'query',
+        _find: 'query',
+        text: 'query',
+        toolCallId: 'query',
+        _sort: 'sort',
+      },
+      output: ok,
+      handler: record,
+    });
+    const readOnlyFilters = tool('prevalidation_filters', {
+      ...filters,
+      input: filtersInput,
+      annotations: { readOnlyHint: true },
+    });
+
+    /** What {@link adds} reads for one rewrite onto `target`. */
+    const rewrote = (name: string, target: string, kind: 'case_style' | 'declared') => ({
+      'mcp.tool.name': name,
+      'mcp.input.target': target,
+      'mcp.input.alias_kind': kind,
+    });
+
+    it.each([
+      ['an option in another case', 'BYNAME', 'string_as_option', 'byName', 'byId'],
+      ['a padded option', ' byName\n', 'string_as_option', 'byName', 'byId'],
+      ['a number sent as a string', '1', 'string_as_number', 1, 2],
+      ['an integer sent for a string', 1, 'integer_as_string', '1', '2'],
+      ['a boolean sent as a string', 'true', 'string_as_boolean', true, false],
+    ])(
+      'fills its target in the variant %s selects, each change counted once',
+      async (_label, sent, kind, mode, other) => {
+        const definition = taggedBy(mode, other);
+        const result = await call(definition, { mode: sent, _q: 'Ada' });
+
+        expect(result.isError).toBeUndefined();
+        expect(seen).toEqual({ mode, query: 'Ada' });
+        expect(adds('mcp.input.aliased')).toEqual([rewrote(definition.name, 'query', 'declared')]);
+        expect(adds('mcp.input.coerced')).toEqual([
+          { 'mcp.tool.name': definition.name, 'mcp.input.coercion': kind },
+        ]);
+        expect(adds('mcp.input.ignored_key')).toEqual([]);
+        expect(debugLines("dropped client-added argument key '_q'")).toEqual([]);
+      },
+    );
+
+    it.each<[label: string, args: Record<string, unknown>, expected: Record<string, unknown>]>([
+      ['declares no such key', { mode: ' byId ', _q: 'x' }, { mode: 'byId' }],
+      [
+        'has that key from the caller',
+        { mode: 'BYNAME', query: 'y', _q: 'x' },
+        { mode: 'byName', query: 'y' },
+      ],
+    ])('is still dropped where the repaired variant %s', async (_label, args, expected) => {
+      const result = await call(underscoreUnion, args);
+
+      expect(result.isError).toBeUndefined();
+      expect(seen).toEqual(expected);
+      expect(adds('mcp.input.ignored_key')).toEqual([
+        { 'mcp.tool.name': underscoreUnion.name, 'mcp.input.ignore_rule': 'underscore_prefix' },
+      ]);
+      expect(adds('mcp.input.aliased')).toEqual([]);
+    });
+
+    it.each([
+      ['a number the target refuses', { mode: 'BYNAME' }, 7, 'number'],
+      ['a boolean', { mode: ' byName ' }, true, 'boolean'],
+    ])(
+      "gets the answer its target's own name gets, carrying %s",
+      async (_label, tag, value, type) => {
+        const own = await call(underscoreUnion, { ...tag, query: value });
+        counterAdds.length = 0;
+        const result = await call(underscoreUnion, { ...tag, _q: value });
+
+        expect(seen).toBeUndefined();
+        expect(envelope(result).message).toBe(envelope(own).message);
+        expect(envelope(result).data?.recovery?.hint).toBe(
+          `Send query as a string, not a ${type}. Validated _q as query.`,
+        );
+        expect(adds('mcp.input.aliased')).toEqual([
+          rewrote(underscoreUnion.name, 'query', 'declared'),
+        ]);
+        expect(adds('mcp.input.ignored_key')).toEqual([]);
+        expect(adds('mcp.input.coerced')).toEqual([]);
+      },
+    );
+
+    it.each<
+      [
+        label: string,
+        definition: unknown,
+        args: Record<string, unknown>,
+        expected: Record<string, unknown>,
+      ]
+    >([
+      [
+        'an underscore spelling, once a tag is respelled',
+        underscoreUnion,
+        { mode: 'BYNAME', _query: 'x' },
+        { mode: 'byName', query: 'x' },
+      ],
+      [
+        'an underscore spelling, beside a respelled option',
+        filters,
+        { sort: 'DATE', _max_results: 5 },
+        { sort: 'date', maxResults: 5 },
+      ],
+      [
+        'an alias the ignore list names, beside a respelled option',
+        filters,
+        { sort: 'DATE', toolCallId: 'x' },
+        { sort: 'date', query: 'x' },
+      ],
+      [
+        'an underscore spelling, beside an alias whose value is respelled',
+        filters,
+        { _sort: 'DATE', _query: 'x' },
+        { sort: 'date', query: 'x' },
+      ],
+      [
+        'an underscore spelling, beside a blank that is deleted',
+        readOnlyFilters,
+        { sort: '', _query: 'x' },
+        { query: 'x' },
+      ],
+    ])('reaches the handler sent as %s', async (_label, definition, args, expected) => {
+      const result = await call(definition, args);
+
+      expect(result.isError).toBeUndefined();
+      expect(seen).toStrictEqual(expected);
+      expect(adds('mcp.input.coerced')).toHaveLength(1);
+      expect(adds('mcp.input.ignored_key')).toEqual([]);
+    });
+
+    it('is rejected on its value where the target refuses it, beside a respelled option', async () => {
+      const result = await call(filters, { sort: 'DATE', _max_results: 500 });
+
+      expect(seen).toBeUndefined();
+      expect(envelope(result).data?.issues).toEqual([
+        expect.objectContaining({ code: 'too_big', path: ['maxResults'] }),
+      ]);
+      expect(envelope(result).data?.input).toEqual({
+        aliased: [{ alias: '_max_results', target: 'maxResults' }],
+        ignored: [],
+      });
+      expect(adds('mcp.input.coerced')).toEqual([]);
+    });
+
+    it('stays dropped as an undeclared spelling where no string is respelled and no blank deleted', async () => {
+      const result = await call(filters, { maxResults: '5', _query: 'x' });
+
+      expect(result.isError).toBeUndefined();
+      expect(seen).toEqual({ maxResults: 5 });
+      expect(adds('mcp.input.ignored_key')).toHaveLength(1);
+    });
+
+    it.each<
+      [
+        label: string,
+        definition: unknown,
+        args: Record<string, unknown>,
+        expected: Record<string, unknown>,
+      ]
+    >([
+      ['a tag read as a number', taggedBy(1, 2), { mode: '1', _q: true }, { mode: 1 }],
+      ['a deleted null', filters, { query: null, _q: true }, {}],
+    ])(
+      'never costs a call %s validates, when the target refuses its value',
+      async (_label, definition, args, expected) => {
+        const result = await call(definition, args);
+
+        expect(result.isError).toBeUndefined();
+        expect(seen).toStrictEqual(expected);
+        expect(adds('mcp.input.coerced')).toHaveLength(1);
+        expect(adds('mcp.input.ignored_key')).toHaveLength(1);
+        expect(adds('mcp.input.aliased')).toEqual([]);
+      },
+    );
+
+    it('keeps every key the alias-first retry read when a repair validates that retry', async () => {
+      const definition = tool('prevalidation_required_filter', {
+        description: 'Requires the key two underscore-prefixed aliases name.',
+        input: z.object({
+          query: z.string().describe('Search query.'),
+          maxResults: z.number().optional().describe('Most results.'),
+        }),
+        inputAliases: { _q: 'query', _find: 'query' },
+        output: ok,
+        handler: record,
+      });
+      const result = await call(definition, { _q: 7, _find: 'x', _max_results: 5 });
+
+      expect(result.isError).toBeUndefined();
+      expect(seen).toEqual({ query: '7', maxResults: 5 });
+      expect(debugLines("dropped client-added argument key '_find'")).toHaveLength(1);
+    });
+
+    it.each<
+      [
+        label: string,
+        definition: unknown,
+        args: Record<string, unknown>,
+        kind: string,
+        moves: number,
+      ]
+    >([
+      ['"" at its target', readOnlyFilters, { query: '', _q: 'Ada' }, 'blank_as_absent', 1],
+      ['null at its target', filters, { query: null, _q: 'Ada' }, 'null_as_absent', 1],
+      ['"" under another alias', readOnlyFilters, { _q: '', _find: 'Ada' }, 'blank_as_absent', 2],
+      ['null under another alias', filters, { _q: null, _find: 'Ada' }, 'null_as_absent', 2],
+    ])(
+      'takes the place of %s, which reads as unset',
+      async (_label, definition, args, kind, moves) => {
+        const result = await call(definition, args);
+
+        expect(result.isError).toBeUndefined();
+        expect(seen).toStrictEqual({ query: 'Ada' });
+        expect(adds('mcp.input.coerced')).toEqual([
+          { 'mcp.tool.name': 'prevalidation_filters', 'mcp.input.coercion': kind },
+        ]);
+        expect(adds('mcp.input.aliased')).toEqual(
+          Array.from({ length: moves }, () =>
+            rewrote('prevalidation_filters', 'query', 'declared'),
+          ),
+        );
+        expect(adds('mcp.input.ignored_key')).toEqual([]);
+      },
+    );
+
+    it('stays dropped, when blank, beside another name for its target and a respelled option', async () => {
+      const result = await call(readOnlyFilters, { _q: '', text: 'Ada', sort: 'DATE' });
+
+      expect(result.isError).toBeUndefined();
+      expect(seen).toStrictEqual({ sort: 'date', query: 'Ada' });
+      expect(adds('mcp.input.coerced')).toHaveLength(1);
+      expect(debugLines("dropped client-added argument key '_q'")).toHaveLength(1);
+    });
+
+    it.each<
+      [
+        label: string,
+        definition: unknown,
+        args: Record<string, unknown>,
+        input: InputHandlingOptions | undefined,
+      ]
+    >([
+      ['a tool that writes', filters, { query: '', _q: 'Ada' }, undefined],
+      ['blankAsUnset: false', readOnlyFilters, { query: '', _q: 'Ada' }, { blankAsUnset: false }],
+      ['coerce: false', readOnlyFilters, { query: null, _q: 'Ada' }, { coerce: false }],
+    ])(
+      'is named beside its target where that value is not read as unset, on %s',
+      async (_label, definition, args, input) => {
+        const result = await call(definition, args, input);
+
+        expect(seen).toBeUndefined();
+        expect(envelope(result).data?.recovery?.hint).toMatch(
+          /_q is an alias of query; send one of them, not both\.$/,
+        );
+      },
+    );
+
+    it('leaves a value the target takes in place, blank or not', async () => {
+      const definition = toolTaking(z.object({ note: z.string().optional(), sort: SORT }), {
+        readOnlyHint: true,
+      });
+      const result = await call(definition, { note: '', _note: 'Ada', sort: 'DATE' });
+
+      expect(result.isError).toBeUndefined();
+      expect(seen).toEqual({ note: '', sort: 'date' });
+    });
+
+    it('costs a valid call no second parse, a dropped client key included', async () => {
+      const parses = vi.spyOn(filters.input, 'safeParse');
+      try {
+        await call(filters, { query: 'x', sort: 'date' });
+        await call(filters, { query: 'x', sort: 'date', _trace: 1 });
+
+        expect(parses).toHaveBeenCalledTimes(2);
+      } finally {
+        parses.mockRestore();
+      }
+    });
+  });
+
+  // -----------------------------------------------------------------------
   // #639 — an alias sent beside its target is named as one, not as unknown
   // -----------------------------------------------------------------------
 

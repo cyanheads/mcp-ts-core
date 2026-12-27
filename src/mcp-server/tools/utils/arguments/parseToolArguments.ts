@@ -22,9 +22,12 @@ import {
 } from './prevalidation.js';
 import { argumentRejection } from './rejection.js';
 import {
+  anyYields,
   applyRepairs,
   heldRepairs,
+  inKindOrder,
   type RepairedArguments,
+  type RepairGates,
   repairAsSent,
   repairRepresentations,
   sameValue,
@@ -92,6 +95,11 @@ export interface ParseToolArgumentsOptions {
  * (#717). When the attempt fails and its drop discarded a key,
  * {@link prevalidateAliasFirst} reruns the stages alias-first and the same
  * parse-then-repair runs on the result, kept only if it validates (#563).
+ * Both read what a dropped key stands for off the arguments as sent, so an
+ * attempt a repair validated is read once more against what that parse accepted
+ * ({@link SettledArguments}): a call that needed a string respelled or a `""`
+ * deleted never loses a value sent under a name the tool reads, unless another
+ * name holds that key.
  * {@link recordPrevalidation} then counts and logs the attempt the handler
  * receives, so a call an earlier attempt settles is untouched by the retry.
  * When nothing validates, the last attempt's rejection is thrown — the
@@ -134,7 +142,7 @@ export function parseToolArguments<TDefinition extends AnyToolDefinition>(
   return accept(
     def,
     first,
-    { success: true, data: parsed.data, coerced: NO_COERCIONS },
+    { success: true, args: first.args, data: parsed.data, coerced: NO_COERCIONS },
     options.context,
   );
 }
@@ -145,8 +153,8 @@ const NO_COERCIONS: readonly CoercionKind[] = [];
 /**
  * {@link parseToolArguments} once the first parse has failed, or the stages
  * changed something: the repair, the alias a drop lost, the alias-first retry,
- * and the rejection. Kept out of the function nearly every call runs, which
- * then allocates nothing past the parse.
+ * the second reading a repair calls for, and the rejection. Kept out of the
+ * function nearly every call runs, which then allocates nothing past the parse.
  */
 function settle<TDefinition extends AnyToolDefinition>(
   def: TDefinition,
@@ -160,22 +168,49 @@ function settle<TDefinition extends AnyToolDefinition>(
    * read paths through the same transforms, which then run once per value (#599).
    */
   const transforms: TransformCache = new Map();
-  const parseAttempt = (args: unknown, parse = def.input.safeParse(args)): ParsedAttempt =>
-    parse.success
-      ? { success: true, data: parse.data, coerced: NO_COERCIONS }
-      : repairAttempt(def, args, parse.error, options.input, transforms);
+  const gates = repairGates(def, options.input);
+  const parseAttempt = (
+    { args, unset }: PrevalidatedArguments,
+    parse = def.input.safeParse(args),
+  ): ParsedAttempt => {
+    const parsed: ParsedAttempt = parse.success
+      ? { success: true, args, data: parse.data, coerced: NO_COERCIONS }
+      : repairAttempt(def, args, parse.error, gates, transforms);
+    return parsed.success && unset
+      ? { ...parsed, coerced: inKindOrder(new Set([...unset, ...parsed.coerced])) }
+      : parsed;
+  };
 
   let attempt = first;
-  let parsed = parseAttempt(first.args, firstParse);
+  let parsed = parseAttempt(first, firstParse);
   const filled = parsed.success && prevalidateFillingDropped(def, input, first, options.input);
   if (filled) {
     attempt = filled;
-    parsed = parseAttempt(filled.args);
+    parsed = parseAttempt(filled);
   }
   const retry = !parsed.success && prevalidateAliasFirst(def, input, attempt, options.input);
   if (retry) {
     attempt = retry;
-    parsed = parseAttempt(retry.args);
+    parsed = parseAttempt(retry);
+  }
+  if (gates && parsed.success && parsed.coerced.length > 0) {
+    /**
+     * What a dropped key stands for was read from the arguments as sent, and
+     * the repair can change that. A call only a respelled string or a deleted
+     * `""` makes valid would have failed without it, so it is retried
+     * alias-first and gets that answer. One another repair makes valid only has
+     * its declared aliases filled, and keeps the value it has when that fails.
+     */
+    const settled = { args: parsed.args, gates };
+    const yielding = anyYields(parsed.coerced);
+    const reread = yielding
+      ? prevalidateAliasFirst(def, input, attempt, options.input, settled)
+      : !retry && prevalidateFillingDropped(def, input, attempt, options.input, settled);
+    const reparsed = reread && parseAttempt(reread);
+    if (reparsed && (yielding || reparsed.success)) {
+      attempt = reread;
+      parsed = reparsed;
+    }
   }
   if (parsed.success) return accept(def, attempt, parsed, options.context);
 
@@ -188,13 +223,29 @@ type InputParse = ReturnType<AnyToolDefinition['input']['safeParse']>;
 
 /** What {@link repairAttempt} decided for one ordering of the pre-parse stages. */
 type ParsedAttempt =
-  | { readonly coerced: readonly CoercionKind[]; readonly data: unknown; readonly success: true }
+  | {
+      /** The arguments the schema accepted, repairs written. */
+      readonly args: unknown;
+      readonly coerced: readonly CoercionKind[];
+      readonly data: unknown;
+      readonly success: true;
+    }
   | {
       /** The arguments `error` came from, which the message and the hint read. */
       readonly args: unknown;
       readonly error: ZodError;
       readonly success: false;
     };
+
+/** What the definition and the server's switches let a repair do, or `undefined` when the repair is off. */
+function repairGates(
+  def: AnyToolDefinition,
+  options: InputHandlingOptions | undefined,
+): RepairGates | undefined {
+  if (options?.coerce === false) return;
+  const readOnly = def.annotations?.readOnlyHint === true;
+  return { blankAsUnset: readOnly && options?.blankAsUnset !== false, readOnly };
+}
 
 /**
  * Repairs one attempt's arguments, whose parse failed with `error`, once and
@@ -238,22 +289,21 @@ function repairAttempt(
   def: AnyToolDefinition,
   args: unknown,
   error: ZodError,
-  options: InputHandlingOptions | undefined,
+  gates: RepairGates | undefined,
   transforms: TransformCache,
 ): ParsedAttempt {
   const asSent = { success: false, args, error } as const;
-  if (options?.coerce === false) return asSent;
+  if (!gates) return asSent;
 
   const original = repairAsSent(args, error.issues);
   const originalParse = original && reparse(def, original.args);
   if (original && originalParse?.success) {
-    return { success: true, data: originalParse.data, coerced: original.kinds };
+    return acceptedAs(original, originalParse.data);
   }
   // A repair that writes the same arguments as the original one fails the same way.
   const parseRepaired = (repaired: unknown) =>
     original && sameValue(repaired, original.args) ? originalParse : reparse(def, repaired);
 
-  const readOnly = def.annotations?.readOnlyHint === true;
   // The original repair, when it is every repair the substitution would make, is the substitution.
   const repair: RepairedArguments =
     original?.exhaustive && readsAsSent(def.input)
@@ -263,7 +313,7 @@ function repairAttempt(
           renderedIssues(error.issues),
           def.input,
           transforms,
-          { blankAsUnset: readOnly && options?.blankAsUnset !== false, readOnly },
+          gates,
           original,
         );
   for (const asSpelled of repair.asSpelled ?? []) {
@@ -296,19 +346,23 @@ function parsePlacements(
   sent: unknown,
   parse: (args: unknown) => InputParse | undefined,
 ): ParsedAttempt | undefined {
-  const { args, inPlace, kinds, repairs, unaided } = repair;
-  if (inPlace) {
-    const placed = parse(inPlace.args);
-    if (placed?.success) return { success: true, data: placed.data, coerced: inPlace.kinds };
-  }
-  if (repairs.length === 0 || sameValue(args, sent)) return;
-  const substituted = parse(args);
-  if (substituted?.success) return { success: true, data: substituted.data, coerced: kinds };
-  if (unaided) {
-    const alone = parse(unaided.args);
-    if (alone?.success) return { success: true, data: alone.data, coerced: unaided.kinds };
-  }
-  return substituted && { success: false, args, error: substituted.error };
+  const { inPlace, repairs, unaided } = repair;
+  const placed = inPlace && parse(inPlace.args);
+  if (inPlace && placed?.success) return acceptedAs(inPlace, placed.data);
+  if (repairs.length === 0 || sameValue(repair.args, sent)) return;
+  const substituted = parse(repair.args);
+  if (substituted?.success) return acceptedAs(repair, substituted.data);
+  const alone = unaided && parse(unaided.args);
+  if (unaided && alone?.success) return acceptedAs(unaided, alone.data);
+  return substituted && { success: false, args: repair.args, error: substituted.error };
+}
+
+/** The attempt a parse of one repair's arguments accepted. */
+function acceptedAs(
+  { args, kinds }: Pick<RepairedArguments, 'args' | 'kinds'>,
+  data: unknown,
+): ParsedAttempt {
+  return { success: true, args, data, coerced: kinds };
 }
 
 /**
