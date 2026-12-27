@@ -251,7 +251,7 @@ describe('decodeBody', () => {
     expect(source.cancelled).toEqual([failure]);
   });
 
-  it('reads past zeros after a gzip body, and fails on any other bytes after it', async () => {
+  it('reads past zeros after a gzip body, and fails on text after it', async () => {
     const followedBy = (tail: Buffer) => decode('gzip', upstream([Buffer.concat([gzip, tail])]));
 
     expect(await read(followedBy(Buffer.alloc(16)))).toBe(text);
