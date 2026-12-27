@@ -346,7 +346,7 @@ describe('classifyDuckdbError · execution-time data errors (#451)', () => {
 
     const readOnly = classifyDuckdbError(new Error(MEASURED.readOnlyTransactionWrite)) as McpError;
     expect((readOnly.data as { recovery: { hint: string } }).recovery.hint).toBe(
-      "Send a read-only SELECT over the staged tables — list them with this server's dataframe-describe tool. This surface reads no files and cannot create, alter, or drop anything.",
+      'Send a read-only SELECT over the staged tables, by the names the tools that staged them returned. This surface reads no files and cannot create, alter, or drop anything.',
     );
   });
 });
@@ -439,7 +439,7 @@ describe('classifyDuckdbError · out-of-memory messages', () => {
 describe('classifyDuckdbError · a table missing while a statement runs', () => {
   /** The recovery query() gives a missing table. */
   const MISSING_TABLE_HINT =
-    "Re-run the tool that produced this table to stage it again, or list the currently staged tables with this server's dataframe-describe tool.";
+    'Re-run the tool that produced this table to stage it again, or check the name against the one that tool returned.';
 
   // Measured from DuckDB v2.0.0: an export's count and an import's COPY of a
   // view whose table was dropped.
@@ -575,7 +575,7 @@ describe('name clashes a CTAS or a view definition raises (#891)', () => {
       reason: 'register_as_clash',
       tableName: 'df__SAME',
       recovery: {
-        hint: "A table or view with this name is already staged on the canvas. Use another name for the result, or query the staged one if it holds what you need — list what is staged with this server's dataframe-describe tool.",
+        hint: "A table or view with this name is already staged on the canvas. Use another name for the result, or query the staged one if it holds what you need — describe it by this name with this server's dataframe-describe tool.",
       },
     });
     expect(mcp.literals).toEqual(['df__SAME']);
@@ -632,7 +632,7 @@ describe('viewUnreadableError · the views it names (#863)', () => {
 
 /** The `invalid_sql` reason's own hint: the binder named a column, a grouping, or a signature. */
 const BINDER_HINT =
-  "Correct the column or function the message names; list the staged columns with this server's dataframe-describe tool.";
+  "Correct the column or function the message names; describe the table by its name with this server's dataframe-describe tool to see its columns.";
 
 /** The recovery for a binder error that asks for an explicit cast: the column is right and its type is not. */
 const CAST_HINT =
@@ -709,7 +709,7 @@ describe('prepareFailureRecovery · one hint per engine class (#803)', () => {
       (message) =>
         [
           message,
-          "Correct the function, type, collation, or schema name the message reports missing — list the staged tables with this server's dataframe-describe tool.",
+          'Correct the function, type, collation, or schema name the message reports missing. Staged tables go by the names the tools that staged them returned.',
         ] as const,
     ),
     ...[
@@ -726,7 +726,7 @@ describe('prepareFailureRecovery · one hint per engine class (#803)', () => {
     ),
     [
       'IO Error: No files found that match the pattern "[path]/missing.csv"',
-      "Send a read-only SELECT over the staged tables — list them with this server's dataframe-describe tool. This surface reads no files and cannot create, alter, or drop anything.",
+      'Send a read-only SELECT over the staged tables, by the names the tools that staged them returned. This surface reads no files and cannot create, alter, or drop anything.',
     ],
     ['Not implemented Error: some construct', BINDER_HINT],
   ] as const;
@@ -843,7 +843,7 @@ const CONSTANT_ARGUMENT_HINT =
 
 /** The prepare-time `Catalog Error` recovery. */
 const CATALOG_HINT =
-  "Correct the function, type, collation, or schema name the message reports missing — list the staged tables with this server's dataframe-describe tool.";
+  'Correct the function, type, collation, or schema name the message reports missing. Staged tables go by the names the tools that staged them returned.';
 
 describe('engine-message classification cost', () => {
   it(
@@ -906,7 +906,7 @@ describe('engine-message classification cost', () => {
           BINDER_HINT,
           PARSE_HINT,
           CATALOG_HINT,
-          "Send a read-only SELECT over the staged tables — list them with this server's dataframe-describe tool. This surface reads no files and cannot create, alter, or drop anything.",
+          'Send a read-only SELECT over the staged tables, by the names the tools that staged them returned. This surface reads no files and cannot create, alter, or drop anything.',
           BINDER_HINT,
           CATALOG_HINT,
           CATALOG_HINT,

@@ -2,9 +2,11 @@
  * @fileoverview Canvas lifecycle registry. Keys canvases by (tenantId, canvasId),
  * generates crypto-secure 10-char URL-safe IDs, enforces a sliding 24h TTL
  * with a 7-day absolute cap, runs a periodic sweeper, and caps active canvases
- * per tenant (default 100). Also tracks per-table TTLs; the sweep loop drops
- * expired tables before evaluating canvas-level expiry. Public access is gated
- * by {@link DataCanvas}.
+ * per tenant (default 500), where a mint can evict the least recently used idle
+ * canvas. Also tracks per-table TTLs; the sweep loop drops expired tables before
+ * evaluating canvas-level expiry, then reads each open canvas's engine memory
+ * when a metric reports it. Counts each canvas's creation, refusal, and end as
+ * `mcp.canvas.events`. Public access is gated by {@link DataCanvas}.
  * @module src/services/canvas/core/CanvasRegistry
  */
 
@@ -20,12 +22,15 @@ import {
 import { defaultRecovery } from '@/utils/internal/error-handler/defaultRecovery.js';
 import { CANVAS_CAPACITY_EXHAUSTED_REASON } from '@/utils/internal/error-handler/mappings.js';
 import { logger } from '@/utils/internal/logger.js';
+import { RefusalLog } from '@/utils/internal/refusalLog.js';
 import {
   type RequestContext,
   requestContextService,
   withExtra,
 } from '@/utils/internal/requestContext.js';
 import { IdGenerator } from '@/utils/security/idGenerator.js';
+import { ATTR_MCP_CANVAS_EVENT } from '@/utils/telemetry/attributes.js';
+import { createCounter } from '@/utils/telemetry/metrics.js';
 import type { AcquireOptions, TableInfo } from '../types.js';
 import type { IDataCanvasProvider } from './IDataCanvasProvider.js';
 
@@ -61,6 +66,16 @@ export const CanvasIdSchema = z
     'Canvas ID as an earlier response on this server returned it — exactly 10 characters of letters, digits, hyphens, and underscores.',
   );
 
+/** How an open canvas ends. A caller's drop and a shutdown both count as `dropped`. */
+type CanvasEnding = 'dropped' | 'evicted' | 'expired';
+
+let canvasEvents: ReturnType<typeof createCounter> | undefined;
+
+function countEvent(event: CanvasEnding | 'created' | 'refused'): void {
+  canvasEvents ??= createCounter('mcp.canvas.events', 'Canvas lifecycle events', '{events}');
+  canvasEvents.add(1, { [ATTR_MCP_CANVAS_EVENT]: event });
+}
+
 /** Per-table expiry bookkeeping entry (only present for tables registered with `ttlMs`). */
 interface TableExpiryRecord {
   /** Resolved wall-clock expiry — recomputed on every table touch. */
@@ -75,7 +90,14 @@ interface CanvasRecord {
   createdAt: number;
   /** Resolved `expiresAt` — recomputed on every touch. */
   expiresAt: number;
+  /** The last use: an acquire, or the start or end of an operation. */
   lastAccessedAt: number;
+  /** Engine memory when a sweep last read it, and 0 until one has. */
+  memoryBytes: number;
+  /** Whether its mint finished. One that has not counts as neither `created` nor ended. */
+  opened: boolean;
+  /** Operations running now — see {@link CanvasRegistry.beginOperation}. */
+  operations: number;
   /** Per-table expiry entries, keyed by table name. Only present for tables with a ttlMs. */
   tableTtl: Map<string, TableExpiryRecord>;
   tenantId: string;
@@ -87,6 +109,13 @@ export interface CanvasRegistryOptions {
   absoluteCapMs: number;
   /** Maximum active canvases per tenant. Default 500. */
   maxCanvasesPerTenant: number;
+  /**
+   * Idle time in milliseconds after which a mint at the cap may evict the
+   * tenant's least recently used canvas, unless an operation is running on it.
+   * Unset, a mint at the cap is refused. For a tenant many callers share, where
+   * the one refused holds no canvas of its own to reuse.
+   */
+  reclaimIdleMs?: number;
   /** Sweeper interval in milliseconds. Default 60s. Set to 0 to disable. */
   sweeperIntervalMs: number;
   /** Sliding TTL in milliseconds. Default 24h. */
@@ -125,6 +154,11 @@ export class CanvasRegistry {
   private readonly byTenant = new Map<string, Set<string>>();
   private sweeperTimer: ReturnType<typeof setInterval> | undefined;
   private isShuttingDown = false;
+  /** Set by the first {@link memoryBytes} call. Until then no sweep reads an engine. */
+  private memoryReported = false;
+  /** Whether a {@link readMemory} pass is running. */
+  private readingMemory = false;
+  private readonly refusals: RefusalLog;
 
   constructor(
     private readonly provider: IDataCanvasProvider,
@@ -132,6 +166,7 @@ export class CanvasRegistry {
     /** Injected for tests. Defaults to `Date.now`. */
     private readonly clock: () => number = Date.now,
   ) {
+    this.refusals = new RefusalLog('Canvas refused: its tenant is at the canvas cap.', clock);
     if (options.sweeperIntervalMs > 0) {
       this.sweeperTimer = setInterval(() => void this.sweep(), options.sweeperIntervalMs);
       this.sweeperTimer.unref?.();
@@ -142,7 +177,9 @@ export class CanvasRegistry {
    * Resolve an existing canvas or create a new one when `maybeId` is omitted
    * or the supplied id is unknown for the caller's tenant.
    *
-   * - Omitted id → create fresh, return `isNew: true`.
+   * - Omitted id → create fresh, return `isNew: true`. At the tenant's cap, evict
+   *   an idle canvas first, or throw `RateLimited`
+   *   (`reason: 'canvas_capacity_exhausted'`) when there is none to evict.
    * - Malformed id → throw `ValidationError` (`reason: 'canvas_id_malformed'`),
    *   before any lookup.
    * - Unknown id → throw `NotFound` (`reason: 'canvas_not_found'` + recovery hint).
@@ -157,16 +194,11 @@ export class CanvasRegistry {
     options?: AcquireOptions,
   ): Promise<AcquireResult> {
     options?.signal?.throwIfAborted();
-    if (this.isShuttingDown) {
-      throw notFound('Canvas registry is shutting down.');
-    }
+    this.assertOpen();
 
     if (maybeId !== undefined) {
       assertCanvasIdShape(maybeId);
-      const record = this.lookup(maybeId, tenantId);
-      if (!record) {
-        throw canvasNotFound(maybeId);
-      }
+      const record = this.lookupOrThrow(maybeId, tenantId);
       this.touch(record);
       return {
         canvasId: record.canvasId,
@@ -176,8 +208,12 @@ export class CanvasRegistry {
       };
     }
 
-    this.enforceTenantCap(tenantId);
+    const idle = this.enforceTenantCap(tenantId, context);
     const canvasId = this.mintId();
+    // The evicted canvas leaves the maps before `evict` first awaits, and the new
+    // one enters them in the same synchronous run, so mints at once can neither
+    // pass the cap nor evict the same canvas.
+    const eviction = idle && this.evict(idle, context);
     const now = this.clock();
     const record: CanvasRecord = {
       canvasId,
@@ -185,22 +221,37 @@ export class CanvasRegistry {
       createdAt: now,
       lastAccessedAt: now,
       expiresAt: now + this.options.ttlMs,
+      memoryBytes: 0,
+      opened: false,
+      operations: 0,
       tableTtl: new Map(),
     };
     this.canvases.set(canvasId, record);
     this.indexByTenant(tenantId, canvasId);
 
     try {
+      if (eviction) {
+        // The evicted engine's memory is released before a new one takes any.
+        await eviction;
+        options?.signal?.throwIfAborted();
+        // A provider that shut down meanwhile would start an engine nothing closes.
+        this.assertOpen();
+      }
       await this.provider.initCanvas(canvasId, context);
       // `initCanvas` has no signal parameter, so re-check immediately after
       // it settles and roll back any resources created while cancellation was
       // pending.
       options?.signal?.throwIfAborted();
     } catch (error) {
-      await this.destroy(record, context);
+      await this.destroy(record, context, 'dropped');
       throw error;
     }
 
+    // Not when a sweep or a shutdown removed the canvas while its engine was starting.
+    if (this.canvases.has(canvasId)) {
+      record.opened = true;
+      countEvent('created');
+    }
     logger.debug('Canvas created.', {
       ...withExtra(context, { canvasId, provider: this.provider.name }),
       tenantId,
@@ -220,12 +271,27 @@ export class CanvasRegistry {
    * before every op so individual operations slide the canvas window.
    */
   touchOrThrow(canvasId: string, tenantId: string): string {
-    const record = this.lookup(canvasId, tenantId);
-    if (!record) {
-      throw canvasNotFound(canvasId);
-    }
+    const record = this.lookupOrThrow(canvasId, tenantId);
     this.touch(record);
     return new Date(record.expiresAt).toISOString();
+  }
+
+  /**
+   * Count an operation as running on the canvas until the caller's `using` scope
+   * exits, on return or throw. A canvas with one running is never evicted at the
+   * cap, and its idle time starts when the last one ends. The end extends no
+   * expiry, so the one already reported stays right. Throws `NotFound` when the
+   * canvas is gone or expired.
+   */
+  beginOperation(canvasId: string, tenantId: string): Disposable {
+    const record = this.lookupOrThrow(canvasId, tenantId);
+    record.operations += 1;
+    return {
+      [Symbol.dispose]: () => {
+        record.operations -= 1;
+        record.lastAccessedAt = this.clock();
+      },
+    };
   }
 
   /**
@@ -234,10 +300,7 @@ export class CanvasRegistry {
    * {@link CanvasInstance} on table-scoped ops (`registerTable`, `query`).
    */
   touchWithTable(canvasId: string, tenantId: string, tableName: string): string {
-    const record = this.lookup(canvasId, tenantId);
-    if (!record) {
-      throw canvasNotFound(canvasId);
-    }
+    const record = this.lookupOrThrow(canvasId, tenantId);
     this.touch(record);
     this.touchTableRecord(record, tableName);
     return new Date(record.expiresAt).toISOString();
@@ -255,10 +318,7 @@ export class CanvasRegistry {
     primaryTable: string | undefined,
     sqlText: string,
   ): string {
-    const record = this.lookup(canvasId, tenantId);
-    if (!record) {
-      throw canvasNotFound(canvasId);
-    }
+    const record = this.lookupOrThrow(canvasId, tenantId);
     this.touch(record);
     if (primaryTable !== undefined) {
       this.touchTableRecord(record, primaryTable);
@@ -329,7 +389,7 @@ export class CanvasRegistry {
     assertCanvasIdShape(canvasId);
     const record = this.lookup(canvasId, tenantId);
     if (!record) return false;
-    await this.destroy(record, context);
+    await this.destroy(record, context, 'dropped');
     return true;
   }
 
@@ -348,6 +408,22 @@ export class CanvasRegistry {
     return this.canvases.size;
   }
 
+  /** Whether {@link memoryBytes} can report anything: it needs a sweep, and a provider that reads its engines. */
+  get measuresMemory(): boolean {
+    return this.options.sweeperIntervalMs > 0 && this.provider.memoryBytes !== undefined;
+  }
+
+  /**
+   * Engine memory of the open canvases in bytes, as the sweep last read each. The
+   * first call starts that reading; no call queries an engine itself.
+   */
+  memoryBytes(): number {
+    this.memoryReported = true;
+    let total = 0;
+    for (const record of this.canvases.values()) total += record.memoryBytes;
+    return total;
+  }
+
   /** Stop the sweeper and tear down every active canvas. Idempotent. */
   async shutdown(context: RequestContext): Promise<void> {
     if (this.isShuttingDown) return;
@@ -357,7 +433,7 @@ export class CanvasRegistry {
       this.sweeperTimer = undefined;
     }
     const records = Array.from(this.canvases.values());
-    await Promise.allSettled(records.map((r) => this.destroy(r, context)));
+    await Promise.allSettled(records.map((r) => this.destroy(r, context, 'dropped')));
     await this.provider.shutdown();
   }
 
@@ -378,6 +454,8 @@ export class CanvasRegistry {
    * dropped via `provider.drop()` and their bookkeeping cleared. Then the
    * existing canvas-level check runs — the two clocks are fully independent;
    * a canvas survives a table drop as long as its own window is still live.
+   * Last, once {@link memoryBytes} has been called, each open canvas's engine
+   * memory is read, so a read that waits holds up no expiry.
    *
    * @internal Test/diagnostic hook — also called by the periodic sweeper timer.
    */
@@ -432,17 +510,55 @@ export class CanvasRegistry {
         expired.push(record);
       }
     }
-    if (expired.length === 0) return;
-    await Promise.allSettled(expired.map((r) => this.destroy(r, sweepContext)));
-    logger.debug(
-      'Canvas sweeper destroyed expired canvases.',
-      withExtra(sweepContext, { destroyedCount: expired.length }),
-    );
+    if (expired.length > 0) {
+      await Promise.allSettled(expired.map((r) => this.destroy(r, sweepContext, 'expired')));
+      logger.info(
+        'Canvas sweeper destroyed expired canvases.',
+        withExtra(sweepContext, {
+          destroyedCount: expired.length,
+          activeCount: this.canvases.size,
+        }),
+      );
+    }
+
+    // --- Pass 3: engine memory ---
+    if (this.memoryReported) await this.readMemory(sweepContext);
   }
 
   // ---------------------------------------------------------------------
   // Internals
   // ---------------------------------------------------------------------
+
+  /**
+   * Read each open canvas's engine memory into its record, one canvas at a time,
+   * so the pass never fills the thread pool that callers' queries run on. A read
+   * can still wait there behind long queries, and a sweep that finds the last
+   * pass waiting starts no other. A reading is not a use of the canvas: it moves
+   * neither its expiry nor its idle time. One that fails keeps the last value.
+   */
+  private async readMemory(context: RequestContext): Promise<void> {
+    if (this.readingMemory || !this.provider.memoryBytes) return;
+    this.readingMemory = true;
+    try {
+      for (const record of [...this.canvases.values()]) {
+        if (this.isShuttingDown) return;
+        if (!record.opened || this.canvases.get(record.canvasId) !== record) continue;
+        try {
+          record.memoryBytes = await this.provider.memoryBytes(record.canvasId);
+        } catch (err) {
+          logger.debug(
+            'Canvas memory read failed; the last reading stands.',
+            withExtra(context, {
+              canvasId: record.canvasId,
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          );
+        }
+      }
+    } finally {
+      this.readingMemory = false;
+    }
+  }
 
   /**
    * Resolve a live canvas the tenant owns, or `undefined`. Every caller-supplied
@@ -462,6 +578,13 @@ export class CanvasRegistry {
     return record;
   }
 
+  /** {@link lookup}, throwing `NotFound` when the canvas is gone or expired. */
+  private lookupOrThrow(canvasId: string, tenantId: string): CanvasRecord {
+    const record = this.lookup(canvasId, tenantId);
+    if (!record) throw canvasNotFound(canvasId);
+    return record;
+  }
+
   private touch(record: CanvasRecord): void {
     const now = this.clock();
     record.lastAccessedAt = now;
@@ -476,12 +599,21 @@ export class CanvasRegistry {
     entry.expiresAt = this.clock() + entry.ttlMs;
   }
 
+  private assertOpen(): void {
+    if (this.isShuttingDown) {
+      throw notFound('Canvas registry is shutting down.');
+    }
+  }
+
   /**
-   * Refuse a mint once the tenant holds `maxCanvasesPerTenant` canvases.
+   * Hold a mint to `maxCanvasesPerTenant`: `undefined` while the tenant is below
+   * it, at it the canvas to evict for the new one, and a refusal when none
+   * qualifies.
    *
-   * Keeps `RateLimited` — the retry semantics and the HTTP 429 mapping are
-   * right — and carries `reason: 'canvas_capacity_exhausted'` so observers can
-   * tell this local capacity decision from upstream throttling (#275).
+   * The refusal keeps `RateLimited` — the retry semantics and the HTTP 429
+   * mapping are right — and carries `reason: 'canvas_capacity_exhausted'` so
+   * observers can tell this local capacity decision from upstream throttling
+   * (#275).
    *
    * The hint leads with reusing a held id because that is the one reclaim path
    * present in every configuration: under `MCP_AUTH_MODE=none` the tenant
@@ -495,23 +627,50 @@ export class CanvasRegistry {
    * replaces this one. The cap is reached only on the mint path, when
    * `canvas_id` was omitted.
    */
-  private enforceTenantCap(tenantId: string): void {
+  private enforceTenantCap(tenantId: string, context: RequestContext): CanvasRecord | undefined {
+    const { maxCanvasesPerTenant, reclaimIdleMs } = this.options;
     const count = this.byTenant.get(tenantId)?.size ?? 0;
-    if (count >= this.options.maxCanvasesPerTenant) {
-      throw rateLimited(
-        `Tenant has reached the active canvas cap (${this.options.maxCanvasesPerTenant}).`,
-        {
-          reason: CANVAS_CAPACITY_EXHAUSTED_REASON,
-          retryable: true,
-          tenantId,
-          activeCount: count,
-          cap: this.options.maxCanvasesPerTenant,
-          ...defaultRecovery(
-            'Pass a canvas_id you already hold instead of omitting it to create another, or retry once idle canvases pass their TTL.',
-          ),
-        },
-      );
+    if (count < maxCanvasesPerTenant) return;
+    const idle = reclaimIdleMs !== undefined && this.leastRecentlyUsed(tenantId, reclaimIdleMs);
+    if (idle) return idle;
+    countEvent('refused');
+    this.refusals.record(maxCanvasesPerTenant, { ...context, tenantId });
+    throw rateLimited(`Tenant has reached the active canvas cap (${maxCanvasesPerTenant}).`, {
+      reason: CANVAS_CAPACITY_EXHAUSTED_REASON,
+      retryable: true,
+      tenantId,
+      activeCount: count,
+      cap: maxCanvasesPerTenant,
+      ...defaultRecovery(
+        reclaimIdleMs === undefined
+          ? 'Pass a canvas_id you already hold instead of omitting it to create another, or retry once idle canvases pass their TTL.'
+          : `Pass a canvas_id you already hold instead of omitting it to create another, or retry in ${Math.ceil(reclaimIdleMs / 60_000)} minutes, once an idle canvas can be reclaimed.`,
+      ),
+    });
+  }
+
+  /** The tenant's canvas unused for longest, if that is at least `idleMs` and nothing is running on it. */
+  private leastRecentlyUsed(tenantId: string, idleMs: number): CanvasRecord | undefined {
+    const idleSince = this.clock() - idleMs;
+    let oldest: CanvasRecord | undefined;
+    for (const canvasId of this.byTenant.get(tenantId) ?? []) {
+      const record = this.canvases.get(canvasId);
+      if (!record || record.operations > 0 || record.lastAccessedAt > idleSince) continue;
+      if (!oldest || record.lastAccessedAt < oldest.lastAccessedAt) oldest = record;
     }
+    return oldest;
+  }
+
+  /** Destroy an idle canvas to free its slot. The log is the one trace of why its ID stopped resolving. */
+  private evict(record: CanvasRecord, context: RequestContext): Promise<void> {
+    logger.info('Canvas evicted: idle, with its tenant at the canvas cap.', {
+      ...withExtra(context, {
+        canvasId: record.canvasId,
+        idleMs: this.clock() - record.lastAccessedAt,
+      }),
+      tenantId: record.tenantId,
+    });
+    return this.destroy(record, context, 'evicted');
   }
 
   private mintId(): string {
@@ -531,8 +690,18 @@ export class CanvasRegistry {
     set.add(canvasId);
   }
 
-  private async destroy(record: CanvasRecord, context: RequestContext): Promise<void> {
-    this.canvases.delete(record.canvasId);
+  /**
+   * Remove a canvas and release its engine: the one path every ending takes, so
+   * the one place its event is counted. A second call for the same canvas counts
+   * nothing, and neither does the cleanup after a failed mint, whose canvas
+   * never opened.
+   */
+  private async destroy(
+    record: CanvasRecord,
+    context: RequestContext,
+    ending: CanvasEnding,
+  ): Promise<void> {
+    if (this.canvases.delete(record.canvasId) && record.opened) countEvent(ending);
     // Clear per-table bookkeeping so stale entries don't survive a re-use.
     record.tableTtl.clear();
     const set = this.byTenant.get(record.tenantId);

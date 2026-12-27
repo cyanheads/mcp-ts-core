@@ -461,7 +461,8 @@ const ConfigSchema = z
         /**
          * Maximum active canvases per tenant before `RateLimited`. Under
          * `MCP_AUTH_MODE=none` every caller shares one tenant, so this bounds
-         * the whole deployment.
+         * the whole deployment. There, over HTTP, a mint at the cap first evicts
+         * the least recently used canvas idle for 10 minutes or more.
          */
         maxCanvasesPerTenant: z.coerce.number().int().min(1).default(500),
         /** Sliding TTL in milliseconds. Default 24h. */
@@ -478,7 +479,7 @@ const ConfigSchema = z
         sweeperIntervalMs: envTimerMs(0).default(60_000),
         /** Default row cap for `query()` results; a safe integer, as `query()` requires of `rowLimit`. */
         defaultRowLimit: z.coerce.number().int().min(1).default(10_000),
-        /** Number of rows to sniff for schema inference when schema is omitted. */
+        /** Rows read ahead to name and first type a table's columns when schema is omitted; later rows can still change a type. */
         schemaSniffRows: z.coerce.number().int().min(1).default(100),
       })
       .refine((c) => c.absoluteCapMs >= c.ttlMs, {

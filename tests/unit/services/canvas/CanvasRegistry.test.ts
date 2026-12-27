@@ -1,7 +1,7 @@
 /**
  * @fileoverview Tests for the CanvasRegistry — id minting, sliding TTL,
- * 7-day absolute cap, per-tenant cap, and sweeper. The provider is mocked so
- * tests run synchronously without DuckDB.
+ * 7-day absolute cap, per-tenant cap, reclaim at the cap, and sweeper. The
+ * provider is mocked so tests run synchronously without DuckDB.
  * @module tests/unit/canvas/CanvasRegistry.test
  */
 
@@ -18,8 +18,10 @@ import {
 import type { IDataCanvasProvider } from '@/services/canvas/core/IDataCanvasProvider.js';
 import { runToolContract } from '@/testing/index.js';
 import { JsonRpcErrorCode, McpError } from '@/types-global/errors.js';
+import { logger } from '@/utils/internal/logger.js';
 import type { RequestContext } from '@/utils/internal/requestContext.js';
 import { IdGenerator } from '@/utils/security/idGenerator.js';
+import { type InstalledMetricReader, installMetricReader } from '../../../helpers/metric-reader.js';
 
 /** Stub provider — only the lifecycle methods that CanvasRegistry calls are real. */
 function makeStubProvider(): IDataCanvasProvider & {
@@ -586,7 +588,7 @@ describe('CanvasRegistry · per-tenant cap', () => {
       });
     });
 
-    it('recovers through reuse, which is the one path open under MCP_AUTH_MODE=none', async () => {
+    it('recovers through reuse, which is the one path open in every configuration', async () => {
       const hint = (await refusal()).data?.recovery as { hint?: string } | undefined;
 
       // Under the collapsed `default` tenant the occupied slots may belong to
@@ -611,6 +613,308 @@ describe('CanvasRegistry · per-tenant cap', () => {
       expect(err.message).toBe('Tenant has reached the active canvas cap (2).');
       expect(err.message).not.toMatch(/drop unused canvases/i);
     });
+  });
+});
+
+// Issue #253 — every unauthenticated HTTP caller shares one tenant, so a full
+// pool of canvases nobody is using refused callers who had staged nothing.
+describe('CanvasRegistry · reclaim at the cap (#253)', () => {
+  const MINUTE = 60_000;
+  const refused = {
+    code: JsonRpcErrorCode.RateLimited,
+    data: { reason: 'canvas_capacity_exhausted' },
+  };
+  const gone = { code: JsonRpcErrorCode.NotFound, data: { reason: 'canvas_not_found' } };
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** A registry on a clock only `wait` moves, reclaiming a canvas idle for 10 minutes. */
+  function setup(
+    maxCanvasesPerTenant: number,
+    overrides: Partial<CanvasRegistryOptions> = { reclaimIdleMs: 10 * MINUTE },
+  ) {
+    let now = 1_800_000_000_000;
+    const provider = makeStubProvider();
+    const registry = new CanvasRegistry(
+      provider,
+      makeOptions({ maxCanvasesPerTenant, ...overrides }),
+      () => now,
+    );
+    return {
+      provider,
+      registry,
+      mint: (options?: { signal?: AbortSignal }) =>
+        registry.acquire(undefined, 'default', baseContext, options),
+      reuse: (canvasId: string) => registry.acquire(canvasId, 'default', baseContext),
+      wait: (ms: number) => {
+        now += ms;
+      },
+    };
+  }
+
+  /** Leave the provider's next teardown pending until the returned function is called. */
+  function holdTeardown(provider: IDataCanvasProvider): () => void {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    vi.mocked(provider.destroyCanvas).mockReturnValueOnce(promise);
+    return resolve;
+  }
+
+  it('evicts the least recently used canvas once it has been idle for 10 minutes, not before', async () => {
+    const { provider, registry, mint, reuse, wait } = setup(2);
+    const older = await mint();
+    wait(MINUTE);
+    const newer = await mint();
+    wait(MINUTE);
+    await reuse(older.canvasId); // `newer` is the one used longest ago from here
+
+    wait(9 * MINUTE - 1);
+    await expect(mint()).rejects.toMatchObject(refused);
+    expect(provider.destroyCalls).toEqual([]);
+
+    wait(1);
+    const minted = await mint();
+    expect(minted.isNew).toBe(true);
+    expect(provider.destroyCalls).toEqual([newer.canvasId]);
+    expect(registry.countForTenant('default')).toBe(2);
+    await expect(reuse(older.canvasId)).resolves.toMatchObject({ isNew: false });
+  });
+
+  it('answers canvas_not_found, with its re-stage hint, for an ID that was evicted', async () => {
+    const { mint, reuse, wait } = setup(1);
+    const { canvasId } = await mint();
+    wait(10 * MINUTE);
+    await mint();
+
+    await expect(reuse(canvasId)).rejects.toMatchObject({
+      ...gone,
+      data: {
+        ...gone.data,
+        canvasId,
+        recovery: {
+          hint: 'Re-run the tool that produced this canvas_id to stage fresh data, or verify the id was copied correctly.',
+        },
+      },
+    });
+  });
+
+  it('evicts nothing below the cap', async () => {
+    const { provider, mint, wait } = setup(2);
+    await mint();
+    wait(60 * MINUTE);
+    await mint();
+    expect(provider.destroyCalls).toEqual([]);
+  });
+
+  it('refuses however long the canvases were idle when no idle time is set', async () => {
+    const { provider, mint, wait } = setup(1, {});
+    await mint();
+    wait(23 * 60 * MINUTE);
+    await expect(mint()).rejects.toMatchObject(refused);
+    expect(provider.destroyCalls).toEqual([]);
+  });
+
+  it('tells a refused caller to retry in 10 minutes, not at the TTL', async () => {
+    const { mint } = setup(1);
+    await mint();
+    await expect(mint()).rejects.toMatchObject({
+      message: 'Tenant has reached the active canvas cap (1).',
+      data: {
+        retryable: true,
+        activeCount: 1,
+        cap: 1,
+        recovery: {
+          hint: 'Pass a canvas_id you already hold instead of omitting it to create another, or retry in 10 minutes, once an idle canvas can be reclaimed.',
+        },
+      },
+    });
+  });
+
+  it('never evicts the canvas of another tenant', async () => {
+    const { provider, registry, mint, wait } = setup(1);
+    const other = await registry.acquire(undefined, 'tenant-b', baseContext);
+    wait(5 * MINUTE);
+    await mint();
+    wait(6 * MINUTE); // only tenant-b's canvas is past the idle time
+
+    await expect(mint()).rejects.toMatchObject(refused);
+    expect(provider.destroyCalls).toEqual([]);
+    await expect(registry.acquire(other.canvasId, 'tenant-b', baseContext)).resolves.toMatchObject({
+      isNew: false,
+    });
+  });
+
+  it('protects a canvas while an operation runs on it, and for 10 minutes after the last one ends', async () => {
+    const { provider, registry, mint, wait } = setup(1);
+    const { canvasId } = await mint();
+    const first = registry.beginOperation(canvasId, 'default');
+    const second = registry.beginOperation(canvasId, 'default');
+
+    wait(30 * MINUTE);
+    await expect(mint()).rejects.toMatchObject(refused);
+    first[Symbol.dispose]();
+    wait(30 * MINUTE);
+    await expect(mint()).rejects.toMatchObject(refused);
+    second[Symbol.dispose]();
+    wait(10 * MINUTE - 1);
+    await expect(mint()).rejects.toMatchObject(refused);
+    expect(provider.destroyCalls).toEqual([]);
+
+    wait(1);
+    await mint();
+    expect(provider.destroyCalls).toEqual([canvasId]);
+  });
+
+  it('passes over a busy canvas for an idle one used more recently', async () => {
+    const { provider, registry, mint, wait } = setup(2);
+    const busy = await mint();
+    using _running = registry.beginOperation(busy.canvasId, 'default');
+    wait(MINUTE);
+    const idle = await mint();
+    wait(10 * MINUTE);
+
+    await mint();
+    expect(provider.destroyCalls).toEqual([idle.canvasId]);
+  });
+
+  it('gives one idle canvas to one of two mints at once and refuses the other, never passing the cap', async () => {
+    const { provider, registry, mint, wait } = setup(2);
+    const idle = await mint();
+    wait(10 * MINUTE);
+    await mint();
+    const release = holdTeardown(provider);
+
+    const winner = mint();
+    await expect(mint()).rejects.toMatchObject(refused);
+    expect(registry.countForTenant('default')).toBe(2);
+    release();
+    await expect(winner).resolves.toMatchObject({ isNew: true });
+    expect(registry.countForTenant('default')).toBe(2);
+    expect(vi.mocked(provider.destroyCanvas).mock.calls.map(([id]) => id)).toEqual([idle.canvasId]);
+  });
+
+  it('gives two mints at once two different idle canvases', async () => {
+    const { provider, registry, mint, wait } = setup(2);
+    const idle = [await mint(), await mint()].map(({ canvasId }) => canvasId);
+    wait(10 * MINUTE);
+
+    const minted = await Promise.all([mint(), mint()]);
+    expect(new Set(minted.map(({ canvasId }) => canvasId)).size).toBe(2);
+    expect([...provider.destroyCalls].sort()).toEqual([...idle].sort());
+    expect(registry.countForTenant('default')).toBe(2);
+  });
+
+  it('settles an eviction racing an acquire of the same ID for whichever came first', async () => {
+    const { mint, reuse, wait } = setup(1);
+    const { canvasId } = await mint();
+
+    wait(10 * MINUTE);
+    const [reused, refusedMint] = await Promise.allSettled([reuse(canvasId), mint()]);
+    expect(reused).toMatchObject({ status: 'fulfilled', value: { canvasId, isNew: false } });
+    expect(refusedMint).toMatchObject({ status: 'rejected', reason: refused });
+
+    wait(10 * MINUTE);
+    const [minted, lost] = await Promise.allSettled([mint(), reuse(canvasId)]);
+    expect(minted).toMatchObject({ status: 'fulfilled', value: { isNew: true } });
+    expect(lost).toMatchObject({ status: 'rejected', reason: gone });
+  });
+
+  it('creates the new canvas only once the evicted one is torn down', async () => {
+    const { provider, mint, wait } = setup(1);
+    const { canvasId } = await mint();
+    wait(10 * MINUTE);
+    const release = holdTeardown(provider);
+
+    const minting = mint();
+    await vi.waitFor(() =>
+      expect(provider.destroyCanvas).toHaveBeenCalledWith(canvasId, baseContext),
+    );
+    expect(provider.initCalls).toEqual([canvasId]);
+    release();
+    const minted = await minting;
+    expect(provider.initCalls).toEqual([canvasId, minted.canvasId]);
+  });
+
+  it('logs the eviction at info with the canvas ID and its idle time', async () => {
+    const { mint, wait } = setup(1);
+    const { canvasId } = await mint();
+    const info = vi.spyOn(logger, 'info');
+    wait(12 * MINUTE);
+    await mint();
+
+    expect(info).toHaveBeenCalledTimes(1);
+    expect(info.mock.calls[0]?.[1]).toMatchObject({
+      tenantId: 'default',
+      extra: { canvasId, idleMs: 12 * MINUTE },
+    });
+  });
+
+  it('mints although the teardown of the evicted canvas fails, and logs that failure', async () => {
+    const { provider, registry, mint, wait } = setup(1);
+    const { canvasId } = await mint();
+    wait(10 * MINUTE);
+    vi.mocked(provider.destroyCanvas).mockRejectedValueOnce(new Error('close failed'));
+    const warning = vi.spyOn(logger, 'warning');
+
+    await expect(mint()).resolves.toMatchObject({ isNew: true });
+    expect(registry.countForTenant('default')).toBe(1);
+    expect(warning).toHaveBeenCalledWith(
+      'Provider destroyCanvas failed during canvas cleanup.',
+      expect.objectContaining({ extra: { canvasId, error: 'close failed' } }),
+    );
+  });
+
+  it('evicts nothing for a mint whose signal has already aborted', async () => {
+    const { provider, mint, wait } = setup(1);
+    await mint();
+    wait(10 * MINUTE);
+    const reason = new Error('cancelled');
+
+    await expect(mint({ signal: AbortSignal.abort(reason) })).rejects.toBe(reason);
+    expect(provider.destroyCalls).toEqual([]);
+  });
+
+  it('creates no canvas for a mint cancelled during the teardown, and frees its slot', async () => {
+    const { provider, registry, mint, wait } = setup(1);
+    const { canvasId } = await mint();
+    wait(10 * MINUTE);
+    const release = holdTeardown(provider);
+    const controller = new AbortController();
+    const reason = new Error('cancelled');
+
+    const minting = mint({ signal: controller.signal });
+    controller.abort(reason);
+    release();
+    await expect(minting).rejects.toBe(reason);
+    expect(provider.initCalls).toEqual([canvasId]);
+    expect(registry.countForTenant('default')).toBe(0);
+  });
+
+  it('creates no canvas on a provider that shut down during the teardown', async () => {
+    const { provider, registry, mint, wait } = setup(1);
+    const { canvasId } = await mint();
+    wait(10 * MINUTE);
+    const release = holdTeardown(provider);
+
+    const minting = mint();
+    await registry.shutdown(baseContext);
+    expect(provider.shutdown).toHaveBeenCalledTimes(1);
+    release();
+    await expect(minting).rejects.toThrow('Canvas registry is shutting down.');
+    expect(provider.initCalls).toEqual([canvasId]);
+    expect(registry.totalActive()).toBe(0);
+  });
+
+  it('evicts nothing when no unused canvas ID can be minted', async () => {
+    const { provider, mint, reuse, wait } = setup(1);
+    const { canvasId } = await mint();
+    wait(10 * MINUTE);
+    vi.spyOn(IdGenerator.prototype, 'generateRandomString').mockReturnValue(canvasId);
+
+    await expect(mint()).rejects.toMatchObject({ code: JsonRpcErrorCode.Conflict });
+    expect(provider.destroyCalls).toEqual([]);
+    await expect(reuse(canvasId)).resolves.toMatchObject({ isNew: false });
   });
 });
 
@@ -965,6 +1269,342 @@ describe('CanvasRegistry · sweep() after shutdown', () => {
     clock.mockReturnValue(1_000_000 + TTL + ABSOLUTE_CAP);
     await registry.sweep();
     expect(provider.destroyCalls.length).toBe(destroyCountAfterShutdown);
+  });
+});
+
+describe('CanvasRegistry · metrics and capacity logs (#969)', () => {
+  const MINUTE = 60_000;
+  const NOW = 1_800_000_000_000;
+  let reader: InstalledMetricReader;
+
+  beforeEach(() => {
+    reader = installMetricReader();
+  });
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await reader.uninstall();
+  });
+
+  /** A registry on a clock only `wait` moves, whose provider reads each canvas's engine as 100 bytes. */
+  function setup(overrides: Partial<CanvasRegistryOptions> = {}) {
+    let now = NOW;
+    const provider = makeStubProvider();
+    const readEngine = vi.fn(async (_canvasId: string) => 100);
+    provider.memoryBytes = readEngine;
+    const registry = new CanvasRegistry(provider, makeOptions(overrides), () => now);
+    return {
+      provider,
+      readEngine,
+      registry,
+      drop: (canvasId: string) => registry.drop(canvasId, 'tenant-a', baseContext),
+      mint: (signal?: AbortSignal) =>
+        registry.acquire(undefined, 'tenant-a', baseContext, signal && { signal }),
+      wait: (ms: number) => {
+        now += ms;
+      },
+    };
+  }
+
+  /** Every `mcp.canvas.events` total so far, by event. */
+  async function events(): Promise<Record<string, number>> {
+    const metric = (await reader.collect()).get('mcp.canvas.events');
+    return Object.fromEntries(
+      (metric?.points ?? []).map(({ attributes, value }) => {
+        expect(Object.keys(attributes)).toEqual(['mcp.canvas.event']);
+        return [attributes['mcp.canvas.event'], value];
+      }),
+    );
+  }
+
+  describe('mcp.canvas.events', () => {
+    it('counts each mint as created and each ending once, whichever way the canvas ends', async () => {
+      const { registry, drop, mint, wait } = setup({ maxCanvasesPerTenant: 2, reclaimIdleMs: 1 });
+      const first = await mint();
+      expect(await events()).toEqual({ created: 1 });
+
+      await drop(first.canvasId);
+      await expect(drop(first.canvasId)).resolves.toBe(false);
+      expect(await events()).toEqual({ created: 1, dropped: 1 });
+
+      await mint();
+      await mint();
+      wait(1);
+      await mint();
+      expect(await events()).toEqual({ created: 4, dropped: 1, evicted: 1 });
+
+      wait(TTL);
+      await registry.sweep();
+      await registry.sweep();
+      expect(await events()).toEqual({ created: 4, dropped: 1, evicted: 1, expired: 2 });
+
+      await mint();
+      await registry.shutdown(baseContext);
+      await registry.shutdown(baseContext);
+      expect(await events()).toEqual({ created: 5, dropped: 2, evicted: 1, expired: 2 });
+    });
+
+    it('counts a refused mint as refused and nothing else', async () => {
+      const { mint } = setup({ maxCanvasesPerTenant: 1 });
+      await mint();
+      await expect(mint()).rejects.toMatchObject({ code: JsonRpcErrorCode.RateLimited });
+      expect(await events()).toEqual({ created: 1, refused: 1 });
+    });
+
+    it('counts an ending whose teardown fails', async () => {
+      const { provider, drop, mint } = setup();
+      const { canvasId } = await mint();
+      vi.mocked(provider.destroyCanvas).mockRejectedValueOnce(new Error('close failed'));
+      await drop(canvasId);
+      expect(await events()).toEqual({ created: 1, dropped: 1 });
+    });
+
+    it.each([
+      [
+        'initCanvas fails',
+        async ({ provider, mint }: ReturnType<typeof setup>) => {
+          vi.mocked(provider.initCanvas).mockRejectedValueOnce(new Error('init failed'));
+          await expect(mint()).rejects.toThrow('init failed');
+        },
+      ],
+      [
+        'its caller aborts during the teardown',
+        async ({ provider, mint }: ReturnType<typeof setup>) => {
+          const { promise, resolve } = Promise.withResolvers<void>();
+          vi.mocked(provider.destroyCanvas).mockReturnValueOnce(promise);
+          const controller = new AbortController();
+          const minting = mint(controller.signal);
+          controller.abort(new Error('cancelled'));
+          resolve();
+          await expect(minting).rejects.toThrow('cancelled');
+        },
+      ],
+      [
+        'the registry shuts down during the teardown',
+        async ({ provider, registry, mint }: ReturnType<typeof setup>) => {
+          const { promise, resolve } = Promise.withResolvers<void>();
+          vi.mocked(provider.destroyCanvas).mockReturnValueOnce(promise);
+          const minting = mint();
+          await registry.shutdown(baseContext);
+          resolve();
+          await expect(minting).rejects.toThrow('shutting down');
+        },
+      ],
+    ])('counts the evicted canvas and not the new one when %s', async (_label, fail) => {
+      const harness = setup({ maxCanvasesPerTenant: 1, reclaimIdleMs: 1 });
+      await harness.mint();
+      harness.wait(1);
+      await fail(harness);
+      expect(await events()).toEqual({ created: 1, evicted: 1 });
+    });
+
+    it('counts nothing for a canvas a shutdown removes while its engine is starting', async () => {
+      const { provider, registry, mint } = setup();
+      await mint();
+      const { promise, resolve } = Promise.withResolvers<void>();
+      vi.mocked(provider.initCanvas).mockReturnValueOnce(promise);
+      const minting = mint();
+      expect(registry.totalActive()).toBe(2);
+      await registry.shutdown(baseContext);
+      resolve();
+      await minting;
+      expect(await events()).toEqual({ created: 1, dropped: 1 });
+    });
+  });
+
+  describe('engine memory', () => {
+    it('is off without a sweep to read it, or a provider that can', () => {
+      const { provider, registry } = setup({ sweeperIntervalMs: 0 });
+      expect(registry.measuresMemory).toBe(false);
+
+      vi.useFakeTimers();
+      const swept = makeOptions({ sweeperIntervalMs: MINUTE });
+      expect(new CanvasRegistry(provider, swept).measuresMemory).toBe(true);
+      expect(new CanvasRegistry(makeStubProvider(), swept).measuresMemory).toBe(false);
+      vi.useRealTimers();
+    });
+
+    it('reads no engine until something asks for the total, and then only in a sweep', async () => {
+      const { readEngine, registry, mint } = setup();
+      const { canvasId } = await mint();
+      await registry.sweep();
+      expect(readEngine).not.toHaveBeenCalled();
+
+      expect(registry.memoryBytes()).toBe(0);
+      expect(readEngine).not.toHaveBeenCalled();
+      await registry.sweep();
+      expect(readEngine.mock.calls).toEqual([[canvasId]]);
+      expect(registry.memoryBytes()).toBe(100);
+    });
+
+    it('sums the open canvases, follows each up and down, and returns to 0', async () => {
+      const { readEngine, registry, drop, mint } = setup();
+      const a = await mint();
+      const b = await mint();
+      const held: Record<string, number> = { [a.canvasId]: 300, [b.canvasId]: 40 };
+      readEngine.mockImplementation(async (canvasId) => held[canvasId] ?? Number.NaN);
+      registry.memoryBytes();
+      await registry.sweep();
+      expect(registry.memoryBytes()).toBe(340);
+
+      held[a.canvasId] = 5;
+      await registry.sweep();
+      expect(registry.memoryBytes()).toBe(45);
+
+      await drop(a.canvasId);
+      expect(registry.memoryBytes()).toBe(40);
+      await drop(b.canvasId);
+      expect(registry.memoryBytes()).toBe(0);
+    });
+
+    it('keeps the last reading of a canvas whose read fails, and still reads the others', async () => {
+      const { readEngine, registry, mint } = setup();
+      const failing = await mint();
+      await mint();
+      registry.memoryBytes();
+      await registry.sweep();
+      expect(registry.memoryBytes()).toBe(200);
+
+      readEngine.mockImplementation(async (canvasId) => {
+        if (canvasId === failing.canvasId) throw new Error('engine out of memory');
+        return 7;
+      });
+      await registry.sweep();
+      expect(registry.memoryBytes()).toBe(107);
+    });
+
+    it('reads one canvas at a time, and none whose engine is still starting', async () => {
+      const { provider, readEngine, registry, mint } = setup();
+      await mint();
+      await mint();
+      await mint();
+      const starting = Promise.withResolvers<void>();
+      vi.mocked(provider.initCanvas).mockReturnValueOnce(starting.promise);
+      const minting = mint();
+      let running = 0;
+      let most = 0;
+      readEngine.mockImplementation(async () => {
+        running += 1;
+        most = Math.max(most, running);
+        await Promise.resolve();
+        running -= 1;
+        return 1;
+      });
+      registry.memoryBytes();
+      await registry.sweep();
+      expect(readEngine).toHaveBeenCalledTimes(3);
+      expect(most).toBe(1);
+      starting.resolve();
+      await minting;
+    });
+
+    it('holds up no expiry and starts no second pass while a read waits', async () => {
+      const { provider, readEngine, registry, mint, wait } = setup();
+      const expiring = await mint();
+      wait(1);
+      const lasting = await mint();
+      const stuck = Promise.withResolvers<number>();
+      readEngine.mockReturnValueOnce(stuck.promise);
+      registry.memoryBytes();
+      const waiting = registry.sweep();
+      await vi.waitFor(() => expect(readEngine).toHaveBeenCalledTimes(1));
+
+      wait(TTL - 1);
+      await registry.sweep();
+      expect(provider.destroyCalls).toEqual([expiring.canvasId]);
+      expect(readEngine).toHaveBeenCalledTimes(1);
+
+      stuck.resolve(1);
+      await waiting;
+      expect(readEngine.mock.calls).toEqual([[expiring.canvasId], [lasting.canvasId]]);
+      // The canvas that expired mid-read adds nothing.
+      expect(registry.memoryBytes()).toBe(100);
+      await registry.sweep();
+      expect(readEngine).toHaveBeenCalledTimes(3);
+    });
+
+    it('is not a use: it moves neither the expiry nor the idle time', async () => {
+      const { provider, registry, mint, wait } = setup({
+        maxCanvasesPerTenant: 1,
+        reclaimIdleMs: 10 * MINUTE,
+      });
+      const { canvasId } = await mint();
+      registry.memoryBytes();
+      wait(10 * MINUTE - 1);
+      await registry.sweep();
+      expect(registry.memoryBytes()).toBe(100);
+      await expect(mint()).rejects.toMatchObject({ code: JsonRpcErrorCode.RateLimited });
+      wait(1);
+      const second = await mint();
+      expect(provider.destroyCalls).toEqual([canvasId]);
+
+      wait(TTL - 1);
+      await registry.sweep();
+      expect(registry.totalActive()).toBe(1);
+      wait(1);
+      await registry.sweep();
+      expect(provider.destroyCalls).toEqual([canvasId, second.canvasId]);
+    });
+
+    it('stops a pass that a shutdown overtakes', async () => {
+      const { readEngine, registry, mint } = setup();
+      await mint();
+      await mint();
+      const stuck = Promise.withResolvers<number>();
+      readEngine.mockReturnValueOnce(stuck.promise);
+      registry.memoryBytes();
+      const waiting = registry.sweep();
+      await vi.waitFor(() => expect(readEngine).toHaveBeenCalledTimes(1));
+      await registry.shutdown(baseContext);
+      stuck.resolve(1);
+      await waiting;
+      expect(readEngine).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('logs', () => {
+    it('logs one line at info for a sweep that closed canvases, with how many remain', async () => {
+      const { registry, mint, wait } = setup();
+      await mint();
+      await mint();
+      wait(1);
+      await mint();
+      const info = vi.spyOn(logger, 'info');
+      await registry.sweep();
+      expect(info).not.toHaveBeenCalled();
+
+      wait(TTL - 1);
+      await registry.sweep();
+      expect(info.mock.calls.map(([message, context]) => [message, context?.extra])).toEqual([
+        ['Canvas sweeper destroyed expired canvases.', { activeCount: 1, destroyedCount: 2 }],
+      ]);
+    });
+
+    it('warns of refusals at most once a minute, with those since the last line and the cap', async () => {
+      const { mint, wait } = setup({ maxCanvasesPerTenant: 1 });
+      await mint();
+      const warning = vi.spyOn(logger, 'warning');
+      const refuse = async () => {
+        await expect(mint()).rejects.toMatchObject({ code: JsonRpcErrorCode.RateLimited });
+      };
+
+      await refuse();
+      await refuse();
+      wait(MINUTE - 1);
+      await refuse();
+      expect(warning).toHaveBeenCalledTimes(1);
+      wait(1);
+      await refuse();
+      expect(warning.mock.calls).toEqual([
+        [
+          'Canvas refused: its tenant is at the canvas cap.',
+          { ...baseContext, extra: { cap: 1, refusedCount: 1 } },
+        ],
+        [
+          'Canvas refused: its tenant is at the canvas cap.',
+          { ...baseContext, extra: { cap: 1, refusedCount: 3 } },
+        ],
+      ]);
+    });
   });
 });
 

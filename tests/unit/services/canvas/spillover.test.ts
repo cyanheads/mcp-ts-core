@@ -346,19 +346,34 @@ describe('spillover · signal.abort()', () => {
 // ---------------------------------------------------------------------
 
 describe('spillover · schema', () => {
-  it('auto-derives schema from preview buffer for async sources', async () => {
+  it('leaves the schema to registerTable when the caller passes none, async source or sync', async () => {
     const { canvas, harness, shutdown } = await freshCanvas();
     async function* gen(): AsyncIterable<Row> {
       for (let i = 0; i < 50; i++) yield { id: i, name: `row-${i}` };
     }
-    const result = await spillover({ canvas, source: gen(), previewChars: 30 });
+    for (const source of [gen(), Array.from({ length: 20 }, (_, i) => ({ k: i }))]) {
+      const result = await spillover({ canvas, source, previewChars: 30 });
+      expect(result.spilled).toBe(true);
+      expect(harness.capture.last?.rows.length).toBeGreaterThanOrEqual(20);
+      expect(harness.capture.last).not.toHaveProperty('schema');
+    }
+    await shutdown();
+  });
 
-    expect(result.spilled).toBe(true);
-    expect(harness.capture.last?.schema).toBeDefined();
-    const schema = harness.capture.last?.schema ?? [];
-    expect(schema.map((c) => c.name).sort()).toEqual(['id', 'name']);
-    expect(schema.find((c) => c.name === 'id')?.type).toBe('BIGINT');
-    expect(schema.find((c) => c.name === 'name')?.type).toBe('VARCHAR');
+  // The canvas takes its columns from the first rows it is handed, which can be
+  // fewer than the preview holds.
+  it('names every key of the preview and the sentinel in the first row, changing neither the preview nor the source', async () => {
+    const { canvas, harness, shutdown } = await freshCanvas();
+    const source: Row[] = [{ a: 1 }, { a: 2, b: 'x' }, { a: 3, c: null, big: 'y'.repeat(50) }];
+    const result = await spillover({ canvas, source, previewChars: 30 });
+
+    expect(harness.capture.last?.rows).toStrictEqual([
+      { a: 1, b: undefined, c: undefined, big: undefined },
+      source[1],
+      source[2],
+    ]);
+    expect(result.previewRows).toStrictEqual([{ a: 1 }, { a: 2, b: 'x' }]);
+    expect(source[0]).toStrictEqual({ a: 1 });
     await shutdown();
   });
 
@@ -373,15 +388,6 @@ describe('spillover · schema', () => {
     }
     await spillover({ canvas, source: gen(), previewChars: 5, schema: explicit });
     expect(harness.capture.last?.schema).toBe(explicit);
-    await shutdown();
-  });
-
-  it('infers schema for sync sources too (uniform behavior)', async () => {
-    const { canvas, harness, shutdown } = await freshCanvas();
-    const source = Array.from({ length: 20 }, (_, i) => ({ k: i }));
-    await spillover({ canvas, source, previewChars: 5 });
-    expect(harness.capture.last?.schema).toBeDefined();
-    expect(harness.capture.last?.schema?.[0]?.name).toBe('k');
     await shutdown();
   });
 });
@@ -560,23 +566,23 @@ describe('spillover · abort during the spill phase', () => {
 // #661 — the source is closed on every early exit, and only once
 // ---------------------------------------------------------------------
 
-describe('spillover · closing the source (#661)', () => {
-  /** An async source of `count` rows that counts how often its `finally` runs. */
-  function counted(count: number, onRow?: (i: number) => void) {
-    const state = { closed: 0 };
-    async function* gen(): AsyncIterable<Row> {
-      try {
-        for (let i = 0; i < count; i++) {
-          onRow?.(i);
-          yield { i };
-        }
-      } finally {
-        state.closed++;
+/** An async source of `count` rows, `{"i":N}` each, that counts how often its `finally` runs. */
+function counted(count: number, onRow?: (i: number) => void) {
+  const state = { closed: 0 };
+  async function* gen(): AsyncIterable<Row> {
+    try {
+      for (let i = 0; i < count; i++) {
+        onRow?.(i);
+        yield { i };
       }
+    } finally {
+      state.closed++;
     }
-    return { state, source: gen() };
   }
+  return { state, source: gen() };
+}
 
+describe('spillover · closing the source (#661)', () => {
   it('closes the source once caps.maxRows stops the spill', async () => {
     const { canvas, shutdown } = await freshCanvas();
     const { state, source } = counted(100);
@@ -692,4 +698,227 @@ describe('spillover · previewChars exact-boundary behavior', () => {
     expect(harness.provider.registerTable).not.toHaveBeenCalled();
     await shutdown();
   });
+});
+
+// ---------------------------------------------------------------------
+// #501 — the canvas can come from a factory, called only on an overflow
+// ---------------------------------------------------------------------
+
+/** Budget two `{"i":N}` rows of {@link counted} fill exactly. */
+const TWO_ROWS = 14;
+
+/** A service no canvas exists on until `factory`, the one a tool would pass, mints it. */
+function lazyCanvas(maxCanvasesPerTenant = 100) {
+  const harness = makeProviderHarness();
+  const registry = new CanvasRegistry(harness.provider, {
+    ...makeOptions(),
+    maxCanvasesPerTenant,
+  });
+  const data = new DataCanvas(harness.provider, registry);
+  const factory = vi.fn(() => data.acquire(undefined, ctxWithTenant));
+  return { factory, harness, registry };
+}
+
+describe('spillover · canvas factory (#501)', () => {
+  it.each([
+    { label: 'fits', count: 2, previewChars: 1_000 },
+    { label: 'is empty', count: 0, previewChars: 1_000 },
+    { label: 'fills the budget exactly', count: 2, previewChars: TWO_ROWS },
+    { label: 'fits with more rows than caps.maxRows', count: 3, previewChars: 1_000, maxRows: 1 },
+  ])('mints nothing for a source that $label', async ({ count, previewChars, maxRows = 1_000 }) => {
+    const { factory, registry } = lazyCanvas();
+    const { state, source } = counted(count);
+
+    const result = await spillover({
+      canvas: factory,
+      source,
+      previewChars,
+      caps: { maxRows },
+    });
+
+    expect(result).toStrictEqual({
+      spilled: false,
+      previewRows: [{ i: 0 }, { i: 1 }, { i: 2 }].slice(0, count),
+    });
+    expect(factory).not.toHaveBeenCalled();
+    expect(registry.totalActive()).toBe(0);
+    expect(state.closed).toBe(1);
+  });
+
+  it('mints nothing for a source that throws before the overflow', async () => {
+    const { factory } = lazyCanvas();
+    const upstream = new Error('upstream');
+    const { source } = counted(5, (i) => {
+      if (i === 2) throw upstream;
+    });
+
+    await expect(spillover({ canvas: factory, source, previewChars: TWO_ROWS })).rejects.toBe(
+      upstream,
+    );
+    expect(factory).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { label: 'a row that fits', at: 1 },
+    { label: 'the overflow row', at: 2 },
+  ])('mints nothing when the call is cancelled while $label is read', async ({ at }) => {
+    const { factory } = lazyCanvas();
+    const controller = new AbortController();
+    const reason = new Error('cancelled');
+    const { state, source } = counted(5, (i) => {
+      if (i === at) controller.abort(reason);
+    });
+
+    await expect(
+      spillover({
+        canvas: factory,
+        source,
+        previewChars: TWO_ROWS,
+        signal: controller.signal,
+      }),
+    ).rejects.toBe(reason);
+    expect(factory).not.toHaveBeenCalled();
+    expect(state.closed).toBe(1);
+  });
+
+  it.each([
+    { label: 'an aborted signal', options: { signal: AbortSignal.abort() } },
+    { label: 'an invalid previewChars', options: { previewChars: 0 } },
+    { label: 'an invalid tableName', options: { tableName: '1bad-name' } },
+  ])('mints nothing for $label', async ({ options }) => {
+    const { factory } = lazyCanvas();
+
+    await expect(
+      spillover({ canvas: factory, source: [{ i: 0 }], previewChars: 1, ...options }),
+    ).rejects.toThrow();
+    expect(factory).not.toHaveBeenCalled();
+  });
+
+  it('calls the factory once on an overflow and stages every row on the canvas it returned', async () => {
+    const { factory, harness, registry } = lazyCanvas();
+    const source: Row[] = [{ a: 1 }, { a: 2, b: 'x' }, { a: 3, big: 'y'.repeat(50) }, { a: 4 }];
+
+    const result = await spillover({
+      canvas: factory,
+      source,
+      previewChars: 30,
+      tableName: 'lazily_staged',
+    });
+
+    expect(factory).toHaveBeenCalledTimes(1);
+    if (!result.spilled) throw new Error('expected a spill');
+    expect(result.canvas).toBe(await factory.mock.results[0]?.value);
+    expect(result.canvas.isNew).toBe(true);
+    expect(result.previewRows).toStrictEqual([{ a: 1 }, { a: 2, b: 'x' }]);
+    expect(harness.provider.registerTable).toHaveBeenCalledWith(
+      result.canvas.canvasId,
+      'lazily_staged',
+      expect.anything(),
+      ctxWithTenant,
+      {},
+    );
+    // The first row names every key of the preview and the overflow row, as with an instance.
+    expect(harness.capture.last?.rows).toStrictEqual([
+      { a: 1, b: undefined, big: undefined },
+      ...source.slice(1),
+    ]);
+    expect(registry.totalActive()).toBe(1);
+  });
+
+  it('returns the instance it was passed as the canvas of a spill', async () => {
+    const { canvas, shutdown } = await freshCanvas();
+    const result = await spillover({ canvas, source: [{ i: 0 }, { i: 1 }], previewChars: 7 });
+
+    if (!result.spilled) throw new Error('expected a spill');
+    expect(result.canvas).toBe(canvas);
+    await shutdown();
+  });
+
+  it.each([
+    { label: 'rejects', fail: (error: Error) => Promise.reject(error) },
+    {
+      label: 'throws',
+      fail: (error: Error): Promise<never> => {
+        throw error;
+      },
+    },
+  ])(
+    'passes on the error of a factory that $label, with the source closed and nothing staged',
+    async ({ fail }) => {
+      const { harness } = lazyCanvas();
+      const refused = new McpError(JsonRpcErrorCode.RateLimited, 'Slow down.', {
+        reason: 'upstream_throttled',
+      });
+      const { state, source } = counted(5);
+
+      await expect(
+        spillover({ canvas: () => fail(refused), source, previewChars: TWO_ROWS }),
+      ).rejects.toBe(refused);
+      expect(state.closed).toBe(1);
+      expect(harness.provider.registerTable).not.toHaveBeenCalled();
+    },
+  );
+
+  it('leaves the canvas with the caller when the source fails after the factory ran', async () => {
+    const { factory, harness, registry } = lazyCanvas();
+    const late = new Error('late');
+    const { source } = counted(5, (i) => {
+      if (i === 4) throw late;
+    });
+
+    await expect(spillover({ canvas: factory, source, previewChars: TWO_ROWS })).rejects.toBe(late);
+    expect(factory).toHaveBeenCalledTimes(1);
+    expect(registry.totalActive()).toBe(1);
+    expect(harness.drops).toEqual([]);
+    expect(harness.provider.destroyCanvas).not.toHaveBeenCalled();
+  });
+
+  it('leaves the canvas with the caller when the call is cancelled while the factory runs', async () => {
+    const { factory, harness, registry } = lazyCanvas();
+    const controller = new AbortController();
+    const reason = new Error('cancelled');
+    const { state, source } = counted(5);
+
+    await expect(
+      spillover({
+        canvas: async () => {
+          const canvas = await factory();
+          controller.abort(reason);
+          return canvas;
+        },
+        source,
+        previewChars: TWO_ROWS,
+        signal: controller.signal,
+      }),
+    ).rejects.toBe(reason);
+    expect(state.closed).toBe(1);
+    expect(harness.capture.last).toBeUndefined();
+    expect(registry.totalActive()).toBe(1);
+    expect(harness.provider.destroyCanvas).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------
+// #253 — a full canvas pool costs the caller the table, not the answer
+// ---------------------------------------------------------------------
+
+describe('spillover · a factory refused at the canvas cap (#253)', () => {
+  it.each([
+    { label: 'the rows that fit', previewChars: TWO_ROWS, previewRows: [{ i: 0 }, { i: 1 }] },
+    { label: 'no rows when the first is over budget', previewChars: 1, previewRows: [] },
+  ])(
+    'returns $label as truncated, with the source closed',
+    async ({ previewChars, previewRows }) => {
+      const { factory, harness, registry } = lazyCanvas(1);
+      await factory();
+      const { state, source } = counted(50);
+
+      const result = await spillover({ canvas: factory, source, previewChars });
+
+      expect(result).toStrictEqual({ spilled: false, truncated: true, previewRows });
+      expect(state.closed).toBe(1);
+      expect(harness.provider.registerTable).not.toHaveBeenCalled();
+      expect(registry.totalActive()).toBe(1);
+    },
+  );
 });

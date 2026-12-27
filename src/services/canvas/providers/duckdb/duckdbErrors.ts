@@ -142,7 +142,7 @@ const SQL_PARSE_RECOVERY =
 
 /** The recovery for a write or a file read: what this surface can do instead. */
 export const SQL_READ_ONLY_RECOVERY =
-  "Send a read-only SELECT over the staged tables — list them with this server's dataframe-describe tool. This surface reads no files and cannot create, alter, or drop anything.";
+  'Send a read-only SELECT over the staged tables, by the names the tools that staged them returned. This surface reads no files and cannot create, alter, or drop anything.';
 
 /**
  * The recovery for a constant in the SQL that a function rejects — a regex
@@ -228,7 +228,7 @@ type PrepareErrorClass = 'Catalog' | 'Conversion' | 'Invalid Input' | 'IO';
 /** The `invalid_sql` recovery per prepare-time class, each the fix that class calls for. */
 const PREPARE_ERROR_RECOVERY: Record<PrepareErrorClass, string> = {
   Catalog:
-    "Correct the function, type, collation, or schema name the message reports missing — list the staged tables with this server's dataframe-describe tool.",
+    'Correct the function, type, collation, or schema name the message reports missing. Staged tables go by the names the tools that staged them returned.',
   Conversion: CONSTANT_ARGUMENT_RECOVERY,
   'Invalid Input': CONSTANT_ARGUMENT_RECOVERY,
   IO: SQL_READ_ONLY_RECOVERY,
@@ -361,7 +361,7 @@ export function missingTableError(tableName: string, cause: unknown): McpError {
       reason: 'missing_table',
       tableName,
       ...defaultRecovery(
-        "Re-run the tool that produced this table to stage it again, or list the currently staged tables with this server's dataframe-describe tool.",
+        'Re-run the tool that produced this table to stage it again, or check the name against the one that tool returned.',
       ),
     },
     { cause, literals: [tableName] },
@@ -396,7 +396,7 @@ export function registerAsClash(tableName: string, cause?: unknown): McpError {
       reason: 'register_as_clash',
       tableName,
       ...defaultRecovery(
-        "A table or view with this name is already staged on the canvas. Use another name for the result, or query the staged one if it holds what you need — list what is staged with this server's dataframe-describe tool.",
+        "A table or view with this name is already staged on the canvas. Use another name for the result, or query the staged one if it holds what you need — describe it by this name with this server's dataframe-describe tool.",
       ),
     },
     cause === undefined ? { literals: [tableName] } : { cause, literals: [tableName] },

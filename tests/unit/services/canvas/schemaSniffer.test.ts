@@ -1,231 +1,153 @@
 /**
- * @fileoverview Tests for schema sniffing — the multi-row type-union inference
- * that drives `registerTable` when no explicit schema is provided. Refinement
- * #4 in issue #97.
+ * @fileoverview Tests for schema inference — the type a column takes from the
+ * values seen in it, whether every row is at hand (`inferSchemaFromRows`) or
+ * they arrive one by one (`SchemaInference`, which drives `registerTable` when
+ * no explicit schema is provided). Refinement #4 in issue #97.
  * @module tests/unit/canvas/schemaSniffer.test
  */
 
 import { describe, expect, it } from 'vitest';
 
-import { inferSchemaFromRows, sniffSchema } from '@/services/canvas/core/schemaSniffer.js';
+import { inferSchemaFromRows, SchemaInference } from '@/services/canvas/core/schemaSniffer.js';
 
-describe('sniffSchema · single-type columns', () => {
-  it('infers VARCHAR for string columns', () => {
-    const { schema } = sniffSchema([{ name: 'a' }, { name: 'b' }], 100);
-    // Inferred schemas always emit nullable: true (issue #221)
-    expect(schema).toEqual([{ name: 'name', type: 'VARCHAR', nullable: true }]);
+/** 2^53 + 1, which a DOUBLE rounds to 2^53. */
+const PAST_DOUBLE = 9_007_199_254_740_993n;
+
+/** The values a column holds, and the type that keeps every one of them as it is. */
+const COLUMNS: readonly (readonly [string, readonly unknown[], string])[] = [
+  ['strings', ['a', 'b'], 'VARCHAR'],
+  ['whole numbers', [1, 2], 'BIGINT'],
+  ['decimals', [1.5, 2.7], 'DOUBLE'],
+  ['booleans', [true, false], 'BOOLEAN'],
+  ['plain objects', [{ a: 1 }, { b: 2 }], 'JSON'],
+  ['arrays', [[1, 2], [3]], 'JSON'],
+  ['dates', [new Date(0), new Date(1)], 'JSON'],
+  ['bigints', [1n, 2n], 'BIGINT'],
+  ['nulls', [null, null], 'VARCHAR'],
+  ['undefined values', [undefined, undefined], 'VARCHAR'],
+  ['whole numbers and nulls', [1, null, undefined], 'BIGINT'],
+  ['whole numbers and decimals', [1, 1.5], 'DOUBLE'],
+  ['whole numbers and a bigint past 2^53', [1, PAST_DOUBLE], 'BIGINT'],
+  ['decimals and a bigint a DOUBLE holds', [1.5, 2n ** 53n], 'DOUBLE'],
+  ['decimals and a bigint past 2^53', [1.5, PAST_DOUBLE], 'VARCHAR'],
+  ['whole numbers, decimals, and a bigint past -2^53', [1, 1.5, -PAST_DOUBLE], 'VARCHAR'],
+  ['whole numbers and a number past 64 bits', [1, 2 ** 63], 'DOUBLE'],
+  ['the least 64-bit number', [-(2 ** 63)], 'BIGINT'],
+  ['a bigint past 64 bits', [1, 2n ** 63n], 'VARCHAR'],
+  ['a number past 64 bits and a bigint past 2^53', [2 ** 63, PAST_DOUBLE], 'VARCHAR'],
+  ['whole numbers and NaN', [1, Number.NaN], 'DOUBLE'],
+  ['strings and numbers', ['a', 1], 'VARCHAR'],
+  ['booleans and strings', [true, 'yes'], 'VARCHAR'],
+  ['booleans and numbers', [true, 1], 'VARCHAR'],
+  ['objects and strings', [{ a: 1 }, 'plain'], 'VARCHAR'],
+  ['objects and booleans', [{ a: 1 }, true], 'JSON'],
+  ['objects and numbers', [{ a: 1 }, 1, 2.5, PAST_DOUBLE], 'JSON'],
+  ['objects and an infinity', [{ a: 1 }, Number.POSITIVE_INFINITY], 'VARCHAR'],
+];
+
+describe('inferSchemaFromRows', () => {
+  // Inferred schemas always emit nullable: true (issue #221)
+  it.each(COLUMNS)('types a column of %s', (_label, values, type) => {
+    const rows = values.map((x) => ({ x }));
+    expect(inferSchemaFromRows(rows)).toEqual([{ name: 'x', type, nullable: true }]);
+    expect(inferSchemaFromRows(rows.toReversed())).toEqual([{ name: 'x', type, nullable: true }]);
   });
 
-  it('infers BIGINT for integer columns', () => {
-    const { schema } = sniffSchema([{ count: 1 }, { count: 2 }], 100);
-    expect(schema[0]).toMatchObject({ name: 'count', type: 'BIGINT' });
-  });
-
-  it('infers DOUBLE for float columns', () => {
-    const { schema } = sniffSchema([{ ratio: 1.5 }, { ratio: 2.7 }], 100);
-    expect(schema[0]).toMatchObject({ name: 'ratio', type: 'DOUBLE' });
-  });
-
-  it('infers BOOLEAN for boolean columns', () => {
-    const { schema } = sniffSchema([{ active: true }, { active: false }], 100);
-    expect(schema[0]).toMatchObject({ name: 'active', type: 'BOOLEAN' });
-  });
-
-  it('infers JSON for plain-object columns', () => {
-    const { schema } = sniffSchema([{ payload: { a: 1 } }, { payload: { b: 2 } }], 100);
-    expect(schema[0]).toMatchObject({ name: 'payload', type: 'JSON' });
-  });
-});
-
-describe('sniffSchema · numeric widening', () => {
-  it('widens INTEGER + DOUBLE → DOUBLE', () => {
-    const { schema } = sniffSchema([{ x: 1 }, { x: 1.5 }], 100);
-    expect(schema[0]?.type).toBe('DOUBLE');
-  });
-
-  it('widens INTEGER + BIGINT → BIGINT', () => {
-    const { schema } = sniffSchema([{ x: 1 }, { x: 9_007_199_254_740_993n }], 100);
-    expect(schema[0]?.type).toBe('BIGINT');
-  });
-
-  it('widens DOUBLE + BIGINT → DOUBLE (no integer in the union)', () => {
-    // Pre-fix gap: only INTEGER+DOUBLE, INTEGER+BIGINT, and the triple were
-    // enumerated explicitly, so a column mixing only float and bigint values
-    // fell through to VARCHAR. Now any pure-numeric union widens.
-    const { schema } = sniffSchema([{ x: 1.5 }, { x: 9_007_199_254_740_993n }], 100);
-    expect(schema[0]?.type).toBe('DOUBLE');
-  });
-
-  it('widens INTEGER + DOUBLE + BIGINT → DOUBLE', () => {
-    const { schema } = sniffSchema([{ x: 1 }, { x: 1.5 }, { x: 9_007_199_254_740_993n }], 100);
-    expect(schema[0]?.type).toBe('DOUBLE');
-  });
-});
-
-describe('sniffSchema · ambiguous columns', () => {
-  it('falls back to VARCHAR when string mixes with numerics', () => {
-    const { schema } = sniffSchema([{ x: 'a' }, { x: 1 }], 100);
-    expect(schema[0]?.type).toBe('VARCHAR');
-  });
-
-  it('ignores null and undefined values when picking the column type', () => {
-    const { schema } = sniffSchema([{ x: 1 }, { x: null }, { x: undefined }], 100);
-    expect(schema[0]).toMatchObject({ type: 'BIGINT', nullable: true });
-  });
-
-  it('falls back to VARCHAR when only nulls are observed', () => {
-    const { schema } = sniffSchema([{ x: null }, { x: null }], 100);
-    expect(schema[0]).toMatchObject({ type: 'VARCHAR', nullable: true });
-  });
-});
-
-describe('sniffSchema · column ordering and missing keys', () => {
   it('preserves first-appearance column order', () => {
-    const { schema } = sniffSchema(
-      [
-        { a: 1, b: 'x' },
-        { c: true, b: 'y', a: 2 },
-      ],
-      100,
-    );
+    const schema = inferSchemaFromRows([
+      { a: 1, b: 'x' },
+      { c: true, b: 'y', a: 2 },
+    ]);
     expect(schema.map((c) => c.name)).toEqual(['a', 'b', 'c']);
   });
-});
 
-describe('sniffSchema · continuation iterator', () => {
-  it('returns a remaining iterator positioned past the buffered prefix', () => {
-    const rows = [{ x: 1 }, { x: 2 }, { x: 3 }, { x: 4 }, { x: 5 }];
-    const { sniffedRows, remaining } = sniffSchema(rows, 2);
-    expect(sniffedRows.length).toBe(2);
-    const drained: Array<Record<string, unknown>> = [];
-    let next = remaining.next();
-    while (!next.done) {
-      drained.push(next.value);
-      next = remaining.next();
-    }
-    expect(drained).toEqual([{ x: 3 }, { x: 4 }, { x: 5 }]);
+  it('reads a key every object inherits only from a row that holds it', () => {
+    const rows: Record<string, unknown>[] = [{ constructor: 7 }, {}, { constructor: null }];
+    expect(inferSchemaFromRows(rows)).toEqual([
+      { name: 'constructor', type: 'BIGINT', nullable: true },
+    ]);
   });
 
-  it('handles generators (one-shot iterables) without dropping data', () => {
-    function* gen() {
-      for (let i = 1; i <= 250; i += 1) yield { x: i };
-    }
-    const iterable = gen();
-    const { sniffedRows, remaining } = sniffSchema(iterable, 100);
-    expect(sniffedRows.length).toBe(100);
-    const drained: Array<Record<string, unknown>> = [];
-    let next = remaining.next();
-    while (!next.done) {
-      drained.push(next.value);
-      next = remaining.next();
-    }
-    // sniffedRows + drained must equal the original 250 rows exactly.
-    expect(drained.length).toBe(150);
-    const all = [...sniffedRows, ...drained];
-    expect(all.length).toBe(250);
-    expect(all[0]).toEqual({ x: 1 });
-    expect(all[100]).toEqual({ x: 101 });
-    expect(all[249]).toEqual({ x: 250 });
-  });
-
-  it('returns an immediately-done iterator when the input fits inside the sniff window', () => {
-    const { remaining } = sniffSchema([{ a: 1 }, { a: 2 }], 100);
-    expect(remaining.next().done).toBe(true);
-  });
-});
-
-describe('sniffSchema · sniff window', () => {
-  it('returns the buffered prefix so callers can append without re-iterating', () => {
-    const rows = [{ a: 1 }, { a: 2 }, { a: 3 }];
-    const result = sniffSchema(rows, 100);
-    expect(result.sniffedRows).toEqual(rows);
-  });
-});
-
-describe('sniffSchema · errors', () => {
-  it('throws on empty input', () => {
-    expect(() => sniffSchema([], 100)).toThrow(/empty input/i);
-  });
-
-  it('throws when sniffRowCount is below 1', () => {
-    expect(() => sniffSchema([{ a: 1 }], 0)).toThrow(/sniffRowCount must be at least 1/i);
-  });
-});
-
-// Issue #221 — inferred schemas always emit nullable: true
-describe('sniffSchema · always-nullable inference (issue #221)', () => {
-  it('emits nullable: true for a fully non-null column', () => {
-    const { schema } = sniffSchema([{ x: 1 }, { x: 2 }, { x: 3 }], 100);
-    expect(schema[0]?.nullable).toBe(true);
-  });
-
-  it('inferSchemaFromRows never emits nullable: false', () => {
-    const rows = Array.from({ length: 50 }, (_, i) => ({
-      id: i,
-      label: `row_${i}`,
-      score: i / 10,
-    }));
-    const schema = inferSchemaFromRows(rows);
-    for (const col of schema) {
-      expect(col.nullable).toBe(true);
-    }
-  });
-});
-
-describe('classify() · undefined is equivalent to null', () => {
-  it('falls back to VARCHAR when only undefined values are observed', () => {
-    const { schema } = sniffSchema([{ x: undefined }, { x: undefined }], 100);
-    expect(schema[0]).toMatchObject({ type: 'VARCHAR', nullable: true });
-  });
-});
-
-describe('sniffSchema · pure-bigint column', () => {
-  it('infers BIGINT for a column observed only as bigint values', () => {
-    const { schema } = sniffSchema([{ id: 1n }, { id: 2n }], 100);
-    expect(schema[0]).toMatchObject({ name: 'id', type: 'BIGINT' });
-  });
-});
-
-describe('classify() · object-tagged values beyond plain objects', () => {
-  it('classifies arrays as object → JSON column type', () => {
-    const { schema } = sniffSchema([{ tags: [1, 2] }, { tags: [3] }], 100);
-    expect(schema[0]).toMatchObject({ name: 'tags', type: 'JSON' });
-  });
-
-  it('classifies Date instances as object → JSON column type', () => {
-    const { schema } = sniffSchema([{ when: new Date() }, { when: new Date() }], 100);
-    expect(schema[0]).toMatchObject({ name: 'when', type: 'JSON' });
-  });
-});
-
-describe('unionToColumnType · non-numeric mixed unions', () => {
-  it('falls back to VARCHAR when boolean mixes with string', () => {
-    const { schema } = sniffSchema([{ x: true }, { x: 'yes' }], 100);
-    expect(schema[0]?.type).toBe('VARCHAR');
-  });
-
-  it('falls back to VARCHAR when object mixes with string (string beats object → JSON)', () => {
-    const { schema } = sniffSchema([{ x: { a: 1 } }, { x: 'plain' }], 100);
-    expect(schema[0]?.type).toBe('VARCHAR');
-  });
-
-  it('widens to JSON when object mixes with boolean (non-numeric, no string present)', () => {
-    const { schema } = sniffSchema([{ x: { a: 1 } }, { x: true }], 100);
-    expect(schema[0]?.type).toBe('JSON');
-  });
-});
-
-describe('inferSchemaFromRows · rows with no observed keys', () => {
   it('returns an empty schema for a single empty-object row (rows.length !== 0, but no columns)', () => {
     expect(inferSchemaFromRows([{}])).toEqual([]);
   });
+
+  it('throws on empty input', () => {
+    expect(() => inferSchemaFromRows([])).toThrow(/empty input/i);
+  });
 });
 
-describe('sniffSchema · exact sniff-window boundary', () => {
-  it('drains the whole input and reports remaining as done when rows === sniffRowCount exactly', () => {
-    const rows = [{ x: 1 }, { x: 2 }, { x: 3 }];
-    const { sniffedRows, remaining } = sniffSchema(rows, 3);
-    expect(sniffedRows.length).toBe(3);
-    expect(remaining.next().done).toBe(true);
+describe('SchemaInference · rows after the sample', () => {
+  it.each(COLUMNS.filter(([, values]) => values.length > 1))(
+    'ends at the type all the values give when only the first of %s was sampled',
+    (_label, values, type) => {
+      const [first, ...later] = values.map((x) => ({ x }));
+      const inference = new SchemaInference([first as { x: unknown }]);
+      for (const row of later) inference.observe(row);
+      expect(inference.schema).toEqual([{ name: 'x', type, nullable: true }]);
+    },
+  );
+
+  it.each([
+    [1, '7', 'BIGINT'],
+    [1, '-7', 'BIGINT'],
+    [1, '9007199254740993', 'BIGINT'],
+    [1, '2.5', 'DOUBLE'],
+    [1.5, '7', 'DOUBLE'],
+    [1.5, '1e+21', 'DOUBLE'],
+    [1.5, '9007199254740993', 'VARCHAR'],
+  ])('reads a later number sent as text as that number: %j, then %j', (first, text, type) => {
+    const inference = new SchemaInference([{ x: first }]);
+    inference.observe({ x: text });
+    expect(inference.schema).toEqual([{ name: 'x', type, nullable: true }]);
+  });
+
+  it.each([
+    ...['', ' ', '007', '1.0', '+7', ' 7', '1e3', '0x10', '-0', '1,234', 'NaN', 'Infinity'],
+    ...['9223372036854775808', '1'.repeat(400)],
+  ])('keeps later text a number would respell as text: %j', (text) => {
+    const inference = new SchemaInference([{ x: 1 }]);
+    expect(inference.observe({ x: text })).toEqual([{ from: 'BIGINT', name: 'x', to: 'VARCHAR' }]);
+  });
+
+  it.each([
+    ['text', 'a'],
+    ['a number sent as text', '1'],
+    ['a boolean', true],
+    ['an object', { a: 1 }],
+    ['nothing', null],
+  ])('keeps a later number sent as text as text in a column sampled as %s', (_label, first) => {
+    const inference = new SchemaInference([{ x: first }]);
+    inference.observe({ x: '7' });
+    expect(inference.schema).toEqual([{ name: 'x', type: 'VARCHAR', nullable: true }]);
+  });
+
+  it('keeps a number sent as text as text inside the sample', () => {
+    const sample = [{ x: 1 }, { x: '7' }];
+    for (const rows of [sample, sample.toReversed()]) {
+      expect(new SchemaInference(rows).schema).toEqual([
+        { name: 'x', type: 'VARCHAR', nullable: true },
+      ]);
+    }
+  });
+
+  it('names each column a row retypes, and answers undefined for a row that fits', () => {
+    const inference = new SchemaInference([{ a: 1, b: null, c: 'x' }]);
+    expect(inference.observe({ a: 2, b: null, c: 'y' })).toBeUndefined();
+    expect(inference.observe({ a: 2.5, b: true, c: 3 })).toEqual([
+      { from: 'BIGINT', name: 'a', to: 'DOUBLE' },
+      { from: 'VARCHAR', name: 'b', to: 'BOOLEAN' },
+    ]);
+    expect(inference.observe({ a: 3, b: false, c: 'z' })).toBeUndefined();
+    expect(inference.observe({ a: 'text' })).toEqual([
+      { from: 'DOUBLE', name: 'a', to: 'VARCHAR' },
+    ]);
+    expect(inference.observe({ a: { any: 1 }, b: null })).toBeUndefined();
+  });
+
+  it('does not look at a key the sample did not hold', () => {
+    const inference = new SchemaInference([{ a: 1 }]);
+    expect(inference.observe({ a: 2, late: 'x' })).toBeUndefined();
+    expect(inference.schema.map((c) => c.name)).toEqual(['a']);
   });
 });

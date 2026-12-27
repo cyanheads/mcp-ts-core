@@ -82,8 +82,10 @@ export type SqlGateReason = (typeof SQL_GATE_REASONS)[keyof typeof SQL_GATE_REAS
  * A gate rejection is read by a model that can only call the consuming
  * server's tools, so each hint names a capability rather than the framework
  * method behind it: the caller cannot invoke `registerTable` or `describe`, and
- * naming them invites a hallucinated tool call. The `Record` is exhaustive by
- * type, so a new reason cannot ship without one.
+ * naming them invites a hallucinated tool call. None asks for a listing of what
+ * is staged: a server can refuse one to callers it does not authenticate, so a
+ * hint points at the names the staging tools returned. The `Record` is
+ * exhaustive by type, so a new reason cannot ship without one.
  */
 const SQL_GATE_RECOVERY: Record<SqlGateReason, string> = {
   [SQL_GATE_REASONS.multiStatement]:
@@ -91,7 +93,7 @@ const SQL_GATE_RECOVERY: Record<SqlGateReason, string> = {
   [SQL_GATE_REASONS.nonSelectStatement]:
     'Rewrite as a single SELECT — this surface is read-only and cannot create, alter, or drop tables.',
   [SQL_GATE_REASONS.invalidSql]:
-    "Correct the column or function the message names; list the staged columns with this server's dataframe-describe tool.",
+    "Correct the column or function the message names; describe the table by its name with this server's dataframe-describe tool to see its columns.",
   [SQL_GATE_REASONS.planOperatorNotAllowed]:
     'Rewrite using read-only SELECT constructs — joins, aggregates, window functions, and CTEs are supported.',
   [SQL_GATE_REASONS.deniedFunction]:
@@ -105,7 +107,7 @@ const SQL_GATE_RECOVERY: Record<SqlGateReason, string> = {
   [SQL_GATE_REASONS.identifierReserved]:
     'Choose a name that is not a SQL keyword — for example, prefix it with the dataset name.',
   [SQL_GATE_REASONS.systemCatalogAccess]:
-    "Query only the staged dataframe tables; use this server's dataframe-describe tool to list them.",
+    'Query only the staged dataframe tables, by the names the tools that staged them returned.',
 };
 
 /**

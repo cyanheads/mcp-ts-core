@@ -201,6 +201,21 @@ export class DataCanvas {
     return this.registry.countForTenant(tenantId);
   }
 
+  /** @internal Open canvases across every tenant, for the `mcp.canvas.active` gauge. */
+  totalActive(): number {
+    return this.registry.totalActive();
+  }
+
+  /** @internal Whether {@link memoryBytes} can report anything, so whether to register its gauge. */
+  get measuresMemory(): boolean {
+    return this.registry.measuresMemory;
+  }
+
+  /** @internal Engine memory of the open canvases, for the `mcp.canvas.memory` gauge. */
+  memoryBytes(): number {
+    return this.registry.memoryBytes();
+  }
+
   /** Liveness check on the underlying provider. */
   healthCheck(): Promise<boolean> {
     return this.provider.healthCheck();

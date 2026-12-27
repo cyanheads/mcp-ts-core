@@ -503,7 +503,7 @@ function surfaceOf(err: McpError): string {
 }
 
 const SQL_READ_ONLY_HINT =
-  "Send a read-only SELECT over the staged tables — list them with this server's dataframe-describe tool. This surface reads no files and cannot create, alter, or drop anything.";
+  'Send a read-only SELECT over the staged tables, by the names the tools that staged them returned. This surface reads no files and cannot create, alter, or drop anything.';
 
 /**
  * The engine's refusal of an outside path: `sql_read_only`, the export root and

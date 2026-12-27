@@ -34,7 +34,8 @@ import {
 
 import { canvasNotFound } from '../../core/CanvasRegistry.js';
 import type { IDataCanvasProvider } from '../../core/IDataCanvasProvider.js';
-import { sniffSchema } from '../../core/schemaSniffer.js';
+import { type Row, RowSource } from '../../core/rowSource.js';
+import { SchemaInference } from '../../core/schemaSniffer.js';
 import {
   assertNoDeniedFunctions,
   assertNoDeniedParsedFunctions,
@@ -99,6 +100,7 @@ import {
   singleWriterCopySource,
   tempFilePathFor,
 } from './exportWriter.js';
+import { TableWriter } from './tableWriter.js';
 
 const importDuckDB = lazyImport(
   () => import('@duckdb/node-api'),
@@ -110,8 +112,6 @@ type DuckDBInstance = InstanceType<DuckDBModule['DuckDBInstance']>;
 type DuckDBConnection = InstanceType<DuckDBModule['DuckDBConnection']>;
 type DuckDBPendingResult = InstanceType<DuckDBModule['DuckDBPendingResult']>;
 type DuckDBResultReader = InstanceType<DuckDBModule['DuckDBResultReader']>;
-type DuckDBTimestampValue = InstanceType<DuckDBModule['DuckDBTimestampValue']>;
-type DuckDBDateValue = InstanceType<DuckDBModule['DuckDBDateValue']>;
 
 /**
  * `memory_limit` budgeted per engine thread. A query, and the `registerAs`
@@ -136,7 +136,11 @@ export interface DuckdbProviderOptions {
   exportRootPath: string;
   /** Per-canvas `memory_limit` PRAGMA value, in MB. */
   memoryLimitMb: number;
-  /** Number of rows to sniff for schema inference. */
+  /**
+   * Number of rows read ahead when a registration has no schema. Their keys are
+   * the table's columns and their values its first types, which later rows can
+   * still change.
+   */
   schemaSniffRows: number;
   /**
    * Parent of the provider's private scratch directory. On first use the
@@ -181,6 +185,15 @@ interface CanvasRecord {
   scratchDir: string;
   /** This canvas's own DuckDB `temp_directory`, inside `scratchDir`. DuckDB creates it on the first spill. */
   spillDir: string;
+}
+
+/** What a registration knows before it creates its table. */
+interface StagingPlan {
+  /** Set when `schema` is a guess, to follow the rows after `sample`. */
+  inference?: SchemaInference;
+  /** Rows already read off the source, to append first. */
+  sample: Row[];
+  schema: ColumnSchema[];
 }
 
 export class DuckdbProvider implements IDataCanvasProvider {
@@ -283,6 +296,12 @@ export class DuckdbProvider implements IDataCanvasProvider {
       .join(', ');
     await controlConnection.run(`SET allowed_directories = [${allowed}]`);
     await controlConnection.run('SET enable_external_access = false');
+    // Every host reads and compares timestamps in UTC (#888). GLOBAL, since each
+    // call opens its own connection and a session's setting stays on its own.
+    await controlConnection.run("SET GLOBAL TimeZone = 'UTC'");
+    // `@duckdb/node-api` writes the TIMESTAMPTZ values of a result itself, at
+    // this process-wide offset, which it reads off the host as it loads.
+    duck.DuckDBTimestampTZValue.timezoneOffsetInMinutes = 0;
     await controlConnection.run('SET lock_configuration = true');
     // A shutdown that began meanwhile retired `scratchDir` and may already
     // have removed it, freeing the name for another local user to re-create;
@@ -352,6 +371,20 @@ export class DuckdbProvider implements IDataCanvasProvider {
       return;
     }
     await close();
+  }
+
+  /**
+   * What the canvas's staged tables and running queries hold in DuckDB's own
+   * accounting: not the blocks they spilled to disk, nor what the engine takes
+   * for itself, so an empty canvas is 0. Read on the control connection, which a
+   * query running on its own connection does not hold up.
+   */
+  async memoryBytes(canvasId: string): Promise<number> {
+    using record = this.holdCanvas(canvasId);
+    const reader = await record.controlConnection.runAndReadAll(
+      'SELECT coalesce(sum(memory_usage_bytes), 0)::DOUBLE AS bytes FROM duckdb_memory()',
+    );
+    return (reader.getRowObjectsJson()[0] as { bytes: number }).bytes;
   }
 
   async healthCheck(): Promise<boolean> {
@@ -427,40 +460,60 @@ export class DuckdbProvider implements IDataCanvasProvider {
     assertValidIdentifier(name, 'table');
     options?.signal?.throwIfAborted();
 
-    const isAsyncIterable =
-      typeof (rows as AsyncIterable<unknown>)[Symbol.asyncIterator] === 'function';
-    let schema: ColumnSchema[];
-    let bufferedRows: Record<string, unknown>[] | undefined;
-    let remainingSync: Iterator<Record<string, unknown>> | undefined;
-
-    if (options?.schema) {
-      schema = options.schema;
-    } else if (isAsyncIterable) {
-      throw validationError(
-        'Schema must be provided explicitly when registering rows from an AsyncIterable.',
-        { reason: 'async_iterable_requires_schema', tableName: name },
-      );
-    } else {
-      const sniffed = sniffSchema(
-        rows as Iterable<Record<string, unknown>>,
-        this.options.schemaSniffRows,
-      );
-      schema = sniffed.schema;
-      bufferedRows = sniffed.sniffedRows;
-      remainingSync = sniffed.remaining;
+    const source = new RowSource(rows);
+    try {
+      const plan = options?.schema
+        ? { sample: [], schema: options.schema }
+        : await this.guessSchema(source, options?.signal);
+      return await this.stageRows(record, duck, name, source, plan, options?.signal);
+    } catch (err) {
+      // A source the call stopped reading is closed so its `finally` runs (#661),
+      // with the transaction already rolled back. The error that ended the call
+      // wins over one from closing it.
+      await source.close().catch(() => {});
+      throw err;
     }
+  }
 
+  /** Reads the first `schemaSniffRows` rows of `source`, or all there are, and infers their columns. */
+  private async guessSchema(
+    source: RowSource,
+    signal: AbortSignal | undefined,
+  ): Promise<StagingPlan> {
+    const sample: Row[] = [];
+    do {
+      const next = await source.next();
+      signal?.throwIfAborted();
+      if (next.done) break;
+      sample.push(next.value);
+    } while (sample.length < this.options.schemaSniffRows);
+    const inference = new SchemaInference(sample);
+    return { inference, sample, schema: inference.schema };
+  }
+
+  /**
+   * Creates the table and fills it with the plan's sample, then the rest of
+   * `source`. A declared schema is enforced as it stands; a guessed one follows
+   * the rows, so one whose values do not fit retypes their columns before it is
+   * appended (#660).
+   *
+   * Drop, create, append, and retype run in one transaction on a connection of
+   * the call's own, so a re-registration replaces the table whole or not at all
+   * (#659): every other connection reads the previous table until the commit,
+   * and a source, conversion, or cancellation failure rolls back to it — or,
+   * on a first registration, to no table. A concurrent write to the same table
+   * fails this call with DuckDB's write-write conflict, a `DatabaseError`.
+   */
+  private async stageRows(
+    record: CanvasRecord,
+    duck: DuckDBModule,
+    name: string,
+    source: RowSource,
+    { inference, sample, schema: planned }: StagingPlan,
+    signal: AbortSignal | undefined,
+  ): Promise<RegisterTableResult> {
+    let schema = planned;
     for (const col of schema) assertValidIdentifier(col.name, 'column');
-
-    /**
-     * Drop, create, and append run in one transaction on a connection of the
-     * call's own, so a re-registration replaces the table whole or not at all
-     * (#659): every other connection reads the previous table until the commit,
-     * and a source, conversion, or cancellation failure rolls back to it — or,
-     * on a first registration, to no table. A concurrent write to the same
-     * table fails this call with DuckDB's write-write conflict, a
-     * `DatabaseError`.
-     */
     const ddl = buildCreateTableSql(name, schema);
     const conn = await record.instance.connect();
     // The engine's own steps fail classified; the caller's row source, which
@@ -472,7 +525,6 @@ export class DuckdbProvider implements IDataCanvasProvider {
         throw this.classify(err, record);
       }
     };
-    let count = 0;
     try {
       await engine(conn.run('BEGIN TRANSACTION'));
       try {
@@ -485,65 +537,43 @@ export class DuckdbProvider implements IDataCanvasProvider {
           throw this.classify(err, record);
         }
         await engine(conn.run(ddl));
-        options?.signal?.throwIfAborted();
-        const appender = await engine(conn.createAppender(name));
-        // The appender writes its rows to the table as a chunk fills and as it
-        // closes; a failure there, out of memory included, is the engine's.
-        const flush = (step: () => void) => {
-          try {
-            step();
-          } catch (err) {
-            throw this.classify(err, record);
-          }
-        };
+        signal?.throwIfAborted();
+        const writer = await TableWriter.open({
+          classify: (err) => this.classify(err, record),
+          connection: conn,
+          duck,
+          name,
+          ref: ownTableName(record, name),
+        });
         try {
-          const appendOne = (row: Record<string, unknown>) => {
-            for (const col of schema) {
-              appendValue(appender, col, row[col.name], duck);
-            }
-            flush(() => appender.endRow());
-            count += 1;
-          };
-          if (bufferedRows) {
-            for (const row of bufferedRows) {
-              options?.signal?.throwIfAborted();
-              appendOne(row);
-            }
+          for (const row of sample) {
+            signal?.throwIfAborted();
+            writer.append(schema, row);
           }
-          if (isAsyncIterable) {
-            for await (const row of rows as AsyncIterable<Record<string, unknown>>) {
-              options?.signal?.throwIfAborted();
-              appendOne(row);
+          while (true) {
+            const pulled = source.next();
+            const next = pulled instanceof Promise ? await pulled : pulled;
+            if (next.done) break;
+            signal?.throwIfAborted();
+            const retyped = inference?.observe(next.value);
+            if (inference && retyped) {
+              await writer.retype(retyped);
+              schema = inference.schema;
             }
-          } else if (remainingSync) {
-            // Continuation iterator from the sniffer — picks up just past
-            // bufferedRows so we don't re-iterate (which would drop data on
-            // generators or duplicate rows from fresh-iterator iterables).
-            let next = remainingSync.next();
-            while (!next.done) {
-              options?.signal?.throwIfAborted();
-              appendOne(next.value);
-              next = remainingSync.next();
-            }
-          } else {
-            for (const row of rows as Iterable<Record<string, unknown>>) {
-              options?.signal?.throwIfAborted();
-              appendOne(row);
-            }
+            writer.append(schema, next.value);
           }
-        } finally {
-          flush(() => appender.closeSync());
+          writer.close();
+        } catch (err) {
+          writer.discard();
+          throw err;
         }
         await engine(conn.run('COMMIT'));
+        return {
+          tableName: name,
+          rowCount: writer.rowCount,
+          columns: schema.map((c) => c.name),
+        };
       } catch (err) {
-        // The source stopped early is closed so its `finally` runs (#661); the
-        // loops above close theirs, the sniffer's continuation is closed here.
-        // Neither that nor the rollback replaces the error that ended the call.
-        try {
-          remainingSync?.return?.();
-        } catch {
-          /* the original error wins */
-        }
         await conn.run('ROLLBACK').catch(() => {});
         throw err;
       }
@@ -555,12 +585,6 @@ export class DuckdbProvider implements IDataCanvasProvider {
     } finally {
       conn.closeSync();
     }
-
-    return {
-      tableName: name,
-      rowCount: count,
-      columns: schema.map((c) => c.name),
-    };
   }
 
   async query(
@@ -848,7 +872,7 @@ export class DuckdbProvider implements IDataCanvasProvider {
           sourceCanvasId,
           sourceTableName,
           ...defaultRecovery(
-            "Re-check the source table name, or list the tables staged on the source canvas with this server's dataframe-describe tool.",
+            'Check the source table name against the one the tool that staged it returned, or re-run that tool to stage it again.',
           ),
         },
         { literals: [sourceTableName] },
@@ -1130,13 +1154,22 @@ export class DuckdbProvider implements IDataCanvasProvider {
       if (signal?.aborted) interrupt();
       return pending;
     };
+    // Closed ahead of the connection, so a capped query's engine resources are
+    // released when it returns. Kept from before the first row is read, so that a
+    // read which fails is closed too.
+    const streamed: DuckDBResultReader[] = [];
     const call: CallConnection = {
       run: async (sql) => {
         await (await start(sql, false)).getResult();
       },
       runAndReadAll: async (sql) => await (await start(sql, false)).readAll(),
       runAndReadUntil: async (sql, rows) => await (await start(sql, false)).readUntil(rows),
-      streamAndReadUntil: async (sql, rows) => await (await start(sql, true)).readUntil(rows),
+      streamAndReadUntil: async (sql, rows) => {
+        const reader = await (await start(sql, true)).read();
+        streamed.push(reader);
+        await reader.readUntil(rows);
+        return reader;
+      },
     };
     signal?.addEventListener('abort', interrupt, { once: true });
 
@@ -1150,11 +1183,9 @@ export class DuckdbProvider implements IDataCanvasProvider {
       throw this.classify(err, record);
     } finally {
       signal?.removeEventListener('abort', interrupt);
-      try {
-        conn.closeSync();
-      } catch {
-        /* Connection may already be torn down by interrupt. */
-      }
+      // Optional: `@duckdb/node-api` 1.x, which the peer range allows, cannot close a reader.
+      for (const reader of streamed) closeQuietly(() => reader.closeSync?.());
+      closeQuietly(() => conn.closeSync());
     }
   }
 
@@ -1566,174 +1597,15 @@ function dataTypeToColumnType(dataType: string): ColumnType {
 }
 
 /**
- * Append a value through the DuckDB appender, dispatched by column type.
- * `duck` carries the typed value constructors needed for TIMESTAMP/DATE.
- * Incompatible values fail fast with a structured `validationError` rather
- * than coercing through `String(value)` (which corrupts Dates and binary).
+ * Runs a close whose failure changes nothing for the call: an interrupt may
+ * already have torn the handle down.
  */
-function appendValue(
-  appender: DuckDBAppenderLike,
-  col: ColumnSchema,
-  value: unknown,
-  duck: DuckDBModule,
-): void {
-  if (value === null || value === undefined) {
-    appender.appendNull();
-    return;
+function closeQuietly(close: () => void): void {
+  try {
+    close();
+  } catch {
+    // The call's own result or error stands.
   }
-  switch (col.type) {
-    case 'VARCHAR':
-      appender.appendVarchar(String(value));
-      return;
-    case 'INTEGER':
-      appender.appendInteger(Number(value));
-      return;
-    case 'BIGINT':
-      appender.appendBigInt(toBigInt(value));
-      return;
-    case 'DOUBLE':
-      appender.appendDouble(Number(value));
-      return;
-    case 'BOOLEAN':
-      appender.appendBoolean(Boolean(value));
-      return;
-    case 'JSON':
-      appender.appendVarchar(typeof value === 'string' ? value : JSON.stringify(value));
-      return;
-    case 'TIMESTAMP':
-      appender.appendTimestamp(new duck.DuckDBTimestampValue(toTimestampMicros(value, col.name)));
-      return;
-    case 'DATE':
-      appender.appendDate(new duck.DuckDBDateValue(toDateDays(value, col.name)));
-      return;
-    case 'BLOB':
-      appender.appendBlob(toUint8Array(value, col.name));
-      return;
-  }
-}
-
-/** Minimal appender surface we use; keeps the type loose without `any`. */
-interface DuckDBAppenderLike {
-  appendBigInt(value: bigint): void;
-  appendBlob(value: Uint8Array): void;
-  appendBoolean(value: boolean): void;
-  appendDate(value: DuckDBDateValue): void;
-  appendDouble(value: number): void;
-  appendInteger(value: number): void;
-  appendNull(): void;
-  appendTimestamp(value: DuckDBTimestampValue): void;
-  appendVarchar(value: string): void;
-  closeSync(): void;
-  endRow(): void;
-}
-
-/**
- * Coerce a value to BigInt without precision loss. `BigInt(Number(value))`
- * round-trips through JS Number and truncates outside the 53-bit safe range,
- * silently corrupting BIGINT IDs returned as numeric strings.
- *
- * @internal Exported for unit testing.
- */
-export function toBigInt(value: unknown): bigint {
-  if (typeof value === 'bigint') return value;
-  if (typeof value === 'string' && /^-?\d+$/.test(value)) return BigInt(value);
-  return BigInt(Math.trunc(Number(value)));
-}
-
-const MS_PER_DAY = 86_400_000;
-
-/**
- * Coerce to DuckDB's TIMESTAMP unit (micros since 1970-01-01 UTC, as `bigint`).
- * Accepts `Date`, `bigint` (already-micros), `number` (ms-since-epoch matching
- * `Date.getTime()`), and ISO 8601 strings. Throws `validationError` otherwise.
- *
- * @internal Exported for unit testing.
- */
-export function toTimestampMicros(value: unknown, columnName: string): bigint {
-  if (value instanceof Date) {
-    const ms = value.getTime();
-    if (!Number.isFinite(ms)) {
-      throw validationError(`Invalid Date for TIMESTAMP column "${columnName}".`, {
-        reason: 'invalid_value_for_type',
-        column: columnName,
-        type: 'TIMESTAMP',
-      });
-    }
-    return BigInt(ms) * 1000n;
-  }
-  if (typeof value === 'bigint') return value;
-  if (typeof value === 'number' && Number.isFinite(value)) {
-    return BigInt(Math.trunc(value)) * 1000n;
-  }
-  if (typeof value === 'string') {
-    const ms = Date.parse(value);
-    if (Number.isFinite(ms)) return BigInt(ms) * 1000n;
-  }
-  throw validationError(
-    `Cannot append ${describeValueType(value)} to TIMESTAMP column "${columnName}". Expected Date, ISO 8601 string, number (ms epoch), or bigint (micros epoch).`,
-    { reason: 'invalid_value_for_type', column: columnName, type: 'TIMESTAMP' },
-  );
-}
-
-/**
- * Coerce to DuckDB's DATE unit (days since 1970-01-01 UTC, as `number`).
- * Accepts the same shapes as {@link toTimestampMicros}; throws otherwise.
- *
- * @internal Exported for unit testing.
- */
-export function toDateDays(value: unknown, columnName: string): number {
-  if (value instanceof Date) {
-    const ms = value.getTime();
-    if (!Number.isFinite(ms)) {
-      throw validationError(`Invalid Date for DATE column "${columnName}".`, {
-        reason: 'invalid_value_for_type',
-        column: columnName,
-        type: 'DATE',
-      });
-    }
-    return Math.floor(ms / MS_PER_DAY);
-  }
-  if (typeof value === 'number' && Number.isFinite(value)) {
-    return Math.floor(value / MS_PER_DAY);
-  }
-  if (typeof value === 'string') {
-    const ms = Date.parse(value);
-    if (Number.isFinite(ms)) return Math.floor(ms / MS_PER_DAY);
-  }
-  throw validationError(
-    `Cannot append ${describeValueType(value)} to DATE column "${columnName}". Expected Date, ISO 8601 date string, or number (ms epoch).`,
-    { reason: 'invalid_value_for_type', column: columnName, type: 'DATE' },
-  );
-}
-
-/**
- * Coerce to `Uint8Array` for BLOB appends. Accepts `Uint8Array` (Node's
- * `Buffer` passes through as a subclass), `ArrayBuffer`, and any other
- * `ArrayBufferView`. Throws `validationError` for non-binary inputs.
- *
- * @internal Exported for unit testing.
- */
-export function toUint8Array(value: unknown, columnName: string): Uint8Array {
-  if (value instanceof Uint8Array) return value;
-  if (value instanceof ArrayBuffer) return new Uint8Array(value);
-  if (ArrayBuffer.isView(value)) {
-    const view = value as ArrayBufferView;
-    return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
-  }
-  throw validationError(
-    `Cannot append ${describeValueType(value)} to BLOB column "${columnName}". Expected Uint8Array, Buffer, or ArrayBuffer.`,
-    { reason: 'invalid_value_for_type', column: columnName, type: 'BLOB' },
-  );
-}
-
-/** Tag describing a runtime value's type, for error messages. */
-function describeValueType(value: unknown): string {
-  if (value === null) return 'null';
-  if (Array.isArray(value)) return 'array';
-  if (value instanceof Date) return 'Date';
-  if (value instanceof Uint8Array) return 'Uint8Array';
-  if (value instanceof ArrayBuffer) return 'ArrayBuffer';
-  return typeof value;
 }
 
 /** Escape a string literal for safe inclusion in `'...'` SQL contexts. */

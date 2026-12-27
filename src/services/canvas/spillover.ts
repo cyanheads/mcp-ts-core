@@ -10,20 +10,26 @@
  * @module src/services/canvas/spillover
  */
 
-import { validationError } from '@/types-global/errors.js';
+import { McpError, validationError } from '@/types-global/errors.js';
+import { CANVAS_CAPACITY_EXHAUSTED_REASON } from '@/utils/internal/error-handler/mappings.js';
 import { idGenerator } from '@/utils/security/idGenerator.js';
 import type { CanvasInstance } from './core/CanvasInstance.js';
-import { inferSchemaFromRows } from './core/schemaSniffer.js';
+import { type Row, RowSource } from './core/rowSource.js';
 import { assertValidIdentifier } from './core/sqlGate.js';
 import type { ColumnSchema, RegisterTableResult } from './types.js';
 
-/** Row shape — mirrors what registerTable accepts. */
-type Row = Record<string, unknown>;
-
 /** Options for {@link spillover}. */
 export interface SpilloverOptions<T extends Row> {
-  /** Pre-acquired canvas the caller already controls. */
-  canvas: CanvasInstance;
+  /**
+   * The canvas an overflow is staged on: one the caller has already acquired,
+   * or a factory that acquires it. The factory is called at most once, when the
+   * overflow sentinel shows that the source does not fit, so a source that fits
+   * mints nothing. A refusal at the canvas cap (`canvas_capacity_exhausted`)
+   * ends the call with a {@link SpilloverRefusedResult}; any other rejection
+   * reaches the caller unchanged. The canvas stays the caller's either way: a
+   * spill that fails after the factory ran leaves it open.
+   */
+  canvas: CanvasInstance | (() => Promise<CanvasInstance>);
   /** Drain caps applied to the spill phase. */
   caps?: {
     /**
@@ -43,8 +49,10 @@ export interface SpilloverOptions<T extends Row> {
    */
   previewChars: number;
   /**
-   * Explicit table schema. Forwarded to canvas. Auto-derived from the
-   * preview buffer when omitted.
+   * Explicit table schema. Forwarded to canvas, which enforces it. When
+   * omitted, the columns are the keys of the preview rows and the overflow
+   * sentinel, and the canvas infers their types from the whole source (see
+   * {@link RegisterTableOptions.schema}).
    */
   schema?: ColumnSchema[];
   /**
@@ -73,10 +81,28 @@ export interface SpilloverOptions<T extends Row> {
 export interface SpilloverFitResult<T> {
   previewRows: T[];
   spilled: false;
+  /** Never `true`: the preview is the whole source. */
+  truncated?: false;
+}
+
+/**
+ * Return value when the source exceeded the preview budget and the canvas
+ * factory was refused at the canvas cap: nothing was staged, and the rows past
+ * the preview are not available. Only a factory brings it; a caller that needs
+ * the rows staged acquires first and passes the instance.
+ */
+export interface SpilloverRefusedResult<T> {
+  /** The rows that fit the budget, none when the first row alone exceeds it. */
+  previewRows: T[];
+  spilled: false;
+  /** What tells this from a {@link SpilloverFitResult}: the source holds more rows. */
+  truncated: true;
 }
 
 /** Return value when the source exceeded the preview budget and was spilled to a canvas table. */
 export interface SpilloverSpillResult<T> {
+  /** The canvas holding the table: the instance passed, or the one the factory returned. */
+  canvas: CanvasInstance;
   /** Result from `canvas.registerTable` — `tableName`, `rowCount`, `columns`. */
   handle: RegisterTableResult;
   previewRows: T[];
@@ -89,8 +115,13 @@ export interface SpilloverSpillResult<T> {
   truncated: boolean;
 }
 
-/** Discriminated union return for {@link spillover}. */
-export type SpilloverResult<T> = SpilloverFitResult<T> | SpilloverSpillResult<T>;
+/**
+ * Discriminated union return for {@link spillover}, on `spilled` and, where that
+ * is `false`, on `truncated`. `truncated` alone says whether rows are missing
+ * from what the call returned or staged.
+ */
+export type SpilloverResult<T> =
+  SpilloverFitResult<T> | SpilloverRefusedResult<T> | SpilloverSpillResult<T>;
 
 const GENERATED_NAME_PREFIX = 'spilled_';
 const GENERATED_NAME_HEX_LENGTH = 8;
@@ -108,11 +139,13 @@ const HEX_CHARSET = '0123456789abcdef';
  * `previewChars` is the overflow sentinel: its existence proves the source
  * has more rows than fit, and it is registered on the canvas (not echoed in
  * the preview). When the source exhausts under budget no canvas call is
- * made.
+ * made, so pass `canvas` as a factory to acquire one only on an overflow.
  *
- * Schema is inferred from the preview buffer (plus the overflow sentinel)
- * when no explicit schema is supplied. Pass `schema` directly when type
- * fidelity matters more than the buffer-sized sniff window.
+ * With no explicit schema, the table's columns are the keys the preview buffer
+ * and the overflow sentinel hold, and their types follow every row staged, so
+ * a tail that does not fit the preview's types changes them rather than
+ * failing the spill. Pass `schema` to fix the types and refuse a value that
+ * does not fit.
  *
  * @example
  * ```ts
@@ -125,16 +158,18 @@ const HEX_CHARSET = '0123456789abcdef';
  * }
  *
  * const result = await spillover({
- *   canvas,
+ *   canvas: () => canvas.acquire(undefined, ctx, { signal: ctx.signal }),
  *   source: fetchAll(),
  *   previewChars: 100_000,         // ≈ 25k tokens
  *   caps: { maxRows: 50_000 },
  *   signal: ctx.signal,
  * });
  * if (result.spilled) {
- *   // result.handle.tableName, result.truncated, result.previewRows
+ *   // result.canvas.canvasId, result.handle.tableName, result.truncated, result.previewRows
+ * } else if (result.truncated) {
+ *   // No canvas was free: result.previewRows is a part of the source, say so
  * } else {
- *   // result.previewRows
+ *   // result.previewRows is the whole source
  * }
  * ```
  */
@@ -157,7 +192,7 @@ export async function spillover<T extends Row>(
    * (#661). A failed registration leaves the canvas as it was, a table it was
    * replacing included, so nothing is dropped here (#659).
    */
-  const source = openSource(opts.source);
+  const source = new RowSource(opts.source);
   try {
     const result = await drainAndSpill(opts, tableName, source);
     await source.close();
@@ -200,11 +235,21 @@ async function drainAndSpill<T extends Row>(
   }
 
   // ---------------- Phase 2: spill the remainder to canvas ---------------
-  const schema = opts.schema ?? inferSchemaFromRows([...previewBuffer, overflowSentinel]);
+  let { canvas } = opts;
+  if (typeof canvas === 'function') {
+    // An abort can land while the sentinel is read; a cancelled call mints nothing.
+    opts.signal?.throwIfAborted();
+    try {
+      canvas = await canvas();
+    } catch (err) {
+      if (!isCapacityRefusal(err)) throw err;
+      return { spilled: false, truncated: true, previewRows: previewBuffer };
+    }
+  }
 
   const truncationFlag = { hit: false };
   const merged = mergedRows({
-    bufferedRows: previewBuffer,
+    bufferedRows: opts.schema ? previewBuffer : withEveryKey(previewBuffer, overflowSentinel),
     overflowSentinel,
     remaining: source,
     maxRows: opts.caps?.maxRows,
@@ -212,18 +257,40 @@ async function drainAndSpill<T extends Row>(
     truncationFlag,
   });
 
-  const handle = await opts.canvas.registerTable(tableName, merged, {
-    schema,
+  const handle = await canvas.registerTable(tableName, merged, {
+    ...(opts.schema !== undefined && { schema: opts.schema }),
     ...(opts.signal !== undefined && { signal: opts.signal }),
     ...(opts.ttlMs !== undefined && { ttlMs: opts.ttlMs }),
   });
 
   return {
     spilled: true,
+    canvas,
     previewRows: previewBuffer,
     handle,
     truncated: truncationFlag.hit,
   };
+}
+
+/** Whether `err` is the registry refusing a mint at the tenant's canvas cap. */
+function isCapacityRefusal(err: unknown): boolean {
+  return err instanceof McpError && err.data?.reason === CANVAS_CAPACITY_EXHAUSTED_REASON;
+}
+
+/**
+ * `previewed` with its first row naming every key of the preview and the
+ * sentinel, those it lacked `undefined`, which stages as NULL. The canvas takes
+ * its columns from the first rows it is handed, which can be fewer than the
+ * preview holds, and a key only a later one brings would otherwise be left out.
+ */
+function withEveryKey<T extends Row>(previewed: readonly T[], sentinel: T): readonly T[] {
+  const [first, ...rest] = previewed;
+  if (first === undefined) return previewed;
+  const absent: Row = {};
+  for (const row of [...rest, sentinel]) {
+    for (const key of Object.keys(row)) if (!Object.hasOwn(first, key)) absent[key] = undefined;
+  }
+  return [{ ...first, ...absent }, ...rest];
 }
 
 function validatePreviewChars(value: number): void {
@@ -245,38 +312,6 @@ function validateMaxRows(value: number | undefined): void {
   }
 }
 
-/** The spill's source iterator, pulled one row at a time and closed at most once. */
-interface RowSource<T> {
-  /** Closes the source unless it already ran out or threw, which closed it. */
-  close(): Promise<void>;
-  next(): Promise<IteratorResult<T>>;
-}
-
-function openSource<T>(source: AsyncIterable<T> | Iterable<T>): RowSource<T> {
-  const iter: Iterator<T> | AsyncIterator<T> =
-    typeof (source as AsyncIterable<T>)[Symbol.asyncIterator] === 'function'
-      ? (source as AsyncIterable<T>)[Symbol.asyncIterator]()
-      : (source as Iterable<T>)[Symbol.iterator]();
-  let finished = false;
-  return {
-    async next() {
-      try {
-        const next = await iter.next();
-        if (next.done) finished = true;
-        return next;
-      } catch (err) {
-        finished = true;
-        throw err;
-      }
-    },
-    async close() {
-      if (finished) return;
-      finished = true;
-      await iter.return?.();
-    },
-  };
-}
-
 function safeJsonLength(row: unknown): number {
   try {
     return JSON.stringify(row).length;
@@ -291,7 +326,7 @@ function safeJsonLength(row: unknown): number {
   }
 }
 
-interface MergedRowsArgs<T> {
+interface MergedRowsArgs<T extends Row> {
   bufferedRows: readonly T[];
   maxRows: number | undefined;
   overflowSentinel: T;
@@ -300,7 +335,7 @@ interface MergedRowsArgs<T> {
   truncationFlag: { hit: boolean };
 }
 
-async function* mergedRows<T>(args: MergedRowsArgs<T>): AsyncIterable<T> {
+async function* mergedRows<T extends Row>(args: MergedRowsArgs<T>): AsyncIterable<T> {
   const cap = args.maxRows;
   let yielded = 0;
 

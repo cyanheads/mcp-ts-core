@@ -1,7 +1,9 @@
 /**
  * @fileoverview Per-canvas handle returned by {@link DataCanvas.acquire}. Holds
  * `(canvasId, tenantId)` and routes each operation through the registry's
- * TTL-touch + tenant validation gate before delegating to the provider.
+ * TTL-touch + tenant validation gate before delegating to the provider. Each
+ * holds `registry.beginOperation()` for its whole run, so the canvas is not
+ * evicted under it.
  * @module src/services/canvas/core/CanvasInstance
  */
 
@@ -53,6 +55,7 @@ export class CanvasInstance {
     options?: RegisterTableOptions,
   ): Promise<RegisterTableResult> {
     this.expiresAt = this.registry.touchWithTable(this.canvasId, this.tenantId, name);
+    using _running = this.registry.beginOperation(this.canvasId, this.tenantId);
     const result = await this.provider.registerTable(
       this.canvasId,
       name,
@@ -81,6 +84,7 @@ export class CanvasInstance {
     options?: RegisterViewOptions,
   ): Promise<RegisterViewResult> {
     this.expiresAt = this.registry.touchOrThrow(this.canvasId, this.tenantId);
+    using _running = this.registry.beginOperation(this.canvasId, this.tenantId);
     return await this.provider.registerView(this.canvasId, name, selectSql, this.context, options);
   }
 
@@ -99,7 +103,9 @@ export class CanvasInstance {
   ): Promise<RegisterTableResult> {
     assertCanvasIdShape(sourceCanvasId);
     this.expiresAt = this.registry.touchOrThrow(this.canvasId, this.tenantId);
+    using _running = this.registry.beginOperation(this.canvasId, this.tenantId);
     this.registry.touchWithTable(sourceCanvasId, this.tenantId, sourceTableName);
+    using _runningOnSource = this.registry.beginOperation(sourceCanvasId, this.tenantId);
     const asName = options?.asName ?? sourceTableName;
     const result = await this.provider.importFrom(
       this.canvasId,
@@ -123,6 +129,7 @@ export class CanvasInstance {
       options?.registerAs,
       sql,
     );
+    using _running = this.registry.beginOperation(this.canvasId, this.tenantId);
     const result = await this.provider.query(this.canvasId, sql, this.context, options);
     if (options?.registerAs !== undefined && options.ttlMs !== undefined) {
       this.registry.registerTableTtl(
@@ -142,12 +149,14 @@ export class CanvasInstance {
     options?: ExportOptions,
   ): Promise<ExportResult> {
     this.expiresAt = this.registry.touchWithTable(this.canvasId, this.tenantId, tableName);
+    using _running = this.registry.beginOperation(this.canvasId, this.tenantId);
     return await this.provider.export(this.canvasId, tableName, target, this.context, options);
   }
 
   /** Describe one or all canvas tables. Per-table `expiresAt` is injected for tables with a TTL. */
   async describe(options?: DescribeOptions): Promise<TableInfo[]> {
     this.expiresAt = this.registry.touchOrThrow(this.canvasId, this.tenantId);
+    using _running = this.registry.beginOperation(this.canvasId, this.tenantId);
     const result = await this.provider.describe(this.canvasId, this.context, options);
     return this.registry.annotateDescribeResult(this.canvasId, this.tenantId, result);
   }
@@ -155,6 +164,7 @@ export class CanvasInstance {
   /** Drop a single canvas table. Returns `true` when found and removed. */
   async drop(name: string): Promise<boolean> {
     this.expiresAt = this.registry.touchOrThrow(this.canvasId, this.tenantId);
+    using _running = this.registry.beginOperation(this.canvasId, this.tenantId);
     const result = await this.provider.drop(this.canvasId, name, this.context);
     if (result) {
       this.registry.dropTableBookkeeping(this.canvasId, this.tenantId, name);
@@ -165,6 +175,7 @@ export class CanvasInstance {
   /** Drop every table on the canvas. Returns the number dropped. */
   async clear(): Promise<number> {
     this.expiresAt = this.registry.touchOrThrow(this.canvasId, this.tenantId);
+    using _running = this.registry.beginOperation(this.canvasId, this.tenantId);
     const count = await this.provider.clear(this.canvasId, this.context);
     this.registry.clearTableBookkeeping(this.canvasId, this.tenantId);
     return count;

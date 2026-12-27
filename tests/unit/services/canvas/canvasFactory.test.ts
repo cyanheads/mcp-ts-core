@@ -134,4 +134,66 @@ describe('createCanvasService · config wiring', () => {
     const exported = await instance.export('t', { format: 'csv', path: 'out.csv' });
     expect(exported.path).toBe(join(exportRoot, 'out.csv'));
   });
+
+  /** A service whose one slot is taken by the returned canvas, on a clock set to {@link T0}. */
+  async function fullService(
+    mcpTransportType: AppConfig['mcpTransportType'],
+    mcpAuthMode: AppConfig['mcpAuthMode'],
+  ) {
+    vi.stubEnv('IS_SERVERLESS', 'false');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(T0);
+    service = createCanvasService({
+      ...makeConfig({
+        providerType: 'duckdb',
+        tempRootPath: join(dir, 'scratch'),
+        exportRootPath: join(dir, 'exports'),
+        maxCanvasesPerTenant: 1,
+      }),
+      mcpTransportType,
+      mcpAuthMode,
+    });
+    if (!service) throw new Error('expected a canvas service');
+    const held = await service.acquire(undefined, ctx);
+    await held.registerTable('t', [{ x: 1 }]);
+    return { service, held };
+  }
+
+  it('reclaims a canvas idle for 10 minutes over HTTP without auth (#253)', async () => {
+    const { service: canvas, held } = await fullService('http', 'none');
+
+    vi.setSystemTime(T0 + 10 * 60_000 - 1);
+    await expect(canvas.acquire(undefined, ctx)).rejects.toMatchObject({
+      data: { reason: 'canvas_capacity_exhausted' },
+    });
+
+    vi.setSystemTime(T0 + 10 * 60_000);
+    const minted = await canvas.acquire(undefined, ctx);
+    expect(minted.isNew).toBe(true);
+    expect(await minted.describe()).toEqual([]);
+    await expect(held.query('SELECT x FROM t')).rejects.toMatchObject({
+      data: { reason: 'canvas_not_found' },
+    });
+  });
+
+  it.each([
+    ['http', 'jwt'],
+    ['http', 'oauth'],
+    ['stdio', 'none'],
+    ['stdio', 'jwt'],
+  ] as const)(
+    'refuses at the cap however idle the canvases are over %s with auth %s (#253)',
+    async (transport, auth) => {
+      const { service: canvas, held } = await fullService(transport, auth);
+
+      vi.setSystemTime(T0 + 23 * HOUR);
+      await expect(canvas.acquire(undefined, ctx)).rejects.toMatchObject({
+        data: {
+          reason: 'canvas_capacity_exhausted',
+          recovery: { hint: expect.stringMatching(/once idle canvases pass their TTL\.$/) },
+        },
+      });
+      expect((await held.query('SELECT x FROM t')).rows).toEqual([{ x: '1' }]);
+    },
+  );
 });

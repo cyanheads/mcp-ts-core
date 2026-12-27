@@ -2204,7 +2204,7 @@ const GATE_HINT_CASES: [SqlGateReason, () => void, string][] = [
   [
     SQL_GATE_REASONS.systemCatalogAccess,
     () => assertNoSystemCatalogs('SELECT * FROM information_schema.tables'),
-    "Query only the staged dataframe tables; use this server's dataframe-describe tool to list them.",
+    'Query only the staged dataframe tables, by the names the tools that staged them returned.',
   ],
 ];
 

@@ -6,16 +6,54 @@
  * @module tests/unit/services/canvas/appendValueCoerce.test
  */
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   toDateDays,
   toTimestampMicros,
   toUint8Array,
-} from '@/services/canvas/providers/duckdb/DuckdbProvider.js';
+} from '@/services/canvas/providers/duckdb/columnValues.js';
 import { JsonRpcErrorCode, McpError } from '@/types-global/errors.js';
 
 const COL = 'col';
+
+// `Date` follows `process.env.TZ` as it changes, on Node and on Bun alike.
+describe.each([
+  ['UTC', 0],
+  ['America/Los_Angeles', 480],
+  ['Asia/Tokyo', -540],
+])('a date-time string on a host in %s', (zone, offsetMinutes) => {
+  beforeEach(() => {
+    vi.stubEnv('TZ', zone);
+    expect(new Date('2026-01-02T00:00:00Z').getTimezoneOffset()).toBe(offsetMinutes);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it.each([
+    ['2026-01-02T03:04:05', Date.UTC(2026, 0, 2, 3, 4, 5)],
+    ['2026-01-02 03:04:05', Date.UTC(2026, 0, 2, 3, 4, 5)],
+    ['2026-01-02T23:30', Date.UTC(2026, 0, 2, 23, 30)],
+    ['2026-01-02 00:00:00.25', Date.UTC(2026, 0, 2, 0, 0, 0, 250)],
+    ['+002026-01-02T03:04:05', Date.UTC(2026, 0, 2, 3, 4, 5)],
+    ['2026-01-02T03:04:05Z', Date.UTC(2026, 0, 2, 3, 4, 5)],
+    ['2026-01-02 23:30:00-08:00', Date.UTC(2026, 0, 3, 7, 30)],
+    ['2026-01-02T03:04:05+0900', Date.UTC(2026, 0, 1, 18, 4, 5)],
+    ['2026-01-02', Date.UTC(2026, 0, 2)],
+  ])('reads %s as the same instant and day', (text, ms) => {
+    expect(toTimestampMicros(text, COL)).toBe(BigInt(ms) * 1000n);
+    expect(toDateDays(text, COL)).toBe(Math.floor(ms / 86_400_000));
+  });
+
+  // Not the ISO form, so read as `Date.parse` reads it, in the host's zone.
+  it('leaves a string of any other form to Date.parse', () => {
+    expect(toTimestampMicros('January 2, 2026 03:04:05', COL)).toBe(
+      BigInt(Date.UTC(2026, 0, 2, 3, 4, 5) + offsetMinutes * 60_000) * 1000n,
+    );
+  });
+});
 
 describe('toTimestampMicros', () => {
   it('converts Date to micros since epoch', () => {

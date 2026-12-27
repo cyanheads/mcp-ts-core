@@ -47,6 +47,7 @@ export { DUCKDB_ERROR_REASONS, type DuckdbErrorReason } from './providers/duckdb
 export {
   type SpilloverFitResult,
   type SpilloverOptions,
+  type SpilloverRefusedResult,
   type SpilloverResult,
   type SpilloverSpillResult,
   spillover,

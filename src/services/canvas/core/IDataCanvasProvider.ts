@@ -86,6 +86,14 @@ export interface IDataCanvasProvider {
    * with the same id is a no-op.
    */
   initCanvas(canvasId: string, context: RequestContext): Promise<void>;
+
+  /**
+   * Memory the engine holds for the canvas, in bytes, for the
+   * `mcp.canvas.memory` gauge. The sweep calls it, one canvas at a time.
+   * Optional: without it, that gauge is not registered.
+   */
+  memoryBytes?(canvasId: string): Promise<number>;
+
   /** Provider name (e.g. `'duckdb'`). Used in logs and health output. */
   readonly name: string;
 
@@ -100,7 +108,10 @@ export interface IDataCanvasProvider {
   /**
    * Register a table on the canvas from in-memory or async iterator rows.
    * Re-registering an existing table replaces it; a view holding the name, in
-   * any letter case, throws `ValidationError` (`table_view_clash`).
+   * any letter case, throws `ValidationError` (`table_view_clash`). A declared
+   * `schema` is enforced, a value it has no reading for throwing
+   * `ValidationError` (`invalid_value_for_type`); without one, for either kind
+   * of source, the column types follow the values.
    */
   registerTable(
     canvasId: string,

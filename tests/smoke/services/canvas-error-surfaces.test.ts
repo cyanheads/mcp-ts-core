@@ -239,7 +239,7 @@ const canvasProbe = tool('canvas_probe', {
 });
 
 const SQL_READ_ONLY_HINT =
-  "Send a read-only SELECT over the staged tables — list them with this server's dataframe-describe tool. This surface reads no files and cannot create, alter, or drop anything.";
+  'Send a read-only SELECT over the staged tables, by the names the tools that staged them returned. This surface reads no files and cannot create, alter, or drop anything.';
 
 /** A parser error's recovery, as `sql_parse_error` and as a SELECT's `invalid_sql`: syntax, never a column or function. */
 const PARSE_HINT =
@@ -254,14 +254,14 @@ const EXECUTION_INPUT_HINT =
   'Correct the argument the message names if it is a constant in the SQL, such as a regex pattern or format string; otherwise filter out the rows whose values the function cannot read, or use the function’s TRY variant where it has one, such as TRY_CAST or TRY_STRPTIME.';
 
 const REGISTER_AS_CLASH_HINT =
-  "A table or view with this name is already staged on the canvas. Use another name for the result, or query the staged one if it holds what you need — list what is staged with this server's dataframe-describe tool.";
+  "A table or view with this name is already staged on the canvas. Use another name for the result, or query the staged one if it holds what you need — describe it by this name with this server's dataframe-describe tool.";
 
 const VIEW_TABLE_CLASH_HINT = 'Choose another name for the view, or drop the table first.';
 
 const TABLE_VIEW_CLASH_HINT = 'Choose another name for the table, or drop the view first.';
 
 const MISSING_TABLE_HINT =
-  "Re-run the tool that produced this table to stage it again, or list the currently staged tables with this server's dataframe-describe tool.";
+  'Re-run the tool that produced this table to stage it again, or check the name against the one that tool returned.';
 
 /** Expected `data.reason` and `data.recovery.hint` for each probe. */
 const EXPECTED: Record<ProbeCase, { hint: string; reason: string }> = {
@@ -279,12 +279,12 @@ const EXPECTED: Record<ProbeCase, { hint: string; reason: string }> = {
   },
   invalid_sql: {
     reason: 'invalid_sql',
-    hint: "Correct the column or function the message names; list the staged columns with this server's dataframe-describe tool.",
+    hint: "Correct the column or function the message names; describe the table by its name with this server's dataframe-describe tool to see its columns.",
   },
   invalid_sql_parse: { reason: 'invalid_sql', hint: PARSE_HINT },
   invalid_sql_catalog: {
     reason: 'invalid_sql',
-    hint: "Correct the function, type, collation, or schema name the message reports missing — list the staged tables with this server's dataframe-describe tool.",
+    hint: 'Correct the function, type, collation, or schema name the message reports missing. Staged tables go by the names the tools that staged them returned.',
   },
   invalid_sql_argument: { reason: 'invalid_sql', hint: CONSTANT_ARGUMENT_HINT },
   invalid_sql_conversion: { reason: 'invalid_sql', hint: CONSTANT_ARGUMENT_HINT },
@@ -327,15 +327,15 @@ const EXPECTED: Record<ProbeCase, { hint: string; reason: string }> = {
   },
   system_catalog_access: {
     reason: 'system_catalog_access',
-    hint: "Query only the staged dataframe tables; use this server's dataframe-describe tool to list them.",
+    hint: 'Query only the staged dataframe tables, by the names the tools that staged them returned.',
   },
   missing_table_query: {
     reason: 'missing_table',
-    hint: "Re-run the tool that produced this table to stage it again, or list the currently staged tables with this server's dataframe-describe tool.",
+    hint: 'Re-run the tool that produced this table to stage it again, or check the name against the one that tool returned.',
   },
   missing_table_import: {
     reason: 'missing_table',
-    hint: "Re-check the source table name, or list the tables staged on the source canvas with this server's dataframe-describe tool.",
+    hint: 'Check the source table name against the one the tool that staged it returned, or re-run that tool to stage it again.',
   },
   sql_execution_error: {
     reason: 'sql_execution_error',
@@ -538,7 +538,7 @@ function expectedNameFailure(probe: NameCase): {
           sourceCanvasId: importSource.canvasId,
           sourceTableName: 'no__such',
           recovery: {
-            hint: "Re-check the source table name, or list the tables staged on the source canvas with this server's dataframe-describe tool.",
+            hint: 'Check the source table name against the one the tool that staged it returned, or re-run that tool to stage it again.',
           },
         },
       };

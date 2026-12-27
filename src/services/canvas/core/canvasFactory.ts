@@ -16,6 +16,9 @@ import { DuckdbProvider } from '../providers/duckdb/DuckdbProvider.js';
 import { CanvasRegistry } from './CanvasRegistry.js';
 import { DataCanvas } from './DataCanvas.js';
 
+/** How long a canvas goes unused before a mint at the cap may evict it on an unauthenticated HTTP server. */
+const SHARED_POOL_RECLAIM_IDLE_MS = 10 * 60 * 1000;
+
 /** Evaluated at call time so worker.ts can set IS_SERVERLESS before first use. */
 function isServerless(): boolean {
   return typeof process === 'undefined' || process.env.IS_SERVERLESS === 'true';
@@ -54,6 +57,11 @@ export function createCanvasService(config: AppConfig): DataCanvas | undefined {
       absoluteCapMs: config.canvas.absoluteCapMs,
       maxCanvasesPerTenant: config.canvas.maxCanvasesPerTenant,
       sweeperIntervalMs: config.canvas.sweeperIntervalMs,
+      // Over HTTP without auth every caller shares one tenant, so one refused at
+      // the cap may hold none of the canvases filling it. An authenticated tenant
+      // fills its own pool, and stdio has one caller.
+      ...(config.mcpTransportType === 'http' &&
+        config.mcpAuthMode === 'none' && { reclaimIdleMs: SHARED_POOL_RECLAIM_IDLE_MS }),
     });
     return new DataCanvas(provider, registry);
   }

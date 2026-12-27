@@ -621,6 +621,131 @@ describe('CanvasInstance · touch-or-throw + delegation', () => {
   });
 });
 
+// Issue #253 — at the cap an unauthenticated server evicts an idle canvas, and
+// only the instance knows that one it handed out is still working.
+describe('CanvasInstance · every operation counts as running (#253)', () => {
+  const IDLE = 10 * 60_000;
+
+  /**
+   * `count` canvases filling a cap of that size, on a clock only `wait` moves.
+   * `canMint` reports whether another mint evicts one of them or is refused.
+   */
+  async function fullPool(count: number) {
+    let now = 1_000_000;
+    const provider = makeStubProvider();
+    const registry = new CanvasRegistry(
+      provider,
+      makeOptions({ maxCanvasesPerTenant: count, reclaimIdleMs: IDLE }),
+      () => now,
+    );
+    const canvas = new DataCanvas(provider, registry);
+    const instances: CanvasInstance[] = [];
+    while (instances.length < count) instances.push(await canvas.acquire(undefined, ctxWithTenant));
+    return {
+      canvas,
+      instances: instances as [CanvasInstance, ...CanvasInstance[]],
+      provider,
+      wait: (ms: number) => {
+        now += ms;
+      },
+      canMint: () =>
+        canvas.acquire(undefined, ctxWithTenant).then(
+          () => true,
+          (error: unknown) => {
+            expect(error).toMatchObject({ data: { reason: 'canvas_capacity_exhausted' } });
+            return false;
+          },
+        ),
+    };
+  }
+
+  type Operation = (instance: CanvasInstance, other: CanvasInstance) => Promise<unknown>;
+  const OPERATIONS: ReadonlyArray<
+    [method: Exclude<keyof IDataCanvasProvider, 'name'>, canvases: number, run: Operation]
+  > = [
+    ['registerTable', 1, (instance) => instance.registerTable('t', [{ x: 1 }])],
+    ['registerView', 1, (instance) => instance.registerView('v', 'SELECT 1')],
+    ['importFrom', 2, (instance, other) => instance.importFrom(other.canvasId, 't')],
+    ['query', 1, (instance) => instance.query('SELECT 1')],
+    ['export', 1, (instance) => instance.export('t', { format: 'csv', path: 't.csv' })],
+    ['describe', 1, (instance) => instance.describe()],
+    ['drop', 1, (instance) => instance.drop('t')],
+    ['clear', 1, (instance) => instance.clear()],
+  ];
+
+  it.each(
+    OPERATIONS.flatMap(([method, canvases, run]) => [
+      { method, canvases, run, outcome: 'succeeds' as const },
+      { method, canvases, run, outcome: 'fails' as const },
+    ]),
+  )(
+    'keeps its canvas while $method runs, and for the idle time after it $outcome',
+    async ({ method, canvases, run, outcome }) => {
+      const { canMint, instances, provider, wait } = await fullPool(canvases);
+      const [instance, other = instance] = instances;
+      const settled = Promise.withResolvers<never>();
+      vi.mocked(provider[method] as () => Promise<unknown>).mockReturnValueOnce(settled.promise);
+
+      const operation = run(instance, other);
+      expect(provider[method]).toHaveBeenCalledTimes(1);
+      wait(3 * IDLE);
+      expect(await canMint()).toBe(false);
+
+      if (outcome === 'succeeds') {
+        settled.resolve([] as never);
+        await operation;
+      } else {
+        const failure = new DOMException('stopped', 'AbortError');
+        settled.reject(failure);
+        await expect(operation).rejects.toBe(failure);
+      }
+      wait(IDLE - 1);
+      expect(await canMint()).toBe(false);
+      expect(provider.destroyCanvas).not.toHaveBeenCalled();
+
+      wait(1);
+      for (const _ of instances) expect(await canMint()).toBe(true);
+      expect(
+        vi
+          .mocked(provider.destroyCanvas)
+          .mock.calls.map(([id]) => id)
+          .sort(),
+      ).toEqual(instances.map(({ canvasId }) => canvasId).sort());
+    },
+  );
+
+  it('lets go of the target when importFrom names a source that does not exist', async () => {
+    const { canMint, instances, wait } = await fullPool(1);
+
+    await expect(instances[0].importFrom('AAAAAAAAAA', 't')).rejects.toMatchObject({
+      data: { reason: 'canvas_not_found' },
+    });
+    wait(IDLE);
+    expect(await canMint()).toBe(true);
+  });
+
+  it('leaves the reported expiry where the start of the operation put it', async () => {
+    const { canvas, instances, provider, wait } = await fullPool(1);
+    const [instance] = instances;
+    const settled = Promise.withResolvers<{ columns: []; rowCount: 0; rows: [] }>();
+    provider.query.mockReturnValueOnce(settled.promise);
+
+    wait(60_000);
+    const running = instance.query('SELECT 1');
+    const expiry = new Date(1_000_000 + 60_000 + TTL).toISOString();
+    expect(instance.expiresAt).toBe(expiry);
+    wait(30 * 60_000);
+    settled.resolve({ columns: [], rowCount: 0, rows: [] });
+    await running;
+    expect(instance.expiresAt).toBe(expiry);
+
+    wait(TTL - 30 * 60_000);
+    await expect(canvas.acquire(instance.canvasId, ctxWithTenant)).rejects.toMatchObject({
+      data: { reason: 'canvas_not_found' },
+    });
+  });
+});
+
 // Issue #598 — servers that keep one canvas per tenant in `ctx.state` minted one
 // canvas per concurrent first call, stranding the tables the others staged.
 describe('DataCanvas · acquireShared (#598)', () => {

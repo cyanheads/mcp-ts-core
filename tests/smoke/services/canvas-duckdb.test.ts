@@ -23,19 +23,22 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, join, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 import {
   DuckDBAppender,
   DuckDBConnection,
   DuckDBInstance,
+  DuckDBResultReader,
   version as duckdbVersion,
 } from '@duckdb/node-api';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import type { CanvasInstance } from '@/services/canvas/core/CanvasInstance.js';
 import { CanvasRegistry } from '@/services/canvas/core/CanvasRegistry.js';
 import { DataCanvas } from '@/services/canvas/core/DataCanvas.js';
+import { inferSchemaFromRows } from '@/services/canvas/core/schemaSniffer.js';
 import {
   ALLOWED_PLAN_OPERATORS,
   collectDisallowedOperators,
@@ -44,9 +47,10 @@ import {
 import { DuckdbProvider } from '@/services/canvas/providers/duckdb/DuckdbProvider.js';
 import * as exportWriter from '@/services/canvas/providers/duckdb/exportWriter.js';
 import { spillover } from '@/services/canvas/spillover.js';
-import type { DescribeOptions, ExportFormat } from '@/services/canvas/types.js';
+import type { ColumnType, DescribeOptions, ExportFormat } from '@/services/canvas/types.js';
 import { JsonRpcErrorCode, McpError } from '@/types-global/errors.js';
 import type { RequestContext } from '@/utils/internal/requestContext.js';
+import type { ZoneReport } from './canvas-timezone-child.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -675,7 +679,7 @@ describe('canvas · DuckDB round trip', () => {
     // Issue #299 — the hint names a capability the caller can reach through the
     // consuming server's tools, never a framework method.
     expect(data.recovery?.hint).toBe(
-      "Re-check the source table name, or list the tables staged on the source canvas with this server's dataframe-describe tool.",
+      'Check the source table name against the one the tool that staged it returned, or re-run that tool to stage it again.',
     );
   });
 
@@ -938,7 +942,7 @@ describe('canvas · DuckDB round trip', () => {
     // Issue #299 — the prepare-time site is the second missing_table throw; its
     // hint and message stay inside what the caller can act on.
     expect(data.recovery?.hint).toBe(
-      "Re-run the tool that produced this table to stage it again, or list the currently staged tables with this server's dataframe-describe tool.",
+      'Re-run the tool that produced this table to stage it again, or check the name against the one that tool returned.',
     );
     expect(mcpErr.message).not.toMatch(/registerTable|describe\(\)/);
   });
@@ -1150,7 +1154,7 @@ describe('canvas · DuckDB round trip', () => {
         reason: 'missing_table',
         tableName: 'gone484',
         recovery: {
-          hint: "Re-run the tool that produced this table to stage it again, or list the currently staged tables with this server's dataframe-describe tool.",
+          hint: 'Re-run the tool that produced this table to stage it again, or check the name against the one that tool returned.',
         },
       });
     });
@@ -1203,7 +1207,7 @@ describe('canvas · DuckDB round trip', () => {
   // its SELECT runs, and is refused before it is prepared, naming the list.
   describe('issue #597 — reads that open with something other than SELECT, WITH, or FROM', () => {
     const MISSING_TABLE_HINT =
-      "Re-run the tool that produced this table to stage it again, or list the currently staged tables with this server's dataframe-describe tool.";
+      'Re-run the tool that produced this table to stage it again, or check the name against the one that tool returned.';
     const PARSE_HINT =
       'Fix the SQL syntax the message names and send a single read-only SELECT. Put AS before an alias that is a SQL keyword, or double-quote it.';
     const NON_SELECT_HINT =
@@ -2101,8 +2105,6 @@ describe('canvas · DuckDB round trip', () => {
 
     it('closes a sync source it stops reading on a conversion failure (#661)', async () => {
       let closed = 0;
-      // The sniffer types `n` BIGINT from its first rows; the bad value sits past
-      // its window, so the failure lands in the sniffer's continuation.
       function* source() {
         try {
           for (let i = 0; i < 200; i++) yield { n: i === 150 ? 'garbage' : i };
@@ -2111,7 +2113,9 @@ describe('canvas · DuckDB round trip', () => {
         }
       }
 
-      await expect(instance.registerTable('sync_n', source())).rejects.toThrow();
+      await expect(
+        instance.registerTable('sync_n', source(), { schema: [{ name: 'n', type: 'BIGINT' }] }),
+      ).rejects.toMatchObject({ data: { reason: 'invalid_value_for_type', column: 'n' } });
       expect(closed).toBe(1);
       expect(await instance.describe({ tableName: 'sync_n' })).toEqual([]);
     });
@@ -2215,6 +2219,131 @@ describe('canvas · DuckDB round trip', () => {
         expect(after - before).toBeLessThanOrEqual(bound);
       },
     );
+  });
+
+  describe('engine memory of open canvases (#969)', () => {
+    /** 20,000 rows of about 100 characters each: some 2 MB of text. */
+    const ROWS = Array.from({ length: 20_000 }, (_, i) => ({ s: `${i}`.padEnd(100, 'x') }));
+
+    it('is 0 on an empty canvas and grows with what is staged', async () => {
+      const instance = await canvas.acquire(undefined, ctx);
+      expect(await provider.memoryBytes(instance.canvasId)).toBe(0);
+      await instance.registerTable('t', ROWS);
+      expect(await provider.memoryBytes(instance.canvasId)).toBeGreaterThan(1_000_000);
+    });
+
+    it('is read by the sweep for the canvases still open, and 0 once they are gone', async () => {
+      // Its own provider, which disposing the registry shuts down with the sweep's timer.
+      const own = new DuckdbProvider({
+        memoryLimitMb: 256,
+        exportRootPath: exportRoot,
+        defaultRowLimit: 1000,
+        schemaSniffRows: 100,
+      });
+      await using registry = new CanvasRegistry(own, {
+        ttlMs: 60_000,
+        absoluteCapMs: 600_000,
+        maxCanvasesPerTenant: 10,
+        sweeperIntervalMs: 3_600_000,
+      });
+      const measured = new DataCanvas(own, registry);
+      const [full, empty] = await Promise.all([
+        measured.acquire(undefined, ctx),
+        measured.acquire(undefined, ctx),
+      ]);
+      await full.registerTable('t', ROWS);
+      expect(measured.measuresMemory).toBe(true);
+      expect(measured.totalActive()).toBe(2);
+      expect(measured.memoryBytes()).toBe(0);
+      await registry.sweep();
+      expect(measured.memoryBytes()).toBe(await own.memoryBytes(full.canvasId));
+      expect(measured.memoryBytes()).toBeGreaterThan(1_000_000);
+
+      await measured.drop(full.canvasId, ctx);
+      expect(measured.memoryBytes()).toBe(0);
+      await measured.drop(empty.canvasId, ctx);
+      expect(measured.totalActive()).toBe(0);
+    });
+
+    it('answers a read that a drop overtakes, and refuses one that comes after it', async () => {
+      const instance = await canvas.acquire(undefined, ctx);
+      const reading = provider.memoryBytes(instance.canvasId);
+      await canvas.drop(instance.canvasId, ctx);
+      expect(await reading).toBe(0);
+      const refused = await rejectionOf(provider.memoryBytes(instance.canvasId));
+      expect(refused.data?.reason).toBe('canvas_not_found');
+    });
+  });
+
+  describe('a capped query', () => {
+    let instance: CanvasInstance;
+
+    beforeAll(async () => {
+      instance = await canvas.acquire(undefined, ctx);
+      await instance.registerTable(
+        't',
+        Array.from({ length: 5_000 }, (_, x) => ({ x })),
+      );
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    // `@duckdb/node-api` 1.x cannot close a reader.
+    it.skipIf(duckdbVersion().startsWith('v1.'))(
+      'releases its engine resources when it returns, before its connection closes',
+      async () => {
+        const closeReader = vi.spyOn(DuckDBResultReader.prototype, 'closeSync');
+        const closeConnection = vi.spyOn(DuckDBConnection.prototype, 'closeSync');
+        const result = await instance.query('SELECT x FROM t', { rowLimit: 3 });
+        expect(result).toMatchObject({
+          rows: [{ x: '0' }, { x: '1' }, { x: '2' }],
+          truncated: true,
+        });
+        expect(closeReader).toHaveBeenCalledTimes(1);
+        expect(closeConnection).toHaveBeenCalledTimes(1);
+        expect(closeReader.mock.invocationCallOrder[0]).toBeLessThan(
+          closeConnection.mock.invocationCallOrder[0] as number,
+        );
+      },
+    );
+
+    it.skipIf(duckdbVersion().startsWith('v1.'))(
+      'releases them when reading its rows fails',
+      async () => {
+        const closeReader = vi.spyOn(DuckDBResultReader.prototype, 'closeSync');
+        vi.spyOn(DuckDBResultReader.prototype, 'readUntil').mockRejectedValueOnce(
+          new Error('read failed'),
+        );
+        await expect(instance.query('SELECT x FROM t', { rowLimit: 3 })).rejects.toThrow(
+          'read failed',
+        );
+        expect(closeReader).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('answers on a client whose readers have no close, or whose close fails', async () => {
+      const { prototype } = DuckDBResultReader;
+      const close = Object.getOwnPropertyDescriptor(prototype, 'closeSync');
+      const replacements = [
+        undefined,
+        () => {
+          throw new Error('close failed');
+        },
+      ];
+      try {
+        for (const value of replacements) {
+          Object.defineProperty(prototype, 'closeSync', { configurable: true, value });
+          await expect(instance.query('SELECT x FROM t', { rowLimit: 1 })).resolves.toMatchObject({
+            rows: [{ x: '0' }],
+          });
+        }
+      } finally {
+        if (close) Object.defineProperty(prototype, 'closeSync', close);
+        else Reflect.deleteProperty(prototype, 'closeSync');
+      }
+    });
   });
 
   // The engine reads and writes only under the export root and the canvas's
@@ -2362,8 +2491,7 @@ describe('canvas · DuckDB round trip', () => {
         "TIMESTAMPTZ '2024-01-02 03:04:05+00'",
         'TIMESTAMP',
         'TIMESTAMP WITH TIME ZONE',
-        // Rendered in the process's own time zone.
-        expect.stringMatching(/^2024-01-0[12] \d\d:\d\d:05[+-]\d\d/),
+        '2024-01-02 03:04:05+00',
       ],
       ['iv', 'INTERVAL 1 DAY', 'VARCHAR', 'INTERVAL', { months: 0, days: 1, micros: '0' }],
       [
@@ -2634,6 +2762,701 @@ describe('canvas · DuckDB round trip', () => {
 });
 
 /**
+ * DuckDB takes its time zone from the host, and `@duckdb/node-api` writes
+ * TIMESTAMPTZ values at the offset the process had when it loaded, so each zone
+ * runs in a child process started with `TZ` set: in this process the rows
+ * could not fail on a UTC host.
+ */
+describe('canvas · the host time zone (#888)', () => {
+  /** Minutes behind UTC on 2026-01-01, which each child reports to prove its zone took effect. */
+  const ZONES = { UTC: 0, 'America/Los_Angeles': 480, 'Asia/Tokyo': -540 } as const;
+  type Zone = keyof typeof ZONES;
+  const reports = new Map<Zone, ZoneReport>();
+  let zoneRoot: string;
+
+  beforeAll(async () => {
+    zoneRoot = await mkdtemp(join(tmpdir(), 'canvas-smoke-zone-'));
+    const repoRoot = join(import.meta.dirname, '..', '..', '..');
+    const hooks = pathToFileURL(join(repoRoot, 'tests', 'helpers', 'source-hooks.ts')).href;
+    const child = join(import.meta.dirname, 'canvas-timezone-child.ts');
+    await Promise.all(
+      (Object.keys(ZONES) as Zone[]).map(async (zone) => {
+        const exportRoot = join(zoneRoot, zone.replaceAll('/', '_'));
+        await mkdir(exportRoot);
+        const { stdout } = await execFileAsync(
+          process.execPath,
+          [...(process.versions.bun ? [] : ['--import', hooks]), child, exportRoot],
+          { cwd: repoRoot, env: { ...process.env, TZ: zone } },
+        );
+        reports.set(zone, JSON.parse(stdout.trim().split('\n').at(-1) ?? '') as ZoneReport);
+      }),
+    );
+  });
+
+  afterAll(async () => {
+    await rm(zoneRoot, { recursive: true, force: true });
+  });
+
+  describe.each(Object.keys(ZONES) as Zone[])('on a host in %s', (zone) => {
+    const report = () => reports.get(zone) as ZoneReport;
+
+    it('casts a TIMESTAMPTZ to text in UTC', () => {
+      expect(report().offsetMinutes).toBe(ZONES[zone]);
+      expect(report().castText).toBe('2026-01-01 00:00:00+00');
+    });
+
+    it('returns a TIMESTAMPTZ value at +00 in winter and in summer', () => {
+      expect(report().values).toEqual({
+        january: '2026-01-01 00:00:00+00',
+        july: '2026-07-01 00:00:00+00',
+      });
+    });
+
+    it('compares a TIMESTAMP column of UTC instants with now() by their real age', () => {
+      expect(report().recent).toEqual([1]);
+    });
+
+    it('stores a date-time string with no zone at its own clock time, and one with a zone at its instant', () => {
+      expect(report().stored).toEqual([
+        { text: '2026-01-02T03:04:05', timestamp: '2026-01-02 03:04:05', date: '2026-01-02' },
+        { text: '2026-01-02 03:04:05', timestamp: '2026-01-02 03:04:05', date: '2026-01-02' },
+        { text: '2026-01-02T23:30', timestamp: '2026-01-02 23:30:00', date: '2026-01-02' },
+        {
+          text: '2026-07-02T23:30:00.250',
+          timestamp: '2026-07-02 23:30:00.25',
+          date: '2026-07-02',
+        },
+        { text: '2026-01-02T03:04:05Z', timestamp: '2026-01-02 03:04:05', date: '2026-01-02' },
+        {
+          text: '2026-01-02T23:30:00-08:00',
+          timestamp: '2026-01-03 07:30:00',
+          date: '2026-01-03',
+        },
+        { text: '2026-01-02', timestamp: '2026-01-02 00:00:00', date: '2026-01-02' },
+      ]);
+    });
+
+    it('exports a TIMESTAMP column the way a UTC host does', () => {
+      expect(report().exports.csv).toBe(
+        'ts\n2026-01-02 03:04:05.678\n1970-01-01 00:00:00\n1970-01-01 00:00:00.000001\n\n',
+      );
+      expect(report().exports).toEqual(reports.get('UTC')?.exports);
+    });
+  });
+});
+
+/**
+ * What `registerTable` stores for each kind of value (#660). A declared column
+ * converts a value with one reading and refuses any other; a guessed one is
+ * retyped to hold every value it receives.
+ */
+describe('canvas · column values (#660)', () => {
+  const DATE = new Date('2026-01-02T03:04:05.678Z');
+  const cyclic: Record<string, unknown> = {};
+  cyclic.self = cyclic;
+  let valuesRoot: string;
+  let valuesCanvas: DataCanvas;
+  let instance: CanvasInstance;
+
+  beforeAll(async () => {
+    valuesRoot = await mkdtemp(join(tmpdir(), 'canvas-smoke-values-'));
+    const valuesProvider = new DuckdbProvider({
+      memoryLimitMb: 256,
+      exportRootPath: valuesRoot,
+      defaultRowLimit: 1000,
+      schemaSniffRows: 10,
+    });
+    const registry = new CanvasRegistry(valuesProvider, {
+      ttlMs: 60_000,
+      absoluteCapMs: 600_000,
+      maxCanvasesPerTenant: 1,
+      sweeperIntervalMs: 0,
+    });
+    valuesCanvas = new DataCanvas(valuesProvider, registry);
+    instance = await valuesCanvas.acquire(undefined, ctx);
+  });
+
+  afterAll(async () => {
+    if (valuesCanvas) await valuesCanvas.shutdown(ctx);
+    await rm(valuesRoot, { recursive: true, force: true });
+  });
+
+  /** Column `v` of `table` as the engine casts it to text, in row order. */
+  async function texts(table: string): Promise<unknown[]> {
+    const { rows } = await instance.query(`SELECT CAST(v AS VARCHAR) AS v FROM ${table}`);
+    return rows.map((row) => row.v);
+  }
+
+  /** The engine type of each column of `table`. */
+  async function typesOf(table: string): Promise<(string | undefined)[]> {
+    const [info] = await instance.describe({ tableName: table });
+    return info?.columns.map((column) => column.engineType) ?? [];
+  }
+
+  describe('a declared type', () => {
+    /** Each value a column of the type converts, beside the engine's text for what it stored. */
+    const CONVERTS: Partial<Record<ColumnType, readonly (readonly [unknown, string])[]>> = {
+      BOOLEAN: [
+        [true, 'true'],
+        [false, 'false'],
+        [1, 'true'],
+        [0, 'false'],
+        [-0, 'false'],
+        [1n, 'true'],
+        [0n, 'false'],
+        ...['true', 'TRUE', 't', 'yes', 'Y', 'on', '1', ' true '].map(
+          (text) => [text, 'true'] as const,
+        ),
+        ...['false', 'False', 'f', 'no', 'N', 'off', '0'].map((text) => [text, 'false'] as const),
+      ],
+      DOUBLE: [
+        [2.5, '2.5'],
+        [7, '7.0'],
+        [-0, '-0.0'],
+        [9_007_199_254_740_993n, '9007199254740992.0'],
+        ['42', '42.0'],
+        [' 42 ', '42.0'],
+        ['+42', '42.0'],
+        ['007', '7.0'],
+        ['2.50', '2.5'],
+        ['1e3', '1000.0'],
+        ['0x10', '16.0'],
+        ['.5', '0.5'],
+        ['5.', '5.0'],
+        ['0.1234567890123456789', '0.12345678901234568'],
+        [Number.NaN, 'nan'],
+        ['NaN', 'nan'],
+        [Number.POSITIVE_INFINITY, 'inf'],
+        ['Infinity', 'inf'],
+        ['-Infinity', '-inf'],
+        ['-inf', '-inf'],
+        [true, '1.0'],
+        [false, '0.0'],
+        [DATE, '1767323045678.0'],
+        [new Number(5), '5.0'],
+        [new String('5.5'), '5.5'],
+      ],
+      INTEGER: [
+        [1, '1'],
+        [-0, '0'],
+        [2_147_483_647, '2147483647'],
+        [-2_147_483_648, '-2147483648'],
+        [5n, '5'],
+        ['42', '42'],
+        [' 42 ', '42'],
+        ['+42', '42'],
+        ['007', '7'],
+        ['1.0', '1'],
+        ['1e3', '1000'],
+        ['0x10', '16'],
+        ['100e-2', '1'],
+        [true, '1'],
+        [false, '0'],
+        [new Date(5), '5'],
+        [new Number(5), '5'],
+      ],
+      BIGINT: [
+        [3_000_000_000, '3000000000'],
+        [-(2 ** 63), '-9223372036854775808'],
+        [9_007_199_254_740_993n, '9007199254740993'],
+        ['9007199254740993', '9007199254740993'],
+        ['+9007199254740993', '9007199254740993'],
+        [' 9007199254740993 ', '9007199254740993'],
+        ['9007199254740993.0', '9007199254740993'],
+        ['-9223372036854775808', '-9223372036854775808'],
+        ['922337203685477580.7e1', '9223372036854775807'],
+        ['0x7fffffffffffffff', '9223372036854775807'],
+        ['0e999999999', '0'],
+        [true, '1'],
+        [DATE, '1767323045678'],
+      ],
+      VARCHAR: [
+        ['abc', 'abc'],
+        ['', ''],
+        [1, '1'],
+        [2.5, '2.5'],
+        [-0, '0'],
+        [1e21, '1e+21'],
+        [Number.NaN, 'NaN'],
+        [1n, '1'],
+        [true, 'true'],
+        [{ a: 1 }, '{"a":1}'],
+        [[1, 2], '[1,2]'],
+        [[], '[]'],
+        [{ a: [9_007_199_254_740_993n] }, '{"a":[9007199254740993]}'],
+        [{ d: DATE }, '{"d":"2026-01-02T03:04:05.678Z"}'],
+        [DATE, '2026-01-02T03:04:05.678Z'],
+        [new URL('https://example.com/a'), 'https://example.com/a'],
+        [new String('boxed'), 'boxed'],
+      ],
+      JSON: [
+        [{ a: 1 }, '{"a":1}'],
+        [[1, 2], '[1,2]'],
+        ['{"b" : 1}', '{"b" : 1}'],
+        ['plain text', 'plain text'],
+        [42, '42'],
+        [true, 'true'],
+        [1n, '1'],
+        [{ a: [9_007_199_254_740_993n] }, '{"a":[9007199254740993]}'],
+        [DATE, '"2026-01-02T03:04:05.678Z"'],
+        [{ a: undefined, b: 1 }, '{"b":1}'],
+      ],
+    };
+
+    /** Values a column of the type has no one reading for. */
+    const REJECTS: Partial<Record<ColumnType, readonly unknown[]>> = {
+      BOOLEAN: [2, -1, 0.5, Number.NaN, 2n, '', 'maybe', '2', [], [1], { a: 1 }, new Date(1)],
+      DOUBLE: [
+        ...['abc', '', ' ', '1_000', '1,000', '1e400', '-1e400', '0x'],
+        10n ** 400n,
+        [],
+        [5],
+        { a: 1 },
+        new Uint8Array([5]),
+        Object.create(null),
+        Object.assign(Object.create(null), { a: 1 }),
+        {
+          valueOf() {
+            throw new TypeError('no primitive form');
+          },
+        },
+        () => 1,
+        Symbol('x'),
+      ],
+      INTEGER: [
+        ...['abc', '', ' ', '1.9', '12.0000000000000000001', '2147483648', '1e400', 'NaN'],
+        ...[
+          1.9,
+          3_000_000_000,
+          2_147_483_648,
+          -2_147_483_649,
+          Number.NaN,
+          Number.NEGATIVE_INFINITY,
+        ],
+        2_147_483_648n,
+        [],
+        [5],
+        { a: 1 },
+      ],
+      BIGINT: [
+        ...['n/a', '', '2.5', '9223372036854775808', '-9223372036854775809', '0x8000000000000000'],
+        ...['1e19', '1e999999999', '-0x10', '.', 'e5'],
+        ...[2.5, 2 ** 63, Number.NaN],
+        9_223_372_036_854_775_808n,
+        [5],
+        { a: 1 },
+      ],
+      VARCHAR: [cyclic, [cyclic]],
+      JSON: [cyclic, () => 1, Symbol('x')],
+      TIMESTAMP: ['n/a', '', true, [], new Date(Number.NaN), 1e300, 2n ** 63n],
+      DATE: ['n/a', '', true, [], new Date(Number.NaN), 1e300, 1n],
+    };
+
+    it.each(Object.entries(CONVERTS) as [ColumnType, NonNullable<(typeof CONVERTS)['JSON']>][])(
+      'stores each value with one reading in a %s column',
+      async (type, values) => {
+        await instance.registerTable(
+          'converted',
+          values.map(([v]) => ({ v })),
+          { schema: [{ name: 'v', type }] },
+        );
+        expect(await texts('converted')).toEqual(values.map(([, stored]) => stored));
+      },
+    );
+
+    it.each(Object.entries(REJECTS) as [ColumnType, readonly unknown[]][])(
+      'refuses every other value in a %s column, naming it, and keeps the previous table',
+      async (type, values) => {
+        await instance.registerTable('refused', [{ v: 'previous' }]);
+        const failures = [];
+        for (const v of values) {
+          failures.push(
+            await instance
+              .registerTable('refused', [{ v: null }, { v }], {
+                schema: [{ name: 'v', type }],
+              })
+              .then(
+                () => `stored ${String(typeof v)}`,
+                (err: McpError) => ({ code: err.code, data: err.data }),
+              ),
+          );
+        }
+        expect(failures).toEqual(
+          values.map(() => ({
+            code: JsonRpcErrorCode.ValidationError,
+            data: { reason: 'invalid_value_for_type', column: 'v', type },
+          })),
+        );
+        expect(await texts('refused')).toEqual(['previous']);
+      },
+    );
+
+    it('names the column and the type in the message, and leaves a long value out of it', async () => {
+      const error = await rejectionOf(
+        instance.registerTable('refused', [{ n: 'x'.repeat(5_000) }], {
+          schema: [{ name: 'n', type: 'DOUBLE' }],
+        }),
+      );
+      expect(error.message).toBe(
+        'Cannot append string to DOUBLE column "n". Expected a number, bigint, boolean, or numeric string.',
+      );
+    });
+
+    // The refused value sits after a stored one in its own row, so the row is half appended.
+    it('reports the refused value when the columns before it were already appended', async () => {
+      const error = await rejectionOf(
+        instance.registerTable(
+          'refused',
+          [
+            { a: 1, b: 2 },
+            { a: 3, b: 'n/a' },
+          ],
+          {
+            schema: [
+              { name: 'a', type: 'INTEGER' },
+              { name: 'b', type: 'INTEGER' },
+            ],
+          },
+        ),
+      );
+      expect(error.data).toEqual({
+        reason: 'invalid_value_for_type',
+        column: 'b',
+        type: 'INTEGER',
+      });
+    });
+
+    it('enforces a schema inferSchemaFromRows built from fewer rows than are registered', async () => {
+      const schema = inferSchemaFromRows([{ v: 1 }]);
+      const error = await rejectionOf(
+        instance.registerTable('refused', [{ v: 1 }, { v: 2.5 }], { schema }),
+      );
+      expect(error.data).toEqual({ reason: 'invalid_value_for_type', column: 'v', type: 'BIGINT' });
+    });
+  });
+
+  describe('a guessed type', () => {
+    type Row = Record<string, unknown>;
+    /** One source of each kind over the same rows. */
+    const SOURCES: readonly (readonly [
+      string,
+      (rows: Row[]) => AsyncIterable<Row> | Iterable<Row>,
+    ])[] = [
+      ['an array', (rows) => rows],
+      [
+        'a generator',
+        function* (rows) {
+          yield* rows;
+        },
+      ],
+      [
+        'an async generator',
+        async function* (rows) {
+          yield* rows;
+        },
+      ],
+    ];
+    const counting = Array.from({ length: 10 }, (_, i) => i);
+    const countingText = counting.map(String);
+    const nulls = Array.from({ length: 10 }, () => null);
+    /** The first ten values are sampled; the rest arrive once the table is being filled. */
+    const COLUMNS: readonly (readonly [string, readonly unknown[], string, readonly unknown[]])[] =
+      [
+        [
+          'whole numbers, then a decimal',
+          [...counting, 2.5, 3],
+          'DOUBLE',
+          [...countingText.map((n) => `${n}.0`), '2.5', '3.0'],
+        ],
+        [
+          'whole numbers, a decimal, then text',
+          [...counting, 2.5, 'n/a', 4, ''],
+          'VARCHAR',
+          [...countingText, '2.5', 'n/a', '4', ''],
+        ],
+        ['whole numbers, then a blank', [...counting, ''], 'VARCHAR', [...countingText, '']],
+        [
+          'doubles DuckDB and JavaScript spell differently, then text',
+          [
+            ...[0.5, 2, -0, 1e21, 1e-7, 1.5e-10, 123456789012345680000, -1e300, 0.1, 1e20],
+            ...[Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 'n/a'],
+          ],
+          'VARCHAR',
+          [
+            ...['0.5', '2', '0', '1e+21', '1e-7', '1.5e-10', '123456789012345680000', '-1e+300'],
+            ...['0.1', '100000000000000000000', 'NaN', 'Infinity', '-Infinity', 'n/a'],
+          ],
+        ],
+        [
+          'nothing in the sample, then numbers',
+          [...nulls, 7, 8.5],
+          'DOUBLE',
+          [...nulls, '7.0', '8.5'],
+        ],
+        ['nothing in the sample, then booleans', [...nulls, true], 'BOOLEAN', [...nulls, 'true']],
+        [
+          'nothing in the sample, then an object',
+          [...nulls, { a: 1 }],
+          'JSON',
+          [...nulls, '{"a":1}'],
+        ],
+        [
+          'whole numbers, then an integer past 64 bits',
+          [...counting, 2n ** 63n],
+          'VARCHAR',
+          [...countingText, '9223372036854775808'],
+        ],
+        [
+          'whole numbers, then a number past 64 bits',
+          [...counting, 2 ** 63],
+          'DOUBLE',
+          [...countingText.map((n) => `${n}.0`), '9.223372036854776e+18'],
+        ],
+        [
+          'an integer past 2^53, then a decimal',
+          [9_007_199_254_740_993n, ...counting, 0.5],
+          'VARCHAR',
+          ['9007199254740993', ...countingText, '0.5'],
+        ],
+        [
+          'decimals, then an integer past 2^53',
+          [...counting.map((n) => n + 0.5), 9_007_199_254_740_993n],
+          'VARCHAR',
+          [...counting.map((n) => `${n}.5`), '9007199254740993'],
+        ],
+        [
+          'booleans, a number, then an object',
+          [...counting.map((n) => n % 2 === 0), 1.5, { a: 1 }],
+          'JSON',
+          [...counting.map((n) => String(n % 2 === 0)), '1.5', '{"a":1}'],
+        ],
+        [
+          'JSON values, then text',
+          [
+            { a: 1 },
+            [1, 'x'],
+            DATE,
+            5,
+            2.5,
+            true,
+            null,
+            { b: 9_007_199_254_740_993n },
+            [],
+            {},
+            'plain',
+          ],
+          'VARCHAR',
+          [
+            ...['{"a":1}', '[1,"x"]', '2026-01-02T03:04:05.678Z', '5', '2.5', 'true', null],
+            ...['{"b":9007199254740993}', '[]', '{}', 'plain'],
+          ],
+        ],
+        [
+          'objects, then NaN',
+          [...counting.map((a) => ({ a })), Number.NaN],
+          'VARCHAR',
+          [...counting.map((a) => `{"a":${a}}`), 'NaN'],
+        ],
+      ];
+
+    describe.each(SOURCES)('from %s', (_kind, open) => {
+      it.each(COLUMNS)('holds %s', async (_label, values, type, stored) => {
+        const rows = values.map((v) => ({ v }));
+        await expect(instance.registerTable('guessed', open(rows))).resolves.toEqual({
+          tableName: 'guessed',
+          rowCount: rows.length,
+          columns: ['v'],
+        });
+        expect(await typesOf('guessed')).toEqual([type]);
+        expect(await texts('guessed')).toEqual(stored);
+      });
+
+      it.each(COLUMNS)(
+        'declares %s through inferSchemaFromRows with the same type and values',
+        async (_label, values, type, stored) => {
+          const rows = values.map((v) => ({ v }));
+          await instance.registerTable('declared', open(rows), {
+            schema: inferSchemaFromRows(rows),
+          });
+          expect(await typesOf('declared')).toEqual([type]);
+          expect(await texts('declared')).toEqual(stored);
+        },
+      );
+    });
+
+    it('keeps a number column numeric when a later row sends a number as text', async () => {
+      const answers = async (later: unknown[]) => {
+        await instance.registerTable(
+          'numbers',
+          [...counting, ...later].map((v) => ({ v })),
+        );
+        const { rows } = await instance.query(
+          'SELECT typeof(max(v)) AS type, max(v) AS top, sum(v) AS total, list(v ORDER BY v DESC)[1:2] AS first FROM numbers',
+        );
+        return rows;
+      };
+      expect(await answers(['10'])).toEqual([
+        { type: 'BIGINT', top: '10', total: '55', first: ['10', '9'] },
+      ]);
+      expect(await answers(['10', '2.5'])).toEqual([
+        { type: 'DOUBLE', top: 10, total: 57.5, first: [10, 9] },
+      ]);
+      // Text no number spells turns the column to text, which reads as the rows sent it.
+      await instance.registerTable(
+        'numbers',
+        [...counting, '10', '2.5', 'n/a'].map((v) => ({ v })),
+      );
+      expect(await typesOf('numbers')).toEqual(['VARCHAR']);
+      expect(await texts('numbers')).toEqual([...countingText, '10', '2.5', 'n/a']);
+    });
+
+    it('retypes two columns on one row and one of them again later, past an appender chunk', async () => {
+      const rows: Row[] = Array.from({ length: 3_000 }, (_, i) => ({ i, a: i, b: i % 2 === 0 }));
+      rows.push({ i: 3_000, a: 0.5, b: 7 }, { i: 3_001, a: 'text', b: null });
+      await instance.registerTable('two', rows);
+      expect(await typesOf('two')).toEqual(['BIGINT', 'VARCHAR', 'VARCHAR']);
+      const { rows: read } = await instance.query(
+        "SELECT count(*) AS n, count(*) FILTER (a = CAST(i AS VARCHAR)) AS whole, count(*) FILTER (b IN ('true', 'false')) AS flags FROM two",
+      );
+      expect(read).toEqual([{ n: '3002', whole: '3000', flags: '3000' }]);
+      const { rows: tail } = await instance.query(
+        'SELECT a, b FROM two WHERE i >= 2999 ORDER BY i',
+      );
+      expect(tail).toEqual([
+        { a: '2999', b: 'false' },
+        { a: '0.5', b: '7' },
+        { a: 'text', b: null },
+      ]);
+    });
+
+    it('retypes a table that carries the name of a DuckDB system view', async () => {
+      const rows = [...counting, 'n/a'].map((v) => ({ v }));
+      await instance.registerTable('duckdb_columns', rows);
+      expect(await texts('duckdb_columns')).toEqual([...countingText, 'n/a']);
+      expect(await instance.drop('duckdb_columns')).toBe(true);
+    });
+
+    it('stages NULL where a row lacks a key every object inherits', async () => {
+      const rows: Row[] = [{ id: 1, constructor: 'Ferrari' }, { id: 2 }];
+      for (const options of [{}, { schema: inferSchemaFromRows(rows) }]) {
+        await instance.registerTable('inherited', rows, options);
+        const { rows: read } = await instance.query(
+          'SELECT id, constructor AS maker FROM inherited ORDER BY id',
+        );
+        expect(read).toEqual([
+          { id: '1', maker: 'Ferrari' },
+          { id: '2', maker: null },
+        ]);
+      }
+    });
+
+    it('refuses an empty async source the way it refuses an empty array', async () => {
+      async function* none(): AsyncGenerator<Row> {}
+      for (const empty of [[], none()]) {
+        const error = await rejectionOf(instance.registerTable('empty', empty));
+        expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+        expect(error.data).toEqual({ reason: 'empty_input' });
+      }
+      expect(await instance.describe({ tableName: 'empty' })).toEqual([]);
+    });
+  });
+
+  /**
+   * Every way a registration without a schema fails, at each stage it can fail
+   * at: while the sample is read, before the transaction opens; once the table
+   * is being filled; and once a column has been retyped (#659, #661).
+   */
+  describe('a registration that fails', () => {
+    /** Rows a source yields before it fails: whole numbers, then a decimal that retypes `v`. */
+    const STAGES = [
+      ['in the sample', 3, false],
+      ['past the sample', 12, false],
+      ['after a column was retyped', 12, true],
+    ] as const;
+    const FAILURES = ['throws', 'is aborted', 'yields a value nothing holds'] as const;
+    const CASES = STAGES.flatMap(([stage, whole, widen]) =>
+      FAILURES.flatMap((failure) =>
+        (['a generator', 'an async generator'] as const).map(
+          (kind) => [kind, failure, stage, whole, widen] as const,
+        ),
+      ),
+    );
+
+    it.each(CASES)(
+      'keeps the previous table and closes the source when %s %s %s',
+      async (kind, failure, _stage, whole, widen) => {
+        await instance.registerTable('kept', [{ v: 1 }, { v: 2 }]);
+        const controller = new AbortController();
+        let closed = 0;
+        function* sync(): Generator<Record<string, unknown>> {
+          try {
+            for (let v = 0; v < whole; v++) yield { v, j: { v } };
+            if (widen) yield { v: 2.5, j: null };
+            if (failure === 'throws') throw new Error('upstream');
+            if (failure === 'is aborted') controller.abort();
+            yield { v: 3, j: failure === 'is aborted' ? null : cyclic };
+            yield { v: 4, j: null };
+          } finally {
+            closed++;
+          }
+        }
+        async function* async() {
+          yield* sync();
+        }
+
+        const failed = await instance
+          .registerTable('kept', kind === 'a generator' ? sync() : async(), {
+            signal: controller.signal,
+          })
+          .then(
+            () => undefined,
+            (err: unknown) => err,
+          );
+
+        expect(failed).toMatchObject(
+          {
+            throws: { message: 'upstream' },
+            'is aborted': { name: 'AbortError' },
+            'yields a value nothing holds': {
+              data: { reason: 'invalid_value_for_type', column: 'j', type: 'JSON' },
+            },
+          }[failure],
+        );
+        expect(closed).toBe(1);
+        expect(await typesOf('kept')).toEqual(['BIGINT']);
+        expect(await texts('kept')).toEqual(['1', '2']);
+      },
+    );
+
+    it('closes a sampled source whose key is no column name', async () => {
+      let closed = 0;
+      async function* source() {
+        try {
+          for (let i = 0; i < 20; i++) yield { 'not a name': i };
+        } finally {
+          closed++;
+        }
+      }
+      const error = await rejectionOf(instance.registerTable('misnamed', source()));
+      expect(error.data).toMatchObject({ reason: 'identifier_shape' });
+      expect(closed).toBe(1);
+    });
+
+    it('serves the previous table to other calls after a retype, until the commit', async () => {
+      await instance.registerTable('swapped', [{ v: 1 }]);
+      const seen: unknown[] = [];
+      async function* source() {
+        for (const v of [...Array.from({ length: 10 }, (_, i) => i), 2.5, 'n/a']) yield { v };
+        seen.push(await typesOf('swapped'), await texts('swapped'));
+      }
+      await instance.registerTable('swapped', source());
+      expect(seen).toEqual([['BIGINT'], ['1']]);
+      expect(await typesOf('swapped')).toEqual(['VARCHAR']);
+    });
+  });
+});
+
+/**
  * DuckDB resolves a bare name in `main` before its own system views, so a
  * staged object can carry a system view's name. The provider's catalog reads
  * go through DuckDB's catalog table functions, which no staged name shadows,
@@ -2852,7 +3675,7 @@ describe('canvas · a name staged while registerAs or registerView runs (#891)',
   let clashCanvas: DataCanvas;
 
   const REGISTER_AS_CLASH_HINT =
-    "A table or view with this name is already staged on the canvas. Use another name for the result, or query the staged one if it holds what you need — list what is staged with this server's dataframe-describe tool.";
+    "A table or view with this name is already staged on the canvas. Use another name for the result, or query the staged one if it holds what you need — describe it by this name with this server's dataframe-describe tool.";
   const VIEW_TABLE_CLASH_HINT = 'Choose another name for the view, or drop the table first.';
   const TABLE_VIEW_CLASH_HINT = 'Choose another name for the table, or drop the view first.';
   /** The engine's refusal of a CTAS whose name another call took first. */
@@ -3945,7 +4768,7 @@ describe('canvas · export and import of a view whose table is gone', () => {
           sourceCanvasId: source.canvasId,
           sourceTableName: 'dropped',
           recovery: {
-            hint: "Re-check the source table name, or list the tables staged on the source canvas with this server's dataframe-describe tool.",
+            hint: 'Check the source table name against the one the tool that staged it returned, or re-run that tool to stage it again.',
           },
         },
       });

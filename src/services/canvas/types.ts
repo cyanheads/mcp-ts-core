@@ -79,10 +79,16 @@ export interface TableInfo {
 /** Options for {@link CanvasInstance.registerTable}. */
 export interface RegisterTableOptions {
   /**
-   * Explicit schema. When omitted, the provider sniffs the first N rows
-   * (default 100) to infer types, falling back to `VARCHAR` for ambiguous
-   * columns. **Required** when `rows` is an `AsyncIterable` — the provider
-   * cannot peek without consuming.
+   * Explicit schema, enforced: a value with one reading in its column's type
+   * converts, and any other rejects the registration with `ValidationError`
+   * (`data.reason: 'invalid_value_for_type'`, `data.column`, `data.type`).
+   *
+   * When omitted, for an `AsyncIterable` too, the keys of the first N rows
+   * (default 100) become the columns, and each column takes the narrowest type
+   * that holds every value registered in it: a later value that does not fit
+   * the type so far changes it, to `VARCHAR` when no narrower one holds them
+   * all. After those rows, a number sent as text (`"7"`) in a numeric column
+   * counts as that number. `describe()` reports the final type.
    */
   schema?: ColumnSchema[];
   /** Cancellation signal forwarded to the provider. */
