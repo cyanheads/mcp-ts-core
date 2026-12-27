@@ -1,7 +1,8 @@
 /**
  * @fileoverview Provides a utility function to make fetch requests with a specified timeout,
- * redirects followed by the helper itself, and optional SSRF protection including DNS
- * resolution validation and per-hop redirect checks.
+ * redirects followed by the helper itself, compressed bodies that fail when they are cut
+ * off, and optional SSRF protection including DNS resolution validation and per-hop
+ * redirect checks.
  * @module src/utils/network/fetchWithTimeout
  */
 import {
@@ -23,6 +24,7 @@ import {
   selectErrorHeaders,
 } from '@/utils/network/httpError.js';
 import { readBoundedResponseText } from '@/utils/network/responseBody.js';
+import { decodeBody, withManualDecoding } from '@/utils/network/responseDecoding.js';
 import { causeChainForLog } from '@/utils/network/retry.js';
 import { retryAfterField } from '@/utils/network/retryAfter.js';
 import { createHistogram } from '@/utils/telemetry/metrics.js';
@@ -213,6 +215,10 @@ export interface FetchWithTimeoutOptions extends Omit<RequestInit, 'signal'> {
    * Each hop is otherwise rewritten by the rules every followed hop follows
    * (see {@link fetchWithTimeout}).
    *
+   * The request's `timeoutMs` and {@link FetchWithTimeoutOptions.signal} cover the
+   * check of the first URL and of every redirect. One that ends a check fails the
+   * call as it would during the fetch, and nothing is sent to that target.
+   *
    * **Best-effort, not a hard guarantee — DNS rebinding / TOCTOU still applies.**
    * The pre-validation lookup and the native `fetch` call's own DNS resolution
    * are independent. A malicious authoritative DNS server (or a low-TTL record
@@ -239,9 +245,10 @@ export interface FetchWithTimeoutOptions extends Omit<RequestInit, 'signal'> {
    * by `withRetry`'s default predicate, since a
    * retry would reuse the fired signal. Any other abort is the caller going away and throws
    * `RequestCancelled` — logged at `info`, and never retried by `withRetry`. Either
-   * holds in every phase: before the headers, during a 2xx body read, and while a
-   * non-2xx body is still being captured, where the abort is reported in place of
-   * the status. A capture that completed before the abort reports its status.
+   * holds in every phase: during the `rejectPrivateIPs` address check, before the
+   * headers, during a 2xx body read, and while a non-2xx body is still being
+   * captured, where the abort is reported in place of the status. A capture that
+   * completed before the abort reports its status.
    */
   signal?: AbortSignal;
 }
@@ -348,8 +355,12 @@ const PRIVATE_HOSTNAMES = new Set(['localhost', 'metadata.google.internal', 'met
  */
 const MAX_REDIRECTS = 127;
 
-/** Maximum number of redirects to follow when rejectPrivateIPs is enabled. */
-const MAX_SSRF_REDIRECTS = 5;
+/**
+ * Maximum number of redirects to follow when rejectPrivateIPs is enabled: the
+ * Fetch Standard's own limit, rather than {@link MAX_REDIRECTS}, since a guarded
+ * URL is untrusted.
+ */
+const MAX_SSRF_REDIRECTS = 20;
 
 /** The statuses a followed `Location` comes with: the Fetch Standard's redirect statuses. */
 const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
@@ -441,33 +452,23 @@ function parseHttpUrl(urlString: string): URL {
   return parsed;
 }
 
-/**
- * Validates that an HTTP(S) URL does not target non-global or reserved IP space.
- *
- * Performs three checks in order:
- * 1. Known private hostnames (`localhost`, `metadata.google.internal`, etc.)
- * 2. Literal IPv4/IPv6 addresses in the URL hostname
- * 3. DNS resolution — resolves through both the c-ares and system resolvers and
- *    validates every answer (Node, Bun, Workers under `nodejs_compat`; skipped
- *    in pure-browser envs). See {@link assertDnsNotPrivate}.
- *
- * DNS resolution failures (ENOTFOUND, etc.) are swallowed and left for the native
- * `fetch` to handle; only confirmed private IPs cause rejection.
- *
- * **Best-effort guard, not a hard SSRF boundary.** This validation runs before the
- * native `fetch` call performs its own DNS resolution. A malicious authoritative
- * DNS server can return a public IP for this lookup and a private IP for the
- * fetch's lookup (DNS rebinding / TOCTOU). Strong SSRF isolation requires
- * out-of-band controls — see {@link FetchWithTimeoutOptions.rejectPrivateIPs}.
- *
- * @param urlString - The fully-qualified URL string to validate.
- * @throws {McpError} `ValidationError` if the URL is malformed, the hostname is a known
- *   internal name, the literal IP is non-global, or DNS resolves to a non-global address.
- */
-async function assertNotPrivateUrl(urlString: string): Promise<void> {
-  const parsed = parseHttpUrl(urlString);
+/** A URL's hostname without the brackets around an IPv6 literal. */
+function bareHostname(url: URL): string {
+  return url.hostname.replace(/^\[|\]$/g, '');
+}
 
-  const hostname = parsed.hostname.replace(/^\[|\]$/g, ''); // Strip IPv6 brackets
+/**
+ * Validates that an HTTP(S) URL does not name non-global or reserved IP space:
+ * known private hostnames (`localhost`, `metadata.google.internal`, etc.) and
+ * literal IPv4/IPv6 addresses. {@link assertDnsNotPrivate} completes the check for
+ * every other name.
+ *
+ * @param url - The URL to validate.
+ * @throws {McpError} `ValidationError` if the hostname is a known internal name or a
+ *   non-global literal IP.
+ */
+function assertNotPrivateHost(url: URL): void {
+  const hostname = bareHostname(url);
 
   // Check known private hostnames
   if (PRIVATE_HOSTNAMES.has(hostname.toLowerCase())) {
@@ -484,11 +485,22 @@ async function assertNotPrivateUrl(urlString: string): Promise<void> {
       PRIVATE_ADDRESS_DATA,
     );
   }
+}
 
-  // `node:dns/promises` is available in Node, Bun, and Workers under
-  // `nodejs_compat`. `isNode` covers all three.
-  if (runtimeCaps.isNode) {
-    await assertDnsNotPrivate(hostname);
+/**
+ * Settles as `work()` does, or rejects with the reason of `signal` once it aborts.
+ * `work` is not started for a signal that has already aborted, and whatever it
+ * settles to after an abort is dropped, a rejection included.
+ */
+async function untilAborted<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
+  signal.throwIfAborted();
+  const aborted = Promise.withResolvers<never>();
+  const onAbort = () => aborted.reject(signal.reason);
+  signal.addEventListener('abort', onAbort, { once: true });
+  try {
+    return await Promise.race([aborted.promise, work()]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
   }
 }
 
@@ -507,8 +519,27 @@ async function probeAddresses(probe: () => Promise<Iterable<string>>): Promise<s
 }
 
 /**
- * Resolves a hostname through **both** resolvers available to the runtime and
+ * Every address either resolver gives for `hostname`: none when both fail, or
+ * when the runtime has no `node:dns/promises`.
+ */
+async function resolveAddresses(hostname: string): Promise<string[]> {
+  const dns = await import('node:dns/promises').catch(() => undefined);
+  if (!dns) return [];
+
+  const resolved = await Promise.all([
+    probeAddresses(() => dns.resolve4(hostname)),
+    probeAddresses(() => dns.resolve6(hostname)),
+    probeAddresses(async () =>
+      (await dns.lookup(hostname, { all: true })).map((entry) => entry.address),
+    ),
+  ]);
+  return resolved.flat();
+}
+
+/**
+ * Resolves a URL's hostname through **both** resolvers available to the runtime and
  * confirms that no answer from either falls within private or reserved ranges.
+ * Skipped in pure-browser environments, which have no resolver to ask.
  *
  * - `dns.resolve4` / `dns.resolve6` query DNS directly (c-ares).
  * - `dns.lookup(hostname, { all: true })` goes through the system resolver
@@ -525,27 +556,27 @@ async function probeAddresses(probe: () => Promise<Iterable<string>>): Promise<s
  * never masks another's answer; failure across the board is not an SSRF signal
  * and is left for the native `fetch` to surface.
  *
- * **TOCTOU caveat:** the resolved addresses are not pinned to the subsequent
- * `fetch` connection — the native fetch resolves again and may receive a
- * different answer (DNS rebinding, low-TTL race). This is a guard, not a
- * guarantee, and a distinct failure from the resolver split above.
+ * An abort is not such a failure. It rejects the whole check, never a single
+ * probe, whose failure reads as "no address" and would clear the target.
  *
- * @param hostname - The bare hostname to resolve (no brackets, no port).
+ * **Best-effort guard, not a hard SSRF boundary (TOCTOU):** the resolved addresses
+ * are not pinned to the subsequent `fetch` connection — the native fetch resolves
+ * again and may receive a different answer (DNS rebinding, low-TTL race). This is a
+ * distinct failure from the resolver split above, and strong SSRF isolation requires
+ * out-of-band controls — see {@link FetchWithTimeoutOptions.rejectPrivateIPs}.
+ *
+ * @param url - The URL whose hostname to resolve.
+ * @param signal - The request's signal: `timeoutMs` and the caller's own, combined.
  * @throws {McpError} `ValidationError` if any resolved address is non-global.
+ * @throws The reason of `signal`, once it aborts.
  */
-async function assertDnsNotPrivate(hostname: string): Promise<void> {
-  const dns = await import('node:dns/promises').catch(() => undefined);
-  if (!dns) return;
+async function assertDnsNotPrivate(url: URL, signal: AbortSignal): Promise<void> {
+  // `node:dns/promises` is available in Node, Bun, and Workers under
+  // `nodejs_compat`. `isNode` covers all three.
+  if (!runtimeCaps.isNode) return;
+  const hostname = bareHostname(url);
 
-  const resolved = await Promise.all([
-    probeAddresses(() => dns.resolve4(hostname)),
-    probeAddresses(() => dns.resolve6(hostname)),
-    probeAddresses(async () =>
-      (await dns.lookup(hostname, { all: true })).map((entry) => entry.address),
-    ),
-  ]);
-
-  for (const ip of resolved.flat()) {
+  for (const ip of await untilAborted(() => resolveAddresses(hostname), signal)) {
     if (isNonGlobalIP(ip)) {
       throw validationError(
         `DNS resolved ${hostname} to non-global IP ${ip} — SSRF blocked`,
@@ -569,12 +600,18 @@ function isStreamBody(body: RequestInit['body']): boolean {
 }
 
 /**
- * Checks a redirect target as the initial URL is checked: by the SSRF guard
- * under `rejectPrivateIPs`, for an `http:`/`https:` scheme otherwise.
+ * Checks a redirect target as the initial URL is checked: for an `http:`/`https:`
+ * scheme, and under `rejectPrivateIPs` by the SSRF guard.
  */
-async function assertRedirectTarget(target: URL, rejectPrivate: boolean): Promise<void> {
-  if (rejectPrivate) await assertNotPrivateUrl(target.href);
-  else parseHttpUrl(target.href);
+async function assertRedirectTarget(
+  target: URL,
+  rejectPrivate: boolean,
+  signal: AbortSignal,
+): Promise<void> {
+  parseHttpUrl(target.href);
+  if (!rejectPrivate) return;
+  assertNotPrivateHost(target);
+  await assertDnsNotPrivate(target, signal);
 }
 
 /**
@@ -683,16 +720,28 @@ function withBodyDeadline(
  * early cancellation by the caller. The two signals are composed — whichever fires
  * first wins.
  *
- * `timeoutMs` bounds the **whole exchange**, headers and body. `fetch` resolves
- * once headers arrive, so on a 2xx the deadline is handed to the response body:
- * the returned `Response` streams through a passthrough that disarms the
- * deadline when the body closes, errors, or is cancelled. A body still pending
+ * `timeoutMs` bounds the **whole exchange**: the `rejectPrivateIPs` address check,
+ * headers, and body. `fetch` resolves once headers arrive, so on a 2xx the
+ * deadline is handed to the response body: the returned `Response` streams
+ * through a passthrough that disarms the deadline when the body closes, errors,
+ * or is cancelled. A body still pending
  * when the deadline expires is aborted mid-read and the caller's
  * `.text()`/`.json()` rejects with the same `Timeout` `McpError` the header
  * phase would have thrown. A caller that never reads the body has its stream
  * aborted at the deadline rather than held open. A body that fails mid-stream
  * with neither signal behind it — a dropped connection — rejects the read with
  * the `ServiceUnavailable` a network failure before the headers raises.
+ *
+ * A compressed body that is cut off while its HTTP message ends normally rejects
+ * the read the same way, with the decoder's error as `cause`. On Bun 1.5 and later,
+ * whose `fetch` would resolve it short, the helper decodes gzip, deflate, Brotli,
+ * and zstd itself: it fetches with `decompress: false` and sends Bun's default
+ * `Accept-Encoding` unless the caller set one. A `decompress` of the caller's own
+ * keeps Bun's behavior. Bun 1.4 rejects a cut-off body natively, as workerd does
+ * for the gzip and Brotli it decodes. **On Node only a zstd body rejects:** `fetch`
+ * there resolves a cut-off gzip, deflate, or Brotli body with whatever decoded, and
+ * has no switch that turns decoding off, so check a format that parses when short
+ * (CSV, NDJSON, plain text) against a count or an end marker of its own.
  *
  * Redirects are followed here, not by the runtime: every hop is fetched under
  * `redirect: 'manual'`, so Node, Bun, and workerd follow a chain alike. A 301,
@@ -712,7 +761,7 @@ function withBodyDeadline(
  *
  * When `options.rejectPrivateIPs` is `true`, the target URL is validated before the
  * request is sent, redirects are followed whatever the `redirect` mode, and each
- * hop's target is validated the same way, up to 5 hops.
+ * hop's target is validated the same way, up to 20 hops.
  * A hop the guard rejects throws the `ValidationError` the initial URL would, with
  * no record here.
  *
@@ -748,16 +797,16 @@ function withBodyDeadline(
  *   headers, `url`, `redirected`, and `type` are preserved, and the body streams
  *   through unchanged under the deadline.
  * @throws {McpError} `ValidationError` for a URL or redirect target that is not
- *   `http:`/`https:` (`invalid_url`), for a redirect chain past 127 hops, or 5
+ *   `http:`/`https:` (`invalid_url`), for a redirect chain past 127 hops, or 20
  *   under `rejectPrivateIPs` (`too_many_redirects`, with `data.maxRedirects`), and,
  *   under `rejectPrivateIPs`, for a URL or redirect target at a non-global/reserved
  *   address (`private_address_blocked`). Thrown with no record here; the caller logs it.
  * @throws {McpError} `Timeout` if the exchange exceeds `timeoutMs`, logged at `info`
- *   since the caller decides whether it is a failure. Raised from the
- *   call itself when the deadline expires before headers, and from the body read
- *   when it expires during the stream. A deadline that expires while a non-2xx body
- *   is being captured cuts only the diagnostic text: the status-mapped error below
- *   is thrown instead.
+ *   since the caller decides whether it is a failure. Raised from the call itself
+ *   when the deadline expires during an address check under `rejectPrivateIPs` or
+ *   before headers, and from the body read when it expires during the stream. A
+ *   deadline that expires while a non-2xx body is being captured cuts only the
+ *   diagnostic text: the status-mapped error below is thrown instead.
  * @throws {McpError} `Timeout` with `data.errorSource: 'FetchSignalTimeout'` if the
  *   external signal aborts with a `TimeoutError` reason (a caller-side deadline),
  *   in any phase — a non-2xx body capture it cuts included, reported in place of the
@@ -777,10 +826,11 @@ function withBodyDeadline(
  *   and left out of every client envelope unless `options.exposeErrorBody` is set. List a
  *   status in `options.expectedStatuses` to log it at `debug` rather than `error` (still thrown).
  * @throws {McpError} `ServiceUnavailable` if a network-level error occurs — before the
- *   headers, or from the body read when a 2xx body fails mid-stream; an unparseable
- *   redirect `Location` and an `AbortError` neither signal raised included — chaining
- *   the runtime's rejection as `cause` so its transport `code` (`ECONNREFUSED`,
- *   `ConnectionRefused`) survives; the failure record, at `info`, carries it as
+ *   headers, or from the body read when a 2xx body fails mid-stream, a compressed one
+ *   that is cut off or corrupt included; so do an unparseable redirect `Location` and
+ *   an `AbortError` neither signal raised — chaining the runtime's or the decoder's
+ *   error as `cause` so its `code` (`ECONNREFUSED`, `ConnectionRefused`,
+ *   `Z_BUF_ERROR`) survives; the failure record, at `info`, carries it as
  *   `causeChain`. A cancelled 2xx body writes no record.
  * @example
  * ```ts
@@ -813,21 +863,9 @@ export async function fetchWithTimeout(
   context: RequestContext,
   options?: FetchWithTimeoutOptions,
 ): Promise<Response> {
-  const urlString = url.toString();
-  const parsedUrl = parseHttpUrl(urlString);
-
-  // SSRF protection: reject non-global/internal targets when enabled
-  if (options?.rejectPrivateIPs) {
-    await assertNotPrivateUrl(urlString);
-  }
-
-  const operationDescription = `fetch ${options?.method || 'GET'} ${redactUrl(urlString)}`;
-
-  logger.debug(`Attempting ${operationDescription} with ${timeoutMs}ms timeout.`, context);
-
   // Strip custom options before passing to native fetch
   const {
-    rejectPrivateIPs: rejectPrivate,
+    rejectPrivateIPs: rejectPrivate = false,
     signal: externalSignal,
     expectedStatuses,
     errorBodyLimit = ERROR_BODY_LIMIT,
@@ -835,6 +873,13 @@ export async function fetchWithTimeout(
     exposeErrorBody = false,
     ...fetchInit
   } = options ?? {};
+
+  // A private name or literal address is refused before a signal is read or a timer
+  // armed. DNS is checked in the `try` below, under the request's own signal.
+  const parsedUrl = parseHttpUrl(url.toString());
+  if (rejectPrivate) assertNotPrivateHost(parsedUrl);
+
+  const operationDescription = `fetch ${fetchInit.method || 'GET'} ${redactUrl(parsedUrl)}`;
 
   // Use AbortController instead of AbortSignal.timeout() for cross-runtime compatibility
   // (AbortSignal.timeout() can fail in Bun's stdio transport due to realm mismatch)
@@ -923,6 +968,18 @@ export async function fetchWithTimeout(
     });
   };
   /**
+   * The failure an aborted request ends in, `undefined` while neither signal has
+   * fired. Read from the signals, not from the rejection: `fetch`, a body read,
+   * and the address check each reject with the abort *reason*, which may be any
+   * value — a string, a plain object — so an `instanceof Error` gate would drop
+   * both our own timeout and a caller's custom reason into `networkFailure`.
+   */
+  const signalFailure = (): McpError | undefined => {
+    if (controller.signal.reason === timeoutReason) return timeoutFailure();
+    // A client disconnect, or a caller deadline, told apart by its reason.
+    return fetchSignal.aborted ? abortedFailure() : undefined;
+  };
+  /**
    * A failure of the exchange that neither signal raised — before the headers,
    * or partway through a 2xx body. An `AbortError` lands here too when neither
    * signal aborted: nobody withdrew the request, so it is an upstream or runtime
@@ -963,15 +1020,21 @@ export async function fetchWithTimeout(
     );
   };
 
-  const startTime = performance.now();
+  /** When the first request went out; `undefined` until then, and nothing is measured without one. */
+  let startTime: number | undefined;
   const method = (fetchInit.method ?? 'GET').toUpperCase();
   let statusCode = 0;
   /**
-   * A redirect hop's refusal — its target refused, or the hop limit passed —
+   * What a target's check rejected with, or the refusal of a hop past the limit,
    * held so the catch below can tell it from a `fetch` rejection by identity
    * rather than by type.
    */
-  let hopRejection: McpError | undefined;
+  let refusal: unknown;
+  const holdRefusal = (check: Promise<void>): Promise<void> =>
+    check.catch((rejection: unknown) => {
+      refusal = rejection;
+      throw rejection;
+    });
   /**
    * The failure the non-2xx branch already classified and logged — the
    * status-mapped error, or the caller abort that cut its body capture — held
@@ -981,6 +1044,10 @@ export async function fetchWithTimeout(
   let responseFailure: McpError | undefined;
 
   try {
+    if (rejectPrivate) await holdRefusal(assertDnsNotPrivate(parsedUrl, fetchSignal));
+
+    logger.debug(`Attempting ${operationDescription} with ${timeoutMs}ms timeout.`, context);
+
     const maxRedirects = rejectPrivate ? MAX_SSRF_REDIRECTS : MAX_REDIRECTS;
     /**
      * Without the guard a caller's `redirect: 'manual'` or `'error'` opts out of
@@ -993,11 +1060,17 @@ export async function fetchWithTimeout(
      * The caller's `url` goes to `fetch` as given; each later hop is the
      * previous one's `init` rewritten by {@link redirectInit}.
      */
-    let init: RequestInit = { ...fetchInit, redirect: 'manual', signal: fetchSignal };
+    const undecodedInit = withManualDecoding(fetchInit);
+    let init: RequestInit = {
+      ...(undecodedInit ?? fetchInit),
+      redirect: 'manual',
+      signal: fetchSignal,
+    };
     let target: string | URL = url;
     let currentUrl = parsedUrl;
     let redirectCount = 0;
 
+    startTime = performance.now();
     for (;;) {
       const response = await fetch(target, init);
       const { status } = response;
@@ -1016,7 +1089,7 @@ export async function fetchWithTimeout(
         await response.body?.cancel().catch(() => undefined);
         redirectCount++;
         if (redirectCount > maxRedirects) {
-          hopRejection = validationError(
+          refusal = validationError(
             `Too many redirects (${maxRedirects}) — possible redirect loop`,
             {
               maxRedirects,
@@ -1026,15 +1099,12 @@ export async function fetchWithTimeout(
               },
             },
           );
-          throw hopRejection;
+          throw refusal;
         }
 
         // An unparseable `Location` is a malformed response, not a refusal of its target.
         const next = new URL(location, currentUrl);
-        await assertRedirectTarget(next, rejectPrivate === true).catch((rejection: McpError) => {
-          hopRejection = rejection;
-          throw rejection;
-        });
+        await holdRefusal(assertRedirectTarget(next, rejectPrivate, fetchSignal));
 
         logger.debug(
           `Following ${rejectPrivate ? 'validated ' : ''}redirect ${redirectCount}: ${redactUrl(next)}`,
@@ -1048,10 +1118,18 @@ export async function fetchWithTimeout(
 
       statusCode = response.status;
 
+      // A null-body response is returned untouched below, so its stream stays unlocked.
+      const decodedBody =
+        undecodedInit && !NULL_BODY_STATUS.has(status)
+          ? decodeBody(response, fetchSignal)
+          : undefined;
+
       if (!response.ok) {
-        const responseBody = await readBoundedResponseText(response, errorBodyLimit, {
-          scanBytes: ERROR_BODY_SCAN_LIMIT,
-        }).catch(() => {
+        const responseBody = await readBoundedResponseText(
+          decodedBody ? new Response(decodedBody) : response,
+          errorBodyLimit,
+          { scanBytes: ERROR_BODY_SCAN_LIMIT },
+        ).catch(() => {
           /**
            * A caller signal that cut the capture outranks the status: the
            * caller withdrew the exchange, or its own deadline fired, before the
@@ -1125,13 +1203,9 @@ export async function fetchWithTimeout(
        * is where a stalled socket actually needs closing.
        */
       (timeoutId as { unref?: () => void }).unref?.();
-      return withBodyDeadline(response, response.body, {
+      return withBodyDeadline(response, decodedBody ?? response.body, {
         settle: () => clearTimeout(timeoutId),
-        classify: (error) => {
-          if (controller.signal.reason === timeoutReason) return timeoutFailure();
-          if (fetchSignal.aborted) return abortedFailure();
-          return networkFailure(error);
-        },
+        classify: (error) => signalFailure() ?? networkFailure(error),
       });
     }
   } catch (error: unknown) {
@@ -1141,45 +1215,32 @@ export async function fetchWithTimeout(
     // relabeling it and logging it again.
     if (responseFailure && error === responseFailure) throw error;
 
-    /**
-     * Classify aborts from the signals, not from the rejection value. `fetch`
-     * rejects with the abort *reason*, and a reason may be any value — a
-     * string, a plain object — so an `instanceof Error` gate silently drops
-     * both our own timeout and any caller abort carrying a custom reason into
-     * the generic network-error wrapper below.
-     */
-    if (controller.signal.reason === timeoutReason) {
-      throw timeoutFailure();
-    }
-
-    // External signal abort — a client disconnect, or a caller deadline, which
-    // `abortedFailure` tells apart by the reason. A rejection named
-    // `AbortError` with neither signal aborted is no abort of ours, and falls
-    // through to the network failure below.
-    if (fetchSignal.aborted) {
-      throw abortedFailure();
-    }
+    // A rejection named `AbortError` with neither signal aborted is no abort of
+    // ours, and falls through to the network failure below.
+    const aborted = signalFailure();
+    if (aborted) throw aborted;
 
     /**
-     * A redirect hop's refusal — a target the guard blocks, a non-HTTP scheme,
-     * too many hops — is the same policy refusal the initial URL gets before any
-     * request, and leaves the same way: thrown, with no record here, so the
-     * caller logs it at the severity its own contract declares. A deadline that
-     * fired first still reports the deadline, above.
+     * A target's refusal — one the guard blocks, a redirect's non-HTTP scheme, too
+     * many hops — is a policy refusal, not a failed exchange: thrown with no record
+     * here, so the caller logs it at the severity its own contract declares. A
+     * deadline that fired first still reports the deadline, above.
      */
-    if (hopRejection && error === hopRejection) throw error;
+    if (refusal !== undefined && error === refusal) throw error;
 
     throw networkFailure(error);
   } finally {
     if (!deadlineFollowsBody) clearTimeout(timeoutId);
-    const durationS = (performance.now() - startTime) / 1000;
-    const attrs: Record<string, string | number> = {
-      'http.request.method': method,
-      'server.address': parsedUrl.hostname,
-    };
-    if (statusCode > 0) {
-      attrs['http.response.status_code'] = statusCode;
+    if (startTime !== undefined) {
+      const durationS = (performance.now() - startTime) / 1000;
+      const attrs: Record<string, string | number> = {
+        'http.request.method': method,
+        'server.address': parsedUrl.hostname,
+      };
+      if (statusCode > 0) {
+        attrs['http.response.status_code'] = statusCode;
+      }
+      getHttpClientMetrics().clientDurationHistogram.record(durationS, attrs);
     }
-    getHttpClientMetrics().clientDurationHistogram.record(durationS, attrs);
   }
 }

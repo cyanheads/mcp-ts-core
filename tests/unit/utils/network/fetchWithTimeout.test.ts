@@ -1180,15 +1180,66 @@ describe('fetchWithTimeout', () => {
       expectNoRecordAtWarningOrAbove();
     });
 
-    it('keeps the limit at 5 under rejectPrivateIPs', async () => {
-      const { sent } = upstream(() => redirectTo(302, '/loop'));
+    describe('the limit under rejectPrivateIPs (#858)', () => {
+      const ssrfOpts = { rejectPrivateIPs: true };
 
-      const error = (await fetchWithTimeout('https://example.com/loop', 1000, context, {
-        rejectPrivateIPs: true,
-      }).catch((e) => e)) as McpError;
+      /** `/n` redirects to `/n-1` on a host of its own, down to a 200 at `/0`. */
+      const countdown = (url: URL) => {
+        const left = Number(url.pathname.slice(1));
+        return left > 0
+          ? redirectTo(302, `https://hop-${left - 1}.example/${left - 1}`)
+          : new Response('end');
+      };
 
-      expect(error.data).toMatchObject({ reason: 'too_many_redirects', maxRedirects: 5 });
-      expect(sent).toHaveLength(6);
+      it('follows a 20-hop chain to its 200, looking up every hop', async () => {
+        const { sent } = upstream(countdown);
+
+        const response = await fetchWithTimeout(
+          'https://hop-20.example/20',
+          1000,
+          context,
+          ssrfOpts,
+        );
+
+        expect(await response.text()).toBe('end');
+        expect(response.url).toBe('https://hop-0.example/0');
+        expect(sent).toHaveLength(21);
+        const lookedUp = vi
+          .mocked(dnsSlots.lookup as (hostname: string) => Promise<unknown>)
+          .mock.calls.map(([hostname]) => hostname);
+        expect(lookedUp).toEqual(sent.map((request) => new URL(request.url).hostname));
+      });
+
+      it.each([
+        ['a 21-hop chain', 'https://hop-21.example/21', countdown],
+        ['a loop', 'https://example.com/loop', () => redirectTo(302, '/loop')],
+      ])('refuses %s after 21 requests', async (_label, start, answer) => {
+        const { sent } = upstream(answer);
+
+        const error = (await fetchWithTimeout(start, 1000, context, ssrfOpts).catch(
+          (e) => e,
+        )) as McpError;
+
+        expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+        expect(error.data).toMatchObject({ reason: 'too_many_redirects', maxRedirects: 20 });
+        expect(sent).toHaveLength(21);
+      });
+
+      it('refuses a private target at the 20th hop, however many came before it', async () => {
+        const { sent } = upstream((url) =>
+          url.pathname === '/1' ? redirectTo(302, 'http://169.254.169.254/') : countdown(url),
+        );
+
+        const error = (await fetchWithTimeout(
+          'https://hop-20.example/20',
+          1000,
+          context,
+          ssrfOpts,
+        ).catch((e) => e)) as McpError;
+
+        expect(error.data).toMatchObject({ reason: 'private_address_blocked' });
+        expect(sent).toHaveLength(20);
+      });
     });
 
     it.each(['ftp://example.org/x', 'file:///etc/passwd', 'javascript:alert(1)'])(
@@ -1406,7 +1457,10 @@ describe('fetchWithTimeout', () => {
       });
     });
 
-    it('bounds the whole chain with timeoutMs', async () => {
+    it.each([
+      ['without the guard', {}],
+      ['under rejectPrivateIPs', { rejectPrivateIPs: true }],
+    ])('bounds the whole chain with timeoutMs %s', async (_label, guard) => {
       const { sent } = upstream((url, init) =>
         url.pathname === '/start'
           ? redirectTo(302, '/slow')
@@ -1416,7 +1470,7 @@ describe('fetchWithTimeout', () => {
             }),
       );
 
-      const error = (await fetchWithTimeout('https://example.com/start', 30, context).catch(
+      const error = (await fetchWithTimeout('https://example.com/start', 30, context, guard).catch(
         (e) => e,
       )) as McpError;
 
@@ -2887,10 +2941,10 @@ describe('fetchWithTimeout', () => {
 
       expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
       expect(error.data).toEqual({
-        maxRedirects: 5,
+        maxRedirects: 20,
         reason: 'too_many_redirects',
         recovery: {
-          hint: 'Request the final URL directly instead of one that redirects more than 5 times.',
+          hint: 'Request the final URL directly instead of one that redirects more than 20 times.',
         },
       });
     });
@@ -2960,9 +3014,9 @@ describe('fetchWithTimeout', () => {
 
       expect(error).toMatchObject({
         code: JsonRpcErrorCode.ValidationError,
-        data: { reason: 'too_many_redirects', maxRedirects: 5 },
+        data: { reason: 'too_many_redirects', maxRedirects: 20 },
       });
-      for (let hop = 1; hop <= 5; hop++) {
+      for (let hop = 1; hop <= 20; hop++) {
         expect(debugSpy).toHaveBeenCalledWith(
           `Following validated redirect ${hop}: https://example.com/…`,
           context,
@@ -3128,6 +3182,221 @@ describe('fetchWithTimeout', () => {
         infoSpy.mock.calls.filter(([message]) => String(message).includes('timed out')),
       ).toEqual([[`fetch GET ${START} timed out after 30ms.`, expect.anything()]]);
       expectNoRecordAtWarningOrAbove();
+    });
+  });
+
+  /**
+   * Under `rejectPrivateIPs`, `timeoutMs` and the caller's signal cover the
+   * address check of the first URL and of every redirect, and nothing is sent to
+   * a target the check has not cleared.
+   */
+  describe('timeoutMs and the caller signal cover the address check', () => {
+    const ssrfOpts = { rejectPrivateIPs: true };
+    const START = 'https://start.example/';
+    const PUBLIC = [{ address: '93.184.216.34', family: 4 }];
+    const PRIVATE = [{ address: '10.0.0.9', family: 4 }];
+
+    const redirectToHop = () =>
+      new Response(null, { status: 302, headers: { location: 'https://hop.example/' } });
+
+    /**
+     * A chain of one redirect whose lookup of `held` waits for the test to settle
+     * `answer`. `asked` resolves once that lookup starts, and `sent` lists every
+     * URL handed to `fetch`, whatever its signal says.
+     */
+    function holdLookup(held: string) {
+      const asked = Promise.withResolvers<void>();
+      const answer = Promise.withResolvers<typeof PUBLIC>();
+      dnsSlots.lookup = vi.fn((hostname: string) => {
+        if (hostname !== held) return Promise.resolve(PUBLIC);
+        asked.resolve();
+        return answer.promise;
+      });
+      const sent: string[] = [];
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        sent.push(String(input));
+        return String(input) === START ? redirectToHop() : new Response('landed');
+      });
+      return { answer, asked: asked.promise, sent };
+    }
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    describe.each([
+      ['the first URL', 'start.example', []],
+      ['a redirect', 'hop.example', [START]],
+    ])('of %s', (_label, held, sentBefore) => {
+      it('throws the Timeout a slow response does when timeoutMs expires', async () => {
+        vi.useFakeTimers();
+        const { asked, sent } = holdLookup(held);
+        const failure = fetchWithTimeout(START, 1000, context, ssrfOpts).catch((e: unknown) => e);
+        await asked;
+        vi.advanceTimersByTime(1000);
+        const error = (await failure) as McpError;
+
+        expect(error).toBeInstanceOf(McpError);
+        expect(error.code).toBe(JsonRpcErrorCode.Timeout);
+        expect(error.message).toBe('fetch GET https://start.example timed out.');
+        expect(error.data).toEqual({ errorSource: 'FetchTimeout' });
+        expect(infoSpy.mock.calls).toEqual([
+          [
+            'fetch GET https://start.example timed out after 1000ms.',
+            expect.objectContaining({
+              extra: expect.objectContaining({ errorSource: 'FetchTimeout' }),
+            }),
+          ],
+        ]);
+        expectNoRecordAtWarningOrAbove();
+        expect(sent).toEqual(sentBefore);
+      });
+
+      it.each([
+        [
+          'RequestCancelled for an abort',
+          'client disconnected',
+          JsonRpcErrorCode.RequestCancelled,
+          'fetch GET https://start.example was aborted.',
+          'FetchAborted',
+        ],
+        [
+          "Timeout with the reason of the caller's own deadline",
+          new DOMException('The 50 s budget ran out.', 'TimeoutError'),
+          JsonRpcErrorCode.Timeout,
+          'fetch GET https://start.example: The 50 s budget ran out.',
+          'FetchSignalTimeout',
+        ],
+      ])('throws %s', async (_case, reason, code, message, errorSource) => {
+        const caller = new AbortController();
+        const { asked, sent } = holdLookup(held);
+        const failure = fetchWithTimeout(START, 30_000, context, {
+          ...ssrfOpts,
+          signal: caller.signal,
+        }).catch((e: unknown) => e);
+        await asked;
+        caller.abort(reason);
+        const error = (await failure) as McpError;
+
+        expect(error).toBeInstanceOf(McpError);
+        expect(error.code).toBe(code);
+        expect(error.message).toBe(message);
+        expect(error.data).toEqual({ errorSource });
+        expectNoRecordAtWarningOrAbove();
+        expect(sent).toEqual(sentBefore);
+      });
+
+      it.each<[string, (answer: PromiseWithResolvers<typeof PUBLIC>) => void]>([
+        ['a public address', (answer) => answer.resolve(PUBLIC)],
+        ['a private address', (answer) => answer.resolve(PRIVATE)],
+        ['a failure', (answer) => answer.reject(unresolvable())],
+      ])('raises nothing and sends nothing for %s that arrives later', async (_case, settle) => {
+        const unhandled = vi.fn();
+        process.on('unhandledRejection', unhandled);
+        try {
+          const caller = new AbortController();
+          const { answer, asked, sent } = holdLookup(held);
+          const failure = fetchWithTimeout(START, 30_000, context, {
+            ...ssrfOpts,
+            signal: caller.signal,
+          }).catch((e: unknown) => e);
+          await asked;
+          caller.abort();
+          expect(((await failure) as McpError).code).toBe(JsonRpcErrorCode.RequestCancelled);
+          const records = infoSpy.mock.calls.length;
+
+          settle(answer);
+          // One macrotask: everything the answer sets off has run.
+          await new Promise((resolve) => setImmediate(resolve));
+
+          expect(sent).toEqual(sentBefore);
+          expect(infoSpy).toHaveBeenCalledTimes(records);
+          expect(unhandled).not.toHaveBeenCalled();
+        } finally {
+          process.off('unhandledRejection', unhandled);
+        }
+      });
+
+      it('still refuses a private address that arrives in time, leaving no timer armed', async () => {
+        vi.useFakeTimers();
+        const { answer, asked, sent } = holdLookup(held);
+        const failure = fetchWithTimeout(START, 1000, context, ssrfOpts).catch((e: unknown) => e);
+        await asked;
+        answer.resolve(PRIVATE);
+
+        expect(((await failure) as McpError).data).toMatchObject({
+          reason: 'private_address_blocked',
+        });
+        expect(sent).toEqual(sentBefore);
+        expect(infoSpy).not.toHaveBeenCalled();
+        expect(vi.getTimerCount()).toBe(0);
+      });
+    });
+
+    it('is retried by withRetry as any other expired timeoutMs is', async () => {
+      const { sent } = holdLookup('start.example');
+
+      const error = (await withRetry(() => fetchWithTimeout(START, 5, context, ssrfOpts), {
+        maxRetries: 2,
+        baseDelayMs: 1,
+        jitter: 0,
+      }).catch((e: unknown) => e)) as McpError;
+
+      expect(error.code).toBe(JsonRpcErrorCode.Timeout);
+      expect(dnsSlots.lookup).toHaveBeenCalledTimes(3);
+      expect(sent).toEqual([]);
+    });
+
+    it('looks nothing up for a caller that has already aborted', async () => {
+      const { sent } = holdLookup('start.example');
+
+      const error = (await fetchWithTimeout(START, 1000, context, {
+        ...ssrfOpts,
+        signal: AbortSignal.abort('client disconnected'),
+      }).catch((e: unknown) => e)) as McpError;
+
+      expect(error.code).toBe(JsonRpcErrorCode.RequestCancelled);
+      expect(dnsSlots.lookup).not.toHaveBeenCalled();
+      expect(sent).toEqual([]);
+    });
+
+    it('refuses a literal private address before it reads the caller signal', async () => {
+      const error = (await fetchWithTimeout('http://10.0.0.1/', 1000, context, {
+        ...ssrfOpts,
+        signal: AbortSignal.abort('client disconnected'),
+      }).catch((e: unknown) => e)) as McpError;
+
+      expect(error.data).toMatchObject({ reason: 'private_address_blocked' });
+    });
+
+    // Aborted from inside the request, so the lookup before it has already cleared.
+    it.each([
+      ['the first request', 1],
+      ['the redirected request', 2],
+    ])('ends %s when the caller aborts once it is sent', async (_label, requests) => {
+      const caller = new AbortController();
+      dnsSlots.lookup = vi.fn().mockResolvedValue(PUBLIC);
+      let sent = 0;
+      vi.spyOn(globalThis, 'fetch').mockImplementation((_input, init) => {
+        sent++;
+        if (sent < requests) return Promise.resolve(redirectToHop());
+        const signal = init?.signal as AbortSignal;
+        const pending = new Promise<Response>((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+        caller.abort('client disconnected');
+        return pending;
+      });
+
+      const error = (await fetchWithTimeout(START, 30_000, context, {
+        ...ssrfOpts,
+        signal: caller.signal,
+      }).catch((e: unknown) => e)) as McpError;
+
+      expect(error.code).toBe(JsonRpcErrorCode.RequestCancelled);
+      expect(error.data).toEqual({ errorSource: 'FetchAborted' });
+      expect(sent).toBe(requests);
+      expect(dnsSlots.lookup).toHaveBeenCalledTimes(requests);
     });
   });
 });

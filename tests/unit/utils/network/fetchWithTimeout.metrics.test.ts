@@ -21,6 +21,15 @@ vi.mock('@/utils/telemetry/metrics.js', () => ({
   createHistogram: createHistogramMock,
 }));
 
+/** The system resolver the address check asks; the c-ares probes answer nothing. */
+const lookupMock = vi.hoisted(() => vi.fn());
+
+vi.mock('node:dns/promises', () => ({
+  lookup: lookupMock,
+  resolve4: async () => [],
+  resolve6: async () => [],
+}));
+
 describe('fetchWithTimeout – http.client.request.duration histogram', () => {
   const context = {
     requestId: 'metrics-ctx-1',
@@ -150,5 +159,45 @@ describe('fetchWithTimeout – http.client.request.duration histogram', () => {
 
     const [durationS] = mockRecord.mock.calls[0]!;
     expect(durationS).toBe(1.5);
+  });
+
+  /** The histogram measures requests, so an address check that sends none adds nothing to it. */
+  describe('under rejectPrivateIPs', () => {
+    const ssrfOpts = { rejectPrivateIPs: true };
+
+    it.each([
+      ['a literal private address', 'http://10.0.0.1/', () => Promise.resolve([])],
+      [
+        'a name that resolves to one',
+        'https://inside.example/',
+        () => Promise.resolve([{ address: '10.0.0.9', family: 4 }]),
+      ],
+      ['a lookup timeoutMs cut', 'https://slow.example/', () => new Promise(() => {})],
+    ])('records nothing for %s', async (_label, url, lookup) => {
+      lookupMock.mockImplementation(lookup);
+      const fetchMock = vi.spyOn(globalThis, 'fetch');
+
+      await expect(fetchWithTimeout(url, 5, context, ssrfOpts)).rejects.toThrow();
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(mockRecord).not.toHaveBeenCalled();
+    });
+
+    it("measures from the request, not from the first URL's address check", async () => {
+      let now = 1000;
+      vi.spyOn(performance, 'now').mockImplementation(() => now);
+      lookupMock.mockImplementation(async () => {
+        now = 9000;
+        return [{ address: '93.184.216.34', family: 4 }];
+      });
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+        now = 9500;
+        return new Response('ok');
+      });
+
+      await (await fetchWithTimeout('https://example.com', 5000, context, ssrfOpts)).text();
+
+      expect(mockRecord.mock.calls.map(([durationS]) => durationS)).toEqual([0.5]);
+    });
   });
 });

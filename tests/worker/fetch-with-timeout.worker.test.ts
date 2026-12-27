@@ -62,6 +62,24 @@ describe('fetchWithTimeout under workerd', () => {
     expect(await response.json()).toEqual({ a: 1, b: 2 });
   });
 
+  it('leaves decoding to workerd, sending no option or header of its own (#964)', async () => {
+    // workerd's `fetch` hands over a decoded body with its `Content-Encoding` still set.
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(
+        new Response('decoded by workerd', { headers: { 'content-encoding': 'gzip' } }),
+      );
+
+    const response = await fetchWithTimeout('https://example.com/data', 1000, context, {
+      headers: { 'x-test': '1' },
+    });
+
+    expect(await response.text()).toBe('decoded by workerd');
+    const [, init] = fetchMock.mock.calls[0] ?? [];
+    expect(init).not.toHaveProperty('decompress');
+    expect(init?.headers).toEqual({ 'x-test': '1' });
+  });
+
   /** One redirect from `/start` to `location`, then `final()` for the next path. */
   function redirectOnce(location: string, final: () => Response) {
     return vi
