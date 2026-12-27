@@ -704,14 +704,16 @@ describe('core/app', () => {
       const storage = new InMemoryProvider();
       mockCreateCanvasService.mockReturnValueOnce(canvas);
       mockCreateStorageProvider.mockReturnValueOnce(storage as never);
+      // Read here and asserted below: `createApp()` catches whatever telemetry init throws.
+      let gaugesBeforeTelemetry: string[] | undefined;
       mockInitializeOpenTelemetry.mockImplementationOnce(async () => {
         await Promise.resolve();
-        expect(mockCreateObservableGauge).not.toHaveBeenCalled();
+        gaugesBeforeTelemetry = mcpGauges();
       });
 
       const handle = await createApp();
 
-      expect(mockInitializeOpenTelemetry).toHaveBeenCalledTimes(1);
+      expect(gaugesBeforeTelemetry).toEqual([]);
       expect(mcpGauges()).toEqual([
         'mcp.cache.entries',
         'mcp.cache.memory',

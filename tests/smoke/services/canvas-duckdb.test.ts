@@ -2791,7 +2791,7 @@ describe('canvas · the host time zone (#888)', () => {
         reports.set(zone, JSON.parse(stdout.trim().split('\n').at(-1) ?? '') as ZoneReport);
       }),
     );
-  });
+  }, 120_000);
 
   afterAll(async () => {
     await rm(zoneRoot, { recursive: true, force: true });

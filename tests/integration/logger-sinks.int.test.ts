@@ -350,11 +350,16 @@ describe('closing the logger whatever state stderr is in (#955)', () => {
 
     let output = '';
     const waiting = new Map<number, () => void>();
+    const answeredPings = new Set<unknown>();
     stdout.setEncoding('utf8').on('data', (chunk: string) => {
       output += chunk;
-      // Only a response settles a request: the server's own heartbeat pings carry ids too.
-      for (const message of parseLogLines(output)) {
-        if ('result' in message) waiting.get(message.id as number)?.();
+      for (const { id, method, ...message } of parseLogLines(output)) {
+        // Only a response settles a request: the server's own heartbeat pings carry ids too.
+        if ('result' in message) waiting.get(id as number)?.();
+        // Alive while it waits for an answer, silent after, so the heartbeat ends no slow start.
+        if (method !== 'ping' || waiting.size === 0 || answeredPings.has(id)) continue;
+        answeredPings.add(id);
+        stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, result: {} })}\n`);
       }
     });
     const exited = once(child, 'exit') as Promise<[number | null, NodeJS.Signals | null]>;

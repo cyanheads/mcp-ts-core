@@ -1461,18 +1461,20 @@ describe('fetchWithTimeout', () => {
       ['without the guard', {}],
       ['under rejectPrivateIPs', { rejectPrivateIPs: true }],
     ])('bounds the whole chain with timeoutMs %s', async (_label, guard) => {
+      vi.useFakeTimers();
       const { sent } = upstream((url, init) =>
         url.pathname === '/start'
           ? redirectTo(302, '/slow')
           : new Promise((_resolve, reject) => {
               const signal = init.signal as AbortSignal;
               signal.addEventListener('abort', () => reject(signal.reason));
+              vi.advanceTimersByTime(1000);
             }),
       );
 
-      const error = (await fetchWithTimeout('https://example.com/start', 30, context, guard).catch(
-        (e) => e,
-      )) as McpError;
+      const error = (await fetchWithTimeout('https://example.com/start', 1000, context, guard)
+        .catch((e) => e)
+        .finally(() => vi.useRealTimers())) as McpError;
 
       expect(error).toMatchObject({
         code: JsonRpcErrorCode.Timeout,

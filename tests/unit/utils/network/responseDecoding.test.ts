@@ -251,6 +251,15 @@ describe('decodeBody', () => {
     expect(source.cancelled).toEqual([failure]);
   });
 
+  it('reads past zeros after a gzip body, and fails on any other bytes after it', async () => {
+    const followedBy = (tail: Buffer) => decode('gzip', upstream([Buffer.concat([gzip, tail])]));
+
+    expect(await read(followedBy(Buffer.alloc(16)))).toBe(text);
+    expect(await failureOf(followedBy(Buffer.from('trailing')))).toMatchObject({
+      code: 'Z_DATA_ERROR',
+    });
+  });
+
   it('ends an upstream body that sends more after the coding has ended', async () => {
     const body = brotliCompressSync('a short body');
     const source = upstream([Buffer.concat([body, Buffer.from('trailing')])], 'open');

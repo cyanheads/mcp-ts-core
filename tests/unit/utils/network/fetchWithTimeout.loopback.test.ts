@@ -1143,6 +1143,10 @@ describe('compressed bodies from a real peer (#964)', () => {
   );
 
   describe('interrupted', () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
     it('reports a dropped connection as the runtime does', async () => {
       answer = (req, res) => {
         res.writeHead(200, { 'content-encoding': 'gzip', 'content-length': gzip.length });
@@ -1165,9 +1169,13 @@ describe('compressed bodies from a real peer (#964)', () => {
     });
 
     it('throws Timeout for a body still stalled when timeoutMs expires', async () => {
+      // The clock moves only once the headers are in, however slow the peer's answer was.
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       const closed = replyAndHold('gzip', half(gzip));
 
-      const failure = await readFailure(await get({}, 200));
+      const reading = readFailure(await get({}, 1000));
+      vi.advanceTimersByTime(1000);
+      const failure = await reading;
 
       expect(failure.code).toBe(JsonRpcErrorCode.Timeout);
       expect(failure.data).toEqual({ errorSource: 'FetchTimeout' });
