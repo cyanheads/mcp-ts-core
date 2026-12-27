@@ -1,13 +1,24 @@
 /**
  * @fileoverview Black-box tests for the logger's sink wiring: which records
- * reach stderr and each file sink at a given level (#511), and what happens
- * when a file sink cannot be opened (#497). Every case runs a real subprocess,
- * because the stderr sink lives in pino's transport worker and writes fd 2
- * directly — nothing in-process can observe it.
+ * reach stderr and each file sink at a given level (#511), what happens when a
+ * file sink cannot be opened (#497), and how the logger closes when nothing
+ * reads stderr (#955). Every case runs a real subprocess, because the stderr
+ * sink lives in pino's transport worker and writes fd 2 directly — nothing
+ * in-process can observe it.
  * @module tests/integration/logger-sinks.int.test
  */
-import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { type ChildProcess, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -16,6 +27,7 @@ import { parseLogLines, runStdioSession } from '../helpers/stdio-session.js';
 
 const LOGGER_FIXTURE = resolve(process.cwd(), 'tests/fixtures/logger-levels.js');
 const SERVER_FIXTURE = resolve(process.cwd(), 'tests/fixtures/stdio-log-server.js');
+const CLOSE_FIXTURE = resolve(process.cwd(), 'tests/fixtures/logger-close-server.js');
 
 /** Root ignores mode bits, so a permission-based case proves nothing there. */
 const RUNNING_AS_ROOT = typeof process.getuid === 'function' && process.getuid() === 0;
@@ -264,5 +276,179 @@ describe('unwritable file sinks (#497)', () => {
 
     expect(run.code).toBe(0);
     expect(droppedSinkWarnings(run.stderr)).toHaveLength(0);
+  });
+});
+
+describe('closing the logger whatever state stderr is in (#955)', () => {
+  /**
+   * What happens to the server's stderr: read throughout, its reader gone
+   * before the records are logged, held open by a reader that never reads, or
+   * a descriptor no write succeeds on.
+   */
+  type StderrState = 'read' | 'reader gone' | 'unread' | 'not writable';
+  type Trigger = 'EOF' | 'SIGTERM' | 'SIGINT' | 'heartbeat' | 'process.exit()';
+
+  /** What one server run left behind. */
+  interface CloseRun {
+    code: number | null;
+    combined: string[];
+    signal: NodeJS.Signals | null;
+    stderr: string;
+    /** How the logger's transport stream ended, as the fixture saw it on exit. */
+    transport: unknown;
+  }
+
+  const children: ChildProcess[] = [];
+
+  afterEach(() => {
+    for (const child of children.splice(0)) {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }
+  });
+
+  /** The numbers of the fixture's own records among `messages`, in the order written. */
+  const recordNumbers = (messages: readonly string[]) =>
+    messages.flatMap((message) => {
+      const number = /^record (\d+) /.exec(message)?.[1];
+      return number === undefined ? [] : [Number(number)];
+    });
+
+  /** The record numbers a complete, ordered run of `count` leaves. */
+  const everyRecord = (count: number) => Array.from({ length: count }, (_, i) => i);
+
+  /** Has the server log `count` records with stderr in `state`, then ends it with `trigger`. */
+  async function runToExit(state: StderrState, trigger: Trigger, count: number): Promise<CloseRun> {
+    const logsDir = makeTempDir('mcp-logger-close-');
+    const readOnly = join(logsDir, 'read-only-stderr');
+    writeFileSync(readOnly, '');
+    const readOnlyFd = openSync(readOnly, 'r');
+    const child = spawn(process.execPath, [CLOSE_FIXTURE], {
+      stdio: ['pipe', 'pipe', state === 'not writable' ? readOnlyFd : 'pipe'],
+      env: {
+        ...process.env,
+        LOGS_DIR: logsDir,
+        MCP_LOG_LEVEL: 'info',
+        MCP_TRANSPORT_TYPE: 'stdio',
+        NODE_ENV: 'production',
+        ...(trigger === 'heartbeat' && {
+          MCP_HEARTBEAT_INTERVAL_MS: '60',
+          MCP_HEARTBEAT_MISS_THRESHOLD: '2',
+        }),
+      },
+    });
+    closeSync(readOnlyFd);
+    children.push(child);
+    const { stderr: childStderr, stdin, stdout } = child;
+    if (!stdin || !stdout) throw new Error('the server was spawned without stdio pipes');
+
+    let stderr = '';
+    if (state === 'read') {
+      childStderr?.setEncoding('utf8').on('data', (chunk: string) => {
+        stderr += chunk;
+      });
+    }
+
+    let output = '';
+    const waiting = new Map<number, () => void>();
+    stdout.setEncoding('utf8').on('data', (chunk: string) => {
+      output += chunk;
+      // Only a response settles a request: the server's own heartbeat pings carry ids too.
+      for (const message of parseLogLines(output)) {
+        if ('result' in message) waiting.get(message.id as number)?.();
+      }
+    });
+    const exited = once(child, 'exit') as Promise<[number | null, NodeJS.Signals | null]>;
+    const drained = Promise.all([
+      once(stdout, 'end'),
+      ...(state === 'read' && childStderr ? [once(childStderr, 'end')] : []),
+    ]);
+
+    /** Writes `messages` in one chunk and waits for the answer to request `id`. */
+    const send = async (id: number, ...messages: object[]) => {
+      const answered = new Promise<void>((settle) => waiting.set(id, settle));
+      stdin.write(messages.map((m) => `${JSON.stringify({ jsonrpc: '2.0', ...m })}\n`).join(''));
+      await Promise.race([
+        answered,
+        exited.then(([code]) => {
+          throw new Error(`server exited (code ${code}) before answering request ${id}`);
+        }),
+      ]);
+      waiting.delete(id);
+    };
+
+    await send(1, {
+      id: 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2025-06-18',
+        capabilities: {},
+        clientInfo: { name: 'logger-close', version: '0.0.0' },
+      },
+    });
+    if (state === 'reader gone') childStderr?.destroy();
+    await send(
+      2,
+      { method: 'notifications/initialized' },
+      { id: 2, method: 'tools/call', params: { name: 'log_records', arguments: { count } } },
+    );
+
+    if (trigger === 'EOF') stdin.end();
+    else if (trigger === 'process.exit()') child.kill('SIGUSR2');
+    else if (trigger !== 'heartbeat') child.kill(trigger);
+
+    const [code, signal] = await exited;
+    await drained;
+    const lastLine = output.trimEnd().split('\n').at(-1) ?? '';
+    return {
+      code,
+      combined: readMessages(join(logsDir, 'combined.log')),
+      signal,
+      stderr,
+      transport: (JSON.parse(lastLine) as { transport: unknown }).transport,
+    };
+  }
+
+  it.each([
+    ['reader gone', 'EOF'],
+    ['reader gone', 'SIGTERM'],
+    ['reader gone', 'SIGINT'],
+    ['reader gone', 'heartbeat'],
+    ['unread', 'EOF'],
+    ['unread', 'SIGTERM'],
+    ['not writable', 'EOF'],
+  ] as const)(
+    'finishes the transport and keeps every combined.log record with stderr %s, on %s',
+    async (state, trigger) => {
+      const run = await runToExit(state, trigger, 2_000);
+
+      expect(run.transport).toEqual({ errored: null, finished: true });
+      expect({ code: run.code, signal: run.signal }).toEqual({ code: 0, signal: null });
+      expect(recordNumbers(run.combined)).toEqual(everyRecord(2_000));
+      expect(run.combined.at(-1)).toBe('Logger shutting down.');
+    },
+  );
+
+  // `finished` is set a tick after the transport ends, and no tick follows an exit handler.
+  it.each(['reader gone', 'unread'] as const)(
+    'ends the transport without an error on process.exit() with stderr %s',
+    async (state) => {
+      const run = await runToExit(state, 'process.exit()', 2_000);
+
+      expect(run.transport).toMatchObject({ errored: null });
+      expect({ code: run.code, signal: run.signal }).toEqual({ code: 0, signal: null });
+      expect(recordNumbers(run.combined)).toEqual(everyRecord(2_000));
+    },
+  );
+
+  it('writes every record to stderr and combined.log, in order, for a reader that keeps reading', async () => {
+    const run = await runToExit('read', 'EOF', 20_000);
+
+    expect(run.transport).toEqual({ errored: null, finished: true });
+    expect(run.code).toBe(0);
+    const written = parseLogLines(run.stderr).map((record) => String(record.msg));
+    expect(recordNumbers(written)).toEqual(everyRecord(20_000));
+    expect(written.at(-1)).toBe('Logger shutting down.');
+    expect(recordNumbers(run.combined)).toEqual(everyRecord(20_000));
+    expect(run.combined.at(-1)).toBe('Logger shutting down.');
   });
 });

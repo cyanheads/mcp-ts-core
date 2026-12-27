@@ -15,6 +15,7 @@ import {
   requestContextService,
   toCanonicalContext,
 } from '@/utils/internal/requestContext.js';
+import type { StdioLogSinkOptions } from '@/utils/internal/stdioLogSink.js';
 import {
   TOOL_FAILURE_PAYLOAD_MESSAGE_PREFIX,
   UNTHROTTLED_MESSAGES,
@@ -89,6 +90,25 @@ function fileTarget(
   level: LevelWithSilent = ALL_RECORDS_LEVEL,
 ): pino.TransportTargetOptions {
   return { level, target: 'pino/file', options: { destination } };
+}
+
+/**
+ * A transport target writing to stdout or stderr through `stdioLogSink`, which
+ * closes whatever state the reader is in, within the drain window. pino's
+ * worker loads that module by path: the file beside this one with the same
+ * extension, `.js` in the build and `.ts` when the source runs directly. A
+ * server bundled into one file has none beside it and writes through
+ * `pino/file`.
+ */
+async function stdioTarget(fd: 1 | 2): Promise<pino.TransportTargetOptions> {
+  const { existsSync } = await import('node:fs');
+  const { dirname, extname, join } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const self = fileURLToPath(import.meta.url);
+  const target = join(dirname(self), `stdioLogSink${extname(self)}`);
+  if (!existsSync(target)) return fileTarget(fd);
+  const options: StdioLogSinkOptions = { drainTimeoutMs: FLUSH_DRAIN_TIMEOUT_MS, fd };
+  return { level: ALL_RECORDS_LEVEL, target, options };
 }
 
 /** The three file sinks under `logsPath`. */
@@ -178,13 +198,18 @@ const PINO_SERIALIZERS = { err: (value: unknown) => value };
 const MAX_TRACKED_LOG_KEYS = 1000;
 
 /**
- * How long {@link Logger.close} waits on one pino instance's drain.
+ * How long {@link Logger.close} waits on one pino instance's drain, and how
+ * long the stdout or stderr sink then waits for its reader.
  *
  * `flush(cb)` is unbounded by contract, and under workerd the callback never
  * arrives at all — an unbounded await there hangs every shutdown path that
  * reaches the logger (#342). Node and Bun call back in milliseconds, so this
  * window is orders of magnitude past a real drain: it ends a hang, it never
  * truncates a flush that is going to complete.
+ *
+ * A pipe has no such bound of its own: one nothing reads stays full. What its
+ * reader has not taken when the window ends is lost to that pipe alone; the
+ * file sinks still write every record.
  */
 const FLUSH_DRAIN_TIMEOUT_MS = 2_000;
 
@@ -608,13 +633,13 @@ export class Logger {
             `[Logger Init] Pretty transport unavailable (${err instanceof Error ? err.message : String(err)}); falling back to stdout JSON.`,
           );
         }
-        transports.push(fileTarget(1));
+        transports.push(await stdioTarget(1));
       }
     } else if (!isTest) {
       // CRITICAL: For STDIO transport, logs MUST go to stderr (fd 2), NOT stdout (fd 1).
       // The MCP specification requires only JSON-RPC messages on stdout.
       // For HTTP transport or production, we also use stderr to avoid polluting stdout.
-      transports.push(fileTarget(2));
+      transports.push(await stdioTarget(2));
     }
 
     if (fileSinks['combined.log']) transports.push(fileTarget(fileSinks['combined.log']));
@@ -769,6 +794,12 @@ export class Logger {
    * process-owned output stream. An `'error'` listener is attached first so
    * a teardown failure reports through {@link reportFlushProblem} rather than
    * turning into an uncaught stream error during shutdown.
+   *
+   * `end()` is what drains the targets: a flush only confirms the worker has
+   * read the records. It blocks the main thread until every target has emitted
+   * `'close'`, giving up after 10 seconds, and pino's process exit hook calls
+   * it too. So a target that may never close has to be fixed in the target;
+   * leaving out this call only moves the wait to the exit.
    */
   private endWorkerStream(pinoInstance: PinoLogger, label: string): void {
     const key = pino.symbols?.streamSym;
@@ -811,6 +842,8 @@ export class Logger {
    * Each drain is bounded. A completing flush callback is awaited in full; a
    * runtime whose pino instance never calls back (workerd — #342) releases the
    * shutdown path after {@link FLUSH_DRAIN_TIMEOUT_MS} instead of hanging it.
+   * Stderr gets the same window to be read: a closed pipe ends it at once, and
+   * an unread one when the window does.
    *
    * @returns Promise that resolves when all writes have completed.
    * @example

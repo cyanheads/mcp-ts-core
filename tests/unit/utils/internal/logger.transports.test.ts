@@ -6,6 +6,7 @@
  * the logger hands to pino.
  * @module tests/unit/utils/internal/logger.transports
  */
+import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { mockConfig, pinoFactory, streamSym, stream, instance } = vi.hoisted(() => {
@@ -72,8 +73,18 @@ interface Target {
   target: string;
 }
 
+/**
+ * The target for stdout (1) or stderr (2): the sink beside the logger, by
+ * absolute path because pino's worker loads it, with the logger's 2 s drain window.
+ */
+const stdioTarget = (fd: 1 | 2): Target => ({
+  level: 'debug',
+  target: resolve(process.cwd(), 'src/utils/internal/stdioLogSink.ts'),
+  options: { drainTimeoutMs: 2_000, fd },
+});
+
 /** The stderr target every non-pretty, non-test configuration writes to. */
-const STDERR_TARGET: Target = { level: 'debug', target: 'pino/file', options: { destination: 2 } };
+const STDERR_TARGET = stdioTarget(2);
 
 /** Initializes a fresh logger and returns the transport targets it gave pino. */
 async function targetsFor(environment: string, transportType: 'stdio' | 'http'): Promise<Target[]> {
@@ -99,6 +110,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.doUnmock('node:fs');
+  vi.doUnmock('node:module');
   vi.unstubAllEnvs();
   vi.resetModules();
 });
@@ -156,6 +169,29 @@ describe('logger output targets', () => {
     expect(targets).toHaveLength(1);
     expect(targets[0]?.target).toContain('pino-pretty');
     expect(targets[0]?.options).toMatchObject({ colorize: true });
+  });
+
+  it('writes plain stdout for an HTTP server in development without pino-pretty', async () => {
+    vi.doMock('node:module', () => ({
+      createRequire: () => ({
+        resolve() {
+          throw new Error("Cannot find module 'pino-pretty'");
+        },
+      }),
+    }));
+
+    expect(await targetsFor('development', 'http')).toEqual([stdioTarget(1)]);
+  });
+
+  it('writes stderr through pino/file when the sink module is not on disk, as in a bundled server', async () => {
+    vi.doMock('node:fs', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('node:fs')>()),
+      existsSync: () => false,
+    }));
+
+    expect(await targetsFor('production', 'stdio')).toEqual([
+      { level: 'debug', target: 'pino/file', options: { destination: 2 } },
+    ]);
   });
 
   it.each([
