@@ -28,7 +28,6 @@ import {
 } from '@/services/mirror/sqlite/handle.js';
 import { JsonRpcErrorCode, McpError } from '@/types-global/errors.js';
 import { runtimeCaps } from '@/utils/internal/runtime.js';
-import packageJson from '../../../../package.json' with { type: 'json' };
 import { runMirrorProcess } from './mirror-process.js';
 
 /**
@@ -183,11 +182,14 @@ describe('openSqliteHandle', () => {
   });
 
   /**
-   * Bun below the floor drops the error of a failing statement that more SQL
-   * follows in one `exec`, so the open refuses it. The version is stubbed, and
-   * `runtimeCaps.isBun` forced on, so the refusal runs on both test lanes.
+   * Bun below 1.4.4 drops the error of a failing statement that more SQL
+   * follows in one `exec`, so the open refuses it. The floor belongs to that
+   * bug, not to `engines.bun`: a server whose image runs an older Bun than the
+   * framework asks for keeps its mirror as long as `bun:sqlite` is sound (#965).
+   * The version is stubbed, and `runtimeCaps.isBun` forced on, so the refusal
+   * runs on both test lanes.
    */
-  describe('Bun engines floor', () => {
+  describe('Bun version floor', () => {
     const versionsDescriptor = Object.getOwnPropertyDescriptor(
       process,
       'versions',
@@ -226,6 +228,7 @@ describe('openSqliteHandle', () => {
 
     it.runIf(IS_BUN).each([
       ['the floor itself', '1.4.4'],
+      ['a Bun above it and below engines.bun', '1.4.5'],
       ['a version string with no X.Y.Z', 'custom-build'],
     ])('opens on %s (%s)', async (_label, bun) => {
       reportBun(bun);
@@ -239,10 +242,6 @@ describe('openSqliteHandle', () => {
       const handle = await open('node-not-checked.db');
       handle.exec('CREATE TABLE t (id TEXT)');
       expect(handle.prepare<{ n: number }>('SELECT COUNT(*) AS n FROM t').get()?.n).toBe(0);
-    });
-
-    it('reads its floor from an engines.bun that is a single >=X.Y.Z comparator', () => {
-      expect(packageJson.engines.bun).toMatch(/^>=\d+\.\d+\.\d+$/);
     });
   });
 

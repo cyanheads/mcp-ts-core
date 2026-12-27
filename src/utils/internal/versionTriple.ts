@@ -1,7 +1,8 @@
 /**
- * @fileoverview `X.Y.Z` version parsing and comparison for the runtime floors
- * the framework reads from its own `package.json` `engines` field: the Node.js
- * check in `createApp()` and the Bun check in the mirror store's open.
+ * @fileoverview `X.Y.Z` version parsing and comparison for the framework's
+ * runtime floors: the Node.js check in `createApp()`, read from the framework's
+ * own `engines.node`, and the Bun checks in the mirror store's open and in
+ * `fetchWithTimeout`'s response decoding.
  * @module src/utils/internal/versionTriple
  */
 

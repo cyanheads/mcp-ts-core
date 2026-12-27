@@ -20,7 +20,6 @@
     "scripts/lint-mcp.ts",
     "scripts/lint-packaging.ts",
     "scripts/list-skills.ts",
-    "scripts/prune-musl-packages.ts",
     "scripts/release-github.ts",
     "scripts/tree.ts",
     "framework-skills/",
@@ -206,7 +205,7 @@
   "devDependencies": {
     "@biomejs/biome": "2.6.12",
     "@cloudflare/vitest-plugin": "^1.13.2",
-    "@cloudflare/workers-types": "5.20261217.1",
+    "@cloudflare/workers-types": "5.20261223.1",
     "@duckdb/node-api": "^2.0.1-r.2",
     "@hono/otel": "^1.4.1",
     "@modelcontextprotocol/client": "^2.6.0",
@@ -235,7 +234,7 @@
     "chrono-node": "^2.10.3",
     "defuddle": "^0.19.13",
     "depcheck": "^1.4.7",
-    "diff": "^9.0.0",
+    "diff": "^10.0.1",
     "fast-check": "^5.0.1",
     "fast-xml-parser": "^5.12.2",
     "ignore": "^7.0.18",
@@ -288,9 +287,9 @@
       "url": "https://www.buymeacoffee.com/cyanheads"
     }
   ],
-  "packageManager": "bun@1.4.4",
+  "packageManager": "bun@1.5.0",
   "engines": {
-    "bun": ">=1.4.4",
+    "bun": ">=1.5.0",
     "node": ">=24.0.0"
   },
   "publishConfig": {
@@ -300,7 +299,7 @@
     "@hono/node-server": "^2.2.0",
     "@modelcontextprotocol/server": "^2.6.0",
     "@opentelemetry/api": "~1.10.0",
-    "hono": "^5.0.5",
+    "hono": "^5.0.6",
     "jose": "^6.3.1",
     "pino": "^10.4.0",
     "zod": "^4.6.7"
@@ -325,7 +324,7 @@
     "better-sqlite3": "^13.0.1",
     "chrono-node": "^2.10.1",
     "defuddle": "^0.19.2",
-    "diff": "^9.0.0",
+    "diff": "^9.0.0 || ^10.0.0",
     "fast-check": "^4.9.0 || ^5.0.0",
     "fast-xml-parser": "^5.10.1",
     "js-yaml": "^5.2.2",

@@ -11,6 +11,7 @@
 
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 /** A barrier step: create `signal`, then wait until `waitFor` exists (names inside the task's barrier directory). */
 export interface BarrierStep {
@@ -149,13 +150,17 @@ type MirrorProcessReport = BindReport | OpenReport | SyncReport;
 
 const CHILD = join(import.meta.dirname, 'mirror-process-child.ts');
 const ROOT = join(import.meta.dirname, '..', '..', '..', '..');
+/** Node runs `src/` only through the shared module hooks; Bun runs it as it is. */
+const RUNTIME_ARGS = process.versions.bun
+  ? []
+  : ['--import', pathToFileURL(join(ROOT, 'tests', 'helpers', 'source-hooks.ts')).href];
 
 export function runMirrorProcess(task: BindTask): Promise<BindReport>;
 export function runMirrorProcess(task: OpenTask): Promise<OpenReport>;
 export function runMirrorProcess(task: SyncTask): Promise<SyncReport>;
 /** Runs `task` in a child process and resolves its report; rejects when the child exits non-zero. */
 export function runMirrorProcess(task: MirrorProcessTask): Promise<MirrorProcessReport> {
-  const child = spawn(process.execPath, [CHILD, JSON.stringify(task)], {
+  const child = spawn(process.execPath, [...RUNTIME_ARGS, CHILD, JSON.stringify(task)], {
     cwd: ROOT,
     stdio: ['ignore', 'pipe', 'pipe'],
   });

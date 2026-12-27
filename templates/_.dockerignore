@@ -44,8 +44,10 @@ yarn-error.log*
 # =============================================================================
 # TYPESCRIPT & JAVASCRIPT
 # =============================================================================
-*.tsbuildinfo
-.tsbuildinfo.*
+# At any depth: tsc skips every file a copied build info lists as already
+# emitted, and dist/ is excluded, so the image would lack them.
+**/*.tsbuildinfo
+**/.tsbuildinfo.*
 .tscache/
 *.js.map
 *.mjs.map

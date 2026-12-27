@@ -1,14 +1,13 @@
 /**
  * @fileoverview Stage invariants for the framework and scaffold Dockerfiles.
  * Everything that can run JavaScript while the image builds — a `bun install`
- * whose `bunfig.toml` starts the Socket scanner as a Bun program, the OTel
- * step's `scripts/install-otel.ts`, and the musl prune that follows it (#608)
- * — runs in the `deps` stage on `$BUILDPLATFORM`, cross-installing for the
- * target with `--os`/`--cpu`. The production stage copies `node_modules` from
- * it and runs only shell `RUN`s, so the non-native leg of a multi-arch build
- * never runs Bun under QEMU (#575). The RUN steps are executed here with a
- * recording `bun` on `PATH`, so the assertions cover the flags each install
- * actually receives (#578).
+ * whose `bunfig.toml` starts the Socket scanner as a Bun program, and the OTel
+ * step's `scripts/install-otel.ts` — runs in the `deps` stage on
+ * `$BUILDPLATFORM`, cross-installing for the target with `--os`/`--cpu`/`--libc`.
+ * The production stage copies `node_modules` from it and runs only shell `RUN`s,
+ * so the non-native leg of a multi-arch build never runs Bun under QEMU (#575).
+ * The RUN steps are executed here with a recording `bun` on `PATH`, so the
+ * assertions cover the flags each install actually receives (#578, #966).
  * @module tests/unit/packaging/dockerfile.test
  */
 
@@ -23,7 +22,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 const ROOT = join(import.meta.dirname, '..', '..', '..');
@@ -115,7 +114,6 @@ describe.each(['Dockerfile', 'templates/Dockerfile'])('%s', (relativePath) => {
     const cpuMapping = () => runStep(deps(), /\bTARGETARCH\b/);
     const productionInstall = () => runStep(deps(), /\bbun install\b/);
     const otelStep = () => runStep(deps(), /"\$OTEL_ENABLED"/);
-    const pruneStep = () => runStep(deps(), /prune-musl-packages/);
 
     /** Runs the TARGETARCH mapping, then `step`, as BuildKit would for that target. */
     function forTarget(targetArch: string, step: string, env: Record<string, string> = {}) {
@@ -159,7 +157,7 @@ describe.each(['Dockerfile', 'templates/Dockerfile'])('%s', (relativePath) => {
 
       expect(status, stderr).toBe(0);
       expect(bunCalls).toEqual([
-        `install --production --omit=peer --frozen-lockfile --ignore-scripts --os=linux --cpu=${cpu}`,
+        `install --production --omit=peer --frozen-lockfile --ignore-scripts --os=linux --cpu=${cpu} --libc=glibc`,
       ]);
     });
 
@@ -180,7 +178,7 @@ describe.each(['Dockerfile', 'templates/Dockerfile'])('%s', (relativePath) => {
         const { bunCalls, status, stderr } = forTarget(arch, otelStep(), { OTEL_ENABLED: 'true' });
 
         expect(status, stderr).toBe(0);
-        expect(bunCalls).toEqual([`scripts/install-otel.ts --os=linux --cpu=${cpu}`]);
+        expect(bunCalls).toEqual([`scripts/install-otel.ts --os=linux --cpu=${cpu} --libc=glibc`]);
       },
     );
 
@@ -199,36 +197,6 @@ describe.each(['Dockerfile', 'templates/Dockerfile'])('%s', (relativePath) => {
       expect(copy).toBeGreaterThan(lines.indexOf(productionInstall()));
       expect(copy).toBeLessThan(lines.indexOf(otelStep()));
     });
-
-    it('prunes musl-only packages after every install and before the scanner removal', () => {
-      const lines = deps();
-      const copy = lines.indexOf('COPY scripts/prune-musl-packages.ts ./scripts/');
-      const prune = lines.indexOf(pruneStep());
-
-      expect(copy).toBeGreaterThan(lines.indexOf(otelStep()));
-      expect(prune).toBeGreaterThan(copy);
-      expect(prune).toBeLessThan(lines.indexOf(runStep(lines, /\brm\b/)));
-      // A later install restores a pruned package, so none may follow the prune.
-      expect(
-        lines
-          .slice(prune + 1)
-          .filter(
-            (line) => line.startsWith('RUN ') && /\bbun (install|add)\b|install-otel/.test(line),
-          ),
-      ).toEqual([]);
-    });
-
-    it.each(['true', 'false'])(
-      'runs scripts/prune-musl-packages.ts whatever OTEL_ENABLED is (%s)',
-      (otel) => {
-        const { bunCalls, status, stderr } = forTarget('arm64', pruneStep(), {
-          OTEL_ENABLED: otel,
-        });
-
-        expect(status, stderr).toBe(0);
-        expect(bunCalls).toEqual(['scripts/prune-musl-packages.ts']);
-      },
-    );
 
     it('removes the seeded scanner after the last install, so the runtime image carries none', () => {
       const lines = deps();
@@ -268,6 +236,54 @@ describe.each(['Dockerfile', 'templates/Dockerfile'])('%s', (relativePath) => {
         ]),
       );
     });
+
+    it('overrides every OCI label the oven/bun base image carries (#744)', () => {
+      const keys = production().flatMap(
+        (line) => line.match(/^LABEL org\.opencontainers\.image\.(\w+)=/)?.[1] ?? [],
+      );
+      expect(keys.toSorted()).toEqual([
+        'created',
+        'description',
+        'licenses',
+        'revision',
+        'source',
+        'title',
+        'url',
+        'version',
+      ]);
+    });
+
+    it('takes version, created, and revision from build args with no default, after the last RUN (#744)', () => {
+      const lines = production();
+      const lastRun = lines.findLastIndex((line) => line.startsWith('RUN '));
+      for (const [key, arg] of [
+        ['version', 'APP_VERSION'],
+        ['created', 'BUILD_DATE'],
+        ['revision', 'VCS_REF'],
+      ]) {
+        const declared = lines.indexOf(`ARG ${arg}`);
+        // An ARG above a RUN enters that step's cache key, so each new value would rebuild it.
+        expect(declared, `ARG ${arg}`).toBeGreaterThan(lastRun);
+        expect(lines.indexOf(`LABEL org.opencontainers.image.${key}="\${${arg}}"`)).toBeGreaterThan(
+          declared,
+        );
+      }
+    });
+  });
+
+  it('builds every stage on the Bun version its package.json pins (#965)', () => {
+    const { packageManager } = JSON.parse(
+      readFileSync(join(dirname(path), 'package.json'), 'utf8'),
+    ) as { packageManager: string };
+    const version = packageManager.replace(/^bun@/, '');
+    const images = instructions(path).flatMap(
+      (line) => line.match(/^FROM .*?(oven\/bun:\S+)/)?.[1] ?? [],
+    );
+    expect(images).toEqual([
+      `oven/bun:${version}`,
+      `oven/bun:${version}`,
+      `oven/bun:${version}-slim`,
+    ]);
   });
 
   it('names no OpenTelemetry package and runs bun -e only in HEALTHCHECK', () => {

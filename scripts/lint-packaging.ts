@@ -114,7 +114,7 @@
  *      (`bun run build`, `bun -e`, a script, `bunx`), and no `bun install`/
  *      `bun add` once `bunfig.toml` is in the stage, since its security scanner
  *      runs as a Bun program. The non-native leg of a multi-arch `docker buildx`
- *      build runs such a stage under QEMU, where bun >= 1.4 aborts and no image
+ *      build runs such a stage under QEMU, where Bun 1.4 aborts and no image
  *      publishes for either architecture — and the image publishes last, after
  *      npm and the MCP Registry. `HEALTHCHECK`/`CMD`/`ENTRYPOINT` run at
  *      container start and never count. One error per stage, naming each
@@ -1486,7 +1486,7 @@ function copiesBunfig(args: string): boolean {
 /**
  * Check 15: a Dockerfile stage built for the target platform must not run
  * JavaScript while it builds. A multi-arch `docker buildx` build runs every
- * such stage under QEMU on the non-native leg, where bun >= 1.4 aborts, and the
+ * such stage under QEMU on the non-native leg, where Bun 1.4 aborts, and the
  * image publishes last — after npm and the MCP Registry. A stage counts as
  * running JavaScript when a `RUN` invokes `bun` for anything but
  * `install`/`add` (`bun run build`, `bun -e`, a script, `bunx`), or runs

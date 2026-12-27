@@ -246,11 +246,6 @@ describe('CLI init command', () => {
     // The scaffold Dockerfile's OTel step runs it; a scaffold without it fails the image build.
     expect(existsSync(join(dest, 'scripts', 'install-otel.ts'))).toBe(true);
     expect(readFileSync(join(dest, 'Dockerfile'), 'utf-8')).toContain('scripts/install-otel.ts');
-    // Likewise the deps stage's musl prune, which runs after the OTel step.
-    expect(existsSync(join(dest, 'scripts', 'prune-musl-packages.ts'))).toBe(true);
-    expect(readFileSync(join(dest, 'Dockerfile'), 'utf-8')).toContain(
-      'scripts/prune-musl-packages.ts',
-    );
     expect(existsSync(join(dest, 'framework-skills', 'add-tool', 'SKILL.md'))).toBe(true);
     expect(existsSync(join(dest, 'framework-skills', 'README.md'))).toBe(false);
     // Plugin hosts auto-load a root skills/ — the scaffold must never create one.
@@ -270,8 +265,8 @@ describe('CLI init command', () => {
     expect(existsSync(join(dest, 'biome.json'))).toBe(true);
     expect(existsSync(join(dest, '.gitignore'))).toBe(true);
     expect(existsSync(join(dest, '.dockerignore'))).toBe(true);
-    expect(readFileSync(join(dest, '.dockerignore'), 'utf-8').split(/\r?\n/)).toContain(
-      '.tsbuildinfo.*',
+    expect(readFileSync(join(dest, '.dockerignore'), 'utf-8').split(/\r?\n/)).toEqual(
+      expect.arrayContaining(['**/*.tsbuildinfo', '**/.tsbuildinfo.*']),
     );
     expect(readFileSync(join(dest, '.mcpbignore'), 'utf-8').split(/\r?\n/)).toContain(
       '/.tsbuildinfo*',
@@ -658,11 +653,14 @@ describe('repository ignore rules for env files', () => {
   });
 
   it.each(['.dockerignore', 'templates/_.dockerignore'])(
-    '%s keeps every env file, lane buildinfo, nested OS junk, and .vitest out of the build context (#949)',
+    '%s keeps every env file, buildinfo at any depth, nested OS junk, and .vitest out of the build context (#949, #967)',
     (file) => {
       const lines = readFileSync(join(ROOT, file), 'utf8').split(/\r?\n/);
       expect(dockerignoreEnvLines(join(ROOT, file))).toEqual(['.env*']);
-      expect(lines).toContain('.tsbuildinfo.*');
+      // A pattern with no slash matches only at the context root, and the root
+      // Dockerfile's build reads config/build.tsbuildinfo.
+      expect(lines).toContain('**/*.tsbuildinfo');
+      expect(lines).toContain('**/.tsbuildinfo.*');
       expect(lines).toContain('.vitest/');
       expect(lines).toContain('**/.DS_Store');
       expect(lines).toContain('**/.DS_Store?');

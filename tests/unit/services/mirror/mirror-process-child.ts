@@ -6,16 +6,17 @@
  * creating one and waits by polling for one, synchronously where the wait sits
  * inside a synchronous driver call.
  *
- * Bun runs `src/` as it is. Node's built-in type stripping rejects the `enum`s
- * `src/` declares, so under Node the child first registers module hooks that
- * resolve `@/` and `.js` specifiers to `src/**\/*.ts` and transpile those files.
+ * Bun runs `src/` as it is; under Node the parent starts this file through
+ * `tests/helpers/source-hooks.ts`.
  * @module tests/unit/services/mirror/mirror-process-child
  */
 
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { pathToFileURL } from 'node:url';
+import { defineMirror } from '@/services/mirror/core/defineMirror.js';
+import { openSqliteHandle } from '@/services/mirror/sqlite/handle.js';
+import { sqliteMirrorStore } from '@/services/mirror/sqlite/sqliteMirrorStore.js';
 import type { Migration, SyncPage } from '@/services/mirror/types.js';
 import type {
   BarrierStep,
@@ -35,40 +36,6 @@ import type {
 /** How long any one barrier wait may take before the child gives up and fails. */
 const BARRIER_DEADLINE_MS = 20_000;
 const POLL_MS = 5;
-
-const SRC = pathToFileURL(join(import.meta.dirname, '..', '..', '..', '..', 'src', '/')).href;
-
-async function registerSourceHooks(): Promise<void> {
-  const { registerHooks } = await import('node:module');
-  const ts = (await import('typescript-v6')).default;
-  registerHooks({
-    resolve(specifier, context, nextResolve) {
-      const target = specifier.startsWith('@/') ? SRC + specifier.slice(2) : specifier;
-      if (target.endsWith('.js') && (target.startsWith('file:') || target.startsWith('.'))) {
-        const source = new URL(target.replace(/\.js$/, '.ts'), context.parentURL);
-        if (existsSync(source)) return nextResolve(source.href, context);
-      }
-      return nextResolve(target, context);
-    },
-    load(url, context, nextLoad) {
-      if (!url.startsWith(SRC) || !url.endsWith('.ts')) return nextLoad(url, context);
-      const { outputText } = ts.transpileModule(readFileSync(new URL(url), 'utf8'), {
-        compilerOptions: {
-          module: ts.ModuleKind.ESNext,
-          target: ts.ScriptTarget.ES2022,
-          verbatimModuleSyntax: true,
-        },
-      });
-      return { format: 'module', source: outputText, shortCircuit: true };
-    },
-  });
-}
-
-if (!process.versions.bun) await registerSourceHooks();
-
-const { defineMirror } = await import('@/services/mirror/core/defineMirror.js');
-const { openSqliteHandle } = await import('@/services/mirror/sqlite/handle.js');
-const { sqliteMirrorStore } = await import('@/services/mirror/sqlite/sqliteMirrorStore.js');
 
 const task = JSON.parse(process.argv[2] ?? '') as MirrorProcessTask;
 const cell = new Int32Array(new SharedArrayBuffer(4));

@@ -21,7 +21,7 @@
  *
  * @example
  * // In a Dockerfile stage on $BUILDPLATFORM, cross-installing for the target:
- * // bun scripts/install-otel.ts --os=linux --cpu=x64
+ * // bun scripts/install-otel.ts --os=linux --cpu=x64 --libc=glibc
  * @module scripts/install-otel
  */
 import { spawnSync } from 'node:child_process';

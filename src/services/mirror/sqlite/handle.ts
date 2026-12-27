@@ -20,9 +20,7 @@ import {
   validationError,
 } from '@/types-global/errors.js';
 import { runtimeCaps } from '@/utils/internal/runtime.js';
-import { enginesFloor, isBelow, parseVersionTriple } from '@/utils/internal/versionTriple.js';
-
-import frameworkPackageJson from '../../../../package.json' with { type: 'json' };
+import { isBelow, parseVersionTriple, type VersionTriple } from '@/utils/internal/versionTriple.js';
 
 /**
  * Primitive value storable in a mirror column. A number binds the same on both
@@ -99,7 +97,14 @@ const BETTER_SQLITE3_SPECIFIER: string = 'better-sqlite3';
 /** Pause between attempts to switch a contended file to WAL. */
 const WAL_RETRY_INTERVAL_MS = 10;
 
-/** `data.reason` of the refusal an open on a Bun below the `engines.bun` floor throws. */
+/**
+ * The first Bun whose `bun:sqlite` `exec` stops at a failing statement. A floor
+ * of its own rather than `engines.bun`, which rises for reasons the store does
+ * not share: a server on an older image would lose a mirror that works.
+ */
+const SQLITE_EXEC_FIXED_IN: VersionTriple = [1, 4, 4];
+
+/** `data.reason` of the refusal an open on a Bun below that floor throws. */
 const UNSUPPORTED_BUN_REASON = 'unsupported_bun_version';
 
 /**
@@ -261,11 +266,11 @@ function wrapDriver(db: SqliteDriver, close: () => void): SqliteHandle {
  * processes coexist without spurious `database is locked` errors. An open that
  * meets another connection's lock waits it out for up to `busyTimeoutMs`.
  *
- * Throws `ConfigurationError` on a Bun below the framework's `engines.bun`
- * floor (`data.reason: 'unsupported_bun_version'`) before it creates or opens
- * anything, on Node when `better-sqlite3` is not installed, and `DatabaseError`
- * for any other open failure — creating the parent directory included — with
- * the driver or filesystem error on `cause` and the connection already closed.
+ * Throws `ConfigurationError` on a Bun below 1.4.4 (`data.reason:
+ * 'unsupported_bun_version'`) before it creates or opens anything, on Node when
+ * `better-sqlite3` is not installed, and `DatabaseError` for any other open
+ * failure — creating the parent directory included — with the driver or
+ * filesystem error on `cause` and the connection already closed.
  * None of them carries the path, since a handler forwards message and `data`
  * to the caller: the `DatabaseError` names the store by its basename and its
  * `data` holds only a recovery hint, and a `ConfigurationError` carries at
@@ -330,26 +335,24 @@ export function isBusy(err: unknown): boolean {
 }
 
 /**
- * Refuses a Bun below the framework's `engines.bun` floor. Before Bun 1.4.4,
- * `bun:sqlite`'s `exec` drops the error of a failing statement that more SQL
- * follows and runs the rest (oven-sh/bun#37415), so a migration that fails
- * partway would run its remaining statements and be recorded as applied.
- * `bun:sqlite` offers no way to step through a statement list, so `exec`
- * cannot be wrapped to catch it; and Bun enforces `engines` neither at install
- * nor at run, so the open checks the version itself. Node.js is never checked,
- * and neither is a Bun version with no leading `X.Y.Z`.
+ * Refuses a Bun below {@link SQLITE_EXEC_FIXED_IN}. Before it, `bun:sqlite`'s
+ * `exec` drops the error of a failing statement that more SQL follows and runs
+ * the rest (oven-sh/bun#37415), so a migration that fails partway would run its
+ * remaining statements and be recorded as applied. `bun:sqlite` offers no way
+ * to step through a statement list, so `exec` cannot be wrapped to catch it,
+ * and the open checks the version itself. Node.js is never checked, and neither
+ * is a Bun version with no leading `X.Y.Z`.
  *
  * @throws {McpError} `ConfigurationError` naming the floor and the running
  *   version, with `data.reason` `unsupported_bun_version`.
  */
 function assertSupportedBunVersion(): void {
   if (!runtimeCaps.isBun) return;
-  const floor = enginesFloor(frameworkPackageJson.engines.bun);
   const running = process.versions.bun;
   const version = running === undefined ? undefined : parseVersionTriple(running);
-  if (!floor || !version || !isBelow(version, floor)) return;
+  if (!version || !isBelow(version, SQLITE_EXEC_FIXED_IN)) return;
   throw configurationError(
-    `The SQLite mirror store needs Bun ${floor.join('.')} or later, but this server is running Bun ${running}. Upgrade Bun, or run the server on Node.js with the "better-sqlite3" peer dependency installed.`,
+    `The SQLite mirror store needs Bun ${SQLITE_EXEC_FIXED_IN.join('.')} or later, but this server is running Bun ${running}. Upgrade Bun, or run the server on Node.js with the "better-sqlite3" peer dependency installed.`,
     { reason: UNSUPPORTED_BUN_REASON },
   );
 }

@@ -26,7 +26,7 @@ body:
       value: |
         | Server | mcp-ts-core | Runtime | Transport | OS |
         |---|---|---|---|---|
-        | 0.1.0 | 0.x.y | Bun 1.4.x | stdio | macOS 15.x |
+        | 0.1.0 | 0.x.y | Bun 1.5.x | stdio | macOS 15.x |
     validations:
       required: true
 

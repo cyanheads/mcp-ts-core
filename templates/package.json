@@ -51,9 +51,9 @@
     "url": ""
   },
   "license": "Apache-2.0",
-  "packageManager": "bun@1.4.4",
+  "packageManager": "bun@1.5.0",
   "engines": {
-    "bun": ">=1.4.4",
+    "bun": ">=1.5.0",
     "node": ">=24.0.0"
   },
   "publishConfig": {
