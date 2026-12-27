@@ -156,6 +156,35 @@ export function scanHeaderDesignations(input: unknown): HeaderDesignationScan | 
   return scanEmitted(inputSchema);
 }
 
+/** The designated argument paths of each input schema asked about, as JSON text. */
+const designatedPaths = new WeakMap<object, ReadonlySet<string>>();
+
+/**
+ * Whether an argument path names a property of a tool's input root that is
+ * designated `x-mcp-header`, at any depth.
+ *
+ * The SDK checks the `Mcp-Param-<Name>` header against the body as sent, before
+ * dispatch, so changing or deleting such a value afterwards would hand the
+ * handler one no intermediary attested. The scan emits JSON Schema, far too much
+ * work to repeat per value, so each root is scanned once, the first time it is
+ * asked about.
+ */
+export function isHeaderDesignated(input: object, path: readonly PropertyKey[]): boolean {
+  let paths = designatedPaths.get(input);
+  if (paths === undefined) {
+    const scan = scanHeaderDesignations(input);
+    const designations = scan?.valid ? scan.designations : [];
+    paths = new Set(
+      // A valid designation is reached through `properties` keys alone.
+      designations.map((found) =>
+        JSON.stringify(found.path.flatMap((step) => (step.kind === 'property' ? [step.key] : []))),
+      ),
+    );
+    designatedPaths.set(input, paths);
+  }
+  return paths.size > 0 && paths.has(JSON.stringify(path));
+}
+
 /** The constraint walk itself, over an already-emitted JSON Schema. */
 function scanEmitted(inputSchema: Record<string, unknown>): HeaderDesignationScan {
   const designations: HeaderDesignation[] = [];

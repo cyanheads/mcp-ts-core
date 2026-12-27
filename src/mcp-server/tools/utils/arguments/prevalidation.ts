@@ -9,7 +9,7 @@
 
 import type { ZodObject, ZodRawShape, ZodType } from 'zod';
 
-import { scanHeaderDesignations } from '../headerParam.js';
+import { isHeaderDesignated } from '../headerParam.js';
 import { inputVariants, isDiscriminatedUnionSchema, zodDef } from '../schemaShape.js';
 import type { AnyToolDefinition, ToolInputSchema } from '../toolDefinition.js';
 
@@ -25,6 +25,14 @@ import type { AnyToolDefinition, ToolInputSchema } from '../toolDefinition.js';
  */
 export interface InputHandlingOptions {
   /**
+   * On a tool declaring `readOnlyHint: true`, delete `""` sent for an optional
+   * field whose own schema refuses it, so the field reads as unset, as `null`
+   * does on every tool. `false` restores the rejection for a server that refuses
+   * a blank on purpose, and leaves the repairs under `coerce` on. Has no effect
+   * when `coerce` is `false`. Default `true`.
+   */
+  blankAsUnset?: boolean;
+  /**
    * Rewrite an undeclared root key whose case-folded form (`-`/`_` stripped,
    * lowercased) matches exactly one declared key, or, where it matches none,
    * a declared `inputAliases` name. `false` leaves declared aliases working as
@@ -37,10 +45,15 @@ export interface InputHandlingOptions {
    * integer sent where a string was expected turned into its decimal string, a
    * string sent where only numbers or booleans are accepted turned into the
    * one it spells (`"15"`, `"true"`), a lone string sent where an array was
-   * expected wrapped as its only element, and `null` sent for an optional
-   * field deleted so the field reads as unset. `false` turns the repair off,
-   * so each order of the key stages is parsed once, with the values as sent.
-   * Default `true`.
+   * expected wrapped as its only element, a string that equals exactly one
+   * listed option once both are trimmed and lowercased replaced by that option,
+   * a string its pattern or format refused trimmed (on a tool declaring
+   * `readOnlyHint: true`, one its own `.refine()` refused too), and `null` sent
+   * for an optional field deleted so the field reads as unset, as `""` is under
+   * {@link InputHandlingOptions.blankAsUnset}. A `headerParam()` property's
+   * string is never replaced by an option, trimmed, or deleted. `false` turns
+   * the repair off, so each order of the key stages is parsed once, with the
+   * values as sent. Default `true`.
    */
   coerce?: boolean;
   /**
@@ -172,8 +185,6 @@ interface InputPlan {
   /** Any variant left open by its author. */
   readonly anyOpen: boolean;
   readonly discriminator: string | undefined;
-  /** Root properties designated `x-mcp-header`; never a rewrite target. */
-  readonly headerTargets: ReadonlySet<string>;
   /** Some declared key is underscore-prefixed, which switches the underscore rule off. */
   readonly underscoreDeclared: boolean;
   readonly variants: ReadonlyArray<{ plan: VariantPlan; schema: ZodObject<ZodRawShape> }>;
@@ -233,11 +244,7 @@ function buildVariantPlan(schema: ZodObject<ZodRawShape>): VariantPlan {
   return { folded, keys, open: isOpenObject(schema) };
 }
 
-/**
- * Derives the plan for a definition's input root, memoized on the root schema —
- * the header scan emits JSON Schema, which is far too much work to repeat per
- * call.
- */
+/** Derives the plan for a definition's input root, memoized on the root schema. */
 function planFor(input: ToolInputSchema): InputPlan {
   const cached = plans.get(input);
   if (cached) return cached;
@@ -249,21 +256,6 @@ function planFor(input: ToolInputSchema): InputPlan {
   const allKeys = new Set<string>();
   for (const variant of variants) for (const key of variant.plan.keys) allKeys.add(key);
 
-  /**
-   * A union root can carry no valid designation at all (every field sits under
-   * `oneOf`), and an invalid one already failed in `tool()`, so this only ever
-   * collects root properties of an object root.
-   */
-  const scan = scanHeaderDesignations(input);
-  const headerTargets = new Set<string>(
-    scan?.valid
-      ? scan.designations.flatMap(({ path }) => {
-          const step = path.length === 1 ? path[0] : undefined;
-          return step?.kind === 'property' ? [step.key] : [];
-        })
-      : [],
-  );
-
   const discriminator = isDiscriminatedUnionSchema(input)
     ? (zodDef(input)?.discriminator as string | undefined)
     : undefined;
@@ -272,7 +264,6 @@ function planFor(input: ToolInputSchema): InputPlan {
     allKeys,
     anyOpen: variants.some((variant) => variant.plan.open),
     discriminator,
-    headerTargets,
     underscoreDeclared: [...allKeys].some((key) => key.startsWith('_')),
     variants,
   };
@@ -397,7 +388,9 @@ function applyAliases(
   let declined: Map<string, string> | undefined;
 
   const reaches = (alias: string, target: string): boolean =>
-    !variant.keys.has(alias) && variant.keys.has(target) && !plan.headerTargets.has(target);
+    !variant.keys.has(alias) &&
+    variant.keys.has(target) &&
+    !isHeaderDesignated(def.input, [target]);
 
   const decline = (alias: string, target: string): void => {
     declined ??= new Map();

@@ -91,6 +91,35 @@ toolContractSuite(cancellable, {
   ],
 });
 
+// The switches a server passes to `createApp({ input })` reach both case kinds.
+const counted = z.object({ count: z.number().describe('Count') });
+
+toolContractSuite(
+  tool('suite_input_switches', {
+    description: 'Returns the count it was given.',
+    input: counted,
+    output: counted,
+    handler: ({ count }) => ({ count }),
+  }),
+  {
+    input: { coerce: false, ignoreKeys: ['trace'] },
+    success: [
+      {
+        name: 'drops a key the server ignores',
+        input: { count: 5, trace: 'x' } as { count: number },
+        expected: { count: 5 },
+      },
+    ],
+    errors: [
+      {
+        name: 'rejects a value the server does not repair',
+        input: { count: '5' } as unknown as { count: number },
+        code: JsonRpcErrorCode.InvalidParams,
+      },
+    ],
+  },
+);
+
 // Issue #668 — a success case accepts every success `runToolContract` returns.
 // Its output is parsed once, as production parses it; a second parse of the
 // merged result refuses a strict root's enrichment keys and any field whose

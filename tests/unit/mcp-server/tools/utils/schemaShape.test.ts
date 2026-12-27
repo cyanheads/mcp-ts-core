@@ -20,6 +20,7 @@ import {
   objectSchemaAt,
   routesThroughPipe,
   routesThroughPipeAt,
+  schemaAt,
   stepInto,
   type TransformCache,
 } from '@/mcp-server/tools/utils/schemaShape.js';
@@ -317,6 +318,51 @@ describe('objectSchemaAt', () => {
     expect(objectSchemaAt(tagged, ['target'], { target: { kind: 'b' } })).toBe(b);
     expect(objectSchemaAt(tagged, ['target'], { target: { kind: 'c' } })).toBeUndefined();
     expect(objectSchemaAt(tagged, ['target'], { target: {} })).toBeUndefined();
+  });
+});
+
+describe('schemaAt (#939)', () => {
+  const text = z.string().min(2);
+  const optionalText = text.optional();
+  const root = z.object({
+    text,
+    optionalText,
+    rows: z.array(z.object({ text })),
+    byName: z.record(z.string(), text),
+    split: z.preprocess((value) => String(value).split(','), z.array(text)),
+    oneOrMany: z.union([z.number(), z.array(text)]),
+    shape: z.discriminatedUnion('kind', [
+      z.object({ kind: z.literal('a'), name: text }),
+      z.object({ kind: z.literal('b'), name: optionalText }),
+    ]),
+    either: z.union([z.object({ name: text }), z.object({ name: optionalText })]),
+    both: z.intersection(z.object({ name: text }), z.object({ other: text })),
+  });
+
+  it.each([
+    ['a field', ['text'], {}, text],
+    ['an optional field, its wrapper included', ['optionalText'], {}, optionalText],
+    ['a field two levels down', ['rows', 0, 'text'], { rows: [{ text: 'x' }] }, text],
+    ['a record value', ['byName', 'anyKey'], { byName: { anyKey: 'x' } }, text],
+    ['an element of a transform’s output', ['split', 1], { split: 'x,y' }, text],
+    ['an element of the one union option it fits', ['oneOrMany', 0], { oneOrMany: ['x'] }, text],
+    [
+      'a field of the variant the discriminator selects',
+      ['shape', 'name'],
+      { shape: { kind: 'b', name: 'x' } },
+      optionalText,
+    ],
+  ])('lands on %s', (_label, path, value, expected) => {
+    expect(schemaAt(root, path, value)).toBe(expected);
+  });
+
+  it.each([
+    ['an undeclared key', ['missing'], {}],
+    ['a key two options of a plain union declare', ['either', 'name'], { either: { name: 'x' } }],
+    ['a key inside an intersection', ['both', 'name'], { both: { name: 'x' } }],
+    ['a step below a string', ['text', 0], { text: 'x' }],
+  ])('lands on nothing for %s', (_label, path, value) => {
+    expect(schemaAt(root, path, value)).toBeUndefined();
   });
 });
 

@@ -13,6 +13,7 @@ import {
   assertHeaderDesignations,
   formatDesignationPath,
   headerParam,
+  isHeaderDesignated,
   scanHeaderDesignations,
   X_MCP_HEADER_KEY,
 } from '@/mcp-server/tools/utils/headerParam.js';
@@ -275,6 +276,44 @@ describe('scanHeaderDesignations — invalid', () => {
 
     expect(scan?.valid === false && formatDesignationPath(scan.path, 'input')).toBe('input.b');
     expect(scan?.valid === false && scan.reason).toContain("'Region' is already declared");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// isHeaderDesignated() — an argument path, at any depth
+// ---------------------------------------------------------------------------
+
+describe('isHeaderDesignated', () => {
+  const region = z.string();
+  const routed = z.object({
+    region: headerParam(region, 'Region').optional(),
+    plain: region,
+    to: z
+      .object({ hop: z.object({ region: headerParam(region, 'Hop-Region'), plain: region }) })
+      .optional(),
+    rows: z.array(z.object({ region })),
+  });
+
+  it.each([
+    [['region'], true],
+    [['to', 'hop', 'region'], true],
+    [['plain'], false],
+    [['to', 'hop', 'plain'], false],
+    [['to', 'hop'], false],
+    [['hop', 'region'], false],
+    [['rows', 0, 'region'], false],
+    [[], false],
+  ])('reads %j as %s', (path, designated) => {
+    expect(isHeaderDesignated(routed, path)).toBe(designated);
+  });
+
+  it('designates nothing in a schema without designations, or one JSON Schema cannot express', () => {
+    expect(isHeaderDesignated(z.object({ region }), ['region'])).toBe(false);
+    expect(
+      isHeaderDesignated(z.object({ region: headerParam(region, 'Region'), when: z.date() }), [
+        'region',
+      ]),
+    ).toBe(false);
   });
 });
 

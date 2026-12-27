@@ -16,18 +16,22 @@
  *    to the canonical key before parsing, in `prevalidation.ts`. A one-to-one
  *    mapping fixed ahead of time, not the nearest-key guess #232 rejected.
  * 3. **Representation repair (#234, #479, #487, #707, #602, #616, #570, #599,
- *    #714)** — a JSON-stringified array or object where one was declared, an
- *    integer where a string was, a string spelling a number or boolean where
- *    only those are accepted, a lone string where an array was, or `null` for
- *    an optional field, which is deleted — at any path the rejection renders,
- *    inside the one union branch that survives selection included, at a
+ *    #714, #933, #938, #939)** — a JSON-stringified array or object where one was
+ *    declared, an integer where a string was, a string spelling a number or
+ *    boolean where only those are accepted, a lone string where an array was, a
+ *    listed option in another case or padded, a string a check on its text
+ *    refused for its surrounding whitespace, or `null`, or `""` on a read-only
+ *    tool, for an optional field, which is deleted — at any path the rejection
+ *    renders, inside the one union branch that survives selection included, at a
  *    discriminator or literal tag no variant accepts, and inside what a
  *    `z.preprocess()` made of the argument — tried first written in place at
  *    the issue path, then written into the output, which takes the argument's
  *    place only if the preprocess returns it unchanged. Applied only
  *    *after* the parse has already failed, and kept only when it flips the
  *    arguments from invalid to valid: the author's schema is the sole arbiter,
- *    so a repair can never touch input that was already valid. In `repair.ts`.
+ *    so a repair can never touch input that was already valid. In `repair.ts`,
+ *    which finds and writes the repairs, and `valueRepair.ts`, which says what
+ *    one value becomes.
  *
  * The drop has first claim on a key both stages would act on: it discards an
  * underscore spelling of a declared key (`_query`), a declared `_q` alias, and

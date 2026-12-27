@@ -353,6 +353,40 @@
       }
     }
   },
+  "contract_probe: empty string a defaulted field refuses": {
+    "accepted": {
+      "content": [
+        {
+          "text": "ok: true",
+          "type": "text"
+        }
+      ],
+      "handlerSaw": {
+        "limit": 10,
+        "query": "x"
+      },
+      "structuredContent": {
+        "ok": true
+      }
+    }
+  },
+  "contract_probe: empty string an optional field refuses": {
+    "accepted": {
+      "content": [
+        {
+          "text": "ok: true",
+          "type": "text"
+        }
+      ],
+      "handlerSaw": {
+        "limit": 10,
+        "query": "x"
+      },
+      "structuredContent": {
+        "ok": true
+      }
+    }
+  },
   "contract_probe: empty string on an optional field": {
     "accepted": {
       "content": [
@@ -383,6 +417,27 @@
         "limit": 10,
         "query": "x",
         "region": ""
+      },
+      "structuredContent": {
+        "ok": true
+      }
+    }
+  },
+  "contract_probe: enum option in another case": {
+    "accepted": {
+      "content": [
+        {
+          "text": "ok: true",
+          "type": "text"
+        }
+      ],
+      "handlerSaw": {
+        "filter": {
+          "field": "a",
+          "op": "eq"
+        },
+        "limit": 10,
+        "query": "x"
       },
       "structuredContent": {
         "ok": true
@@ -552,6 +607,27 @@
           },
           "message": "Input validation error: Invalid arguments for tool contract_probe: query: Invalid input: expected string, received undefined"
         }
+      }
+    }
+  },
+  "contract_probe: nested union, discriminator in another case": {
+    "accepted": {
+      "content": [
+        {
+          "text": "ok: true",
+          "type": "text"
+        }
+      ],
+      "handlerSaw": {
+        "limit": 10,
+        "query": "x",
+        "shape": {
+          "kind": "circle",
+          "radius": 1
+        }
+      },
+      "structuredContent": {
+        "ok": true
       }
     }
   },
@@ -945,7 +1021,57 @@
       }
     }
   },
+  "contract_union_root: empty string a defaulted field refuses, on a tool not declared read-only": {
+    "rejected": {
+      "content": [
+        {
+          "text": "Error: Input validation error: Invalid arguments for tool contract_union_root: fuzzy: Invalid input: expected boolean, received string\n\nRecovery: Send fuzzy as a boolean, not a string.\n\n(reason invalid_arguments · request <requestId>)",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "structuredContent": {
+        "error": {
+          "code": -32602,
+          "data": {
+            "issues": [
+              {
+                "code": "invalid_type",
+                "path": [
+                  "fuzzy"
+                ]
+              }
+            ],
+            "reason": "invalid_arguments",
+            "recovery": {
+              "hint": "Send fuzzy as a boolean, not a string."
+            },
+            "requestId": "<requestId>"
+          },
+          "message": "Input validation error: Invalid arguments for tool contract_union_root: fuzzy: Invalid input: expected boolean, received string"
+        }
+      }
+    }
+  },
   "contract_union_root: union root, defaulted branch": {
+    "accepted": {
+      "content": [
+        {
+          "text": "{\n  \"ok\": true\n}",
+          "type": "text"
+        }
+      ],
+      "handlerSaw": {
+        "fuzzy": false,
+        "mode": "byName",
+        "name": "ada"
+      },
+      "structuredContent": {
+        "ok": true
+      }
+    }
+  },
+  "contract_union_root: union root, discriminator in another case": {
     "accepted": {
       "content": [
         {

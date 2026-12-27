@@ -346,6 +346,8 @@ export const CASES: readonly MatrixCase[] = [
   ['contract_probe', 'null for a required field', { query: null }],
   ['contract_probe', 'empty string on an optional field', { query: 'x', note: '' }],
   ['contract_probe', 'empty-string sentinel', { query: 'x', region: '' }],
+  ['contract_probe', 'empty string an optional field refuses', { query: 'x', maxResults: '' }],
+  ['contract_probe', 'empty string a defaulted field refuses', { query: 'x', limit: '' }],
   ['contract_probe', 'value outside the sentinel union', { query: 'x', region: 'mars' }],
   ['contract_probe', 'record value of the wrong type', { query: 'x', weights: { a: 'high' } }],
   [
@@ -353,12 +355,32 @@ export const CASES: readonly MatrixCase[] = [
     'nested union, unknown discriminator',
     { query: 'x', shape: { kind: 'hexagon', side: 1 } },
   ],
+  [
+    'contract_probe',
+    'enum option in another case',
+    { query: 'x', filter: { field: 'a', op: 'EQ' } },
+  ],
+  [
+    'contract_probe',
+    'nested union, discriminator in another case',
+    { query: 'x', shape: { kind: 'CIRCLE', radius: 1 } },
+  ],
   ['contract_probe', 'arguments not an object', ['x']],
   ['contract_probe', 'eleven wrong-type tags', { query: 'x', tags: Array(11).fill(true) }],
   ['contract_missing', 'unknown tool', { query: 'x' }],
   ['contract_union_root', 'union root, defaulted branch', { mode: 'byName', name: 'ada' }],
   ['contract_union_root', "union root, the other branch's field", { mode: 'byId', name: 'ada' }],
   ['contract_union_root', 'union root, unknown discriminator', { mode: 'byEmail' }],
+  [
+    'contract_union_root',
+    'union root, discriminator in another case',
+    { mode: 'BYNAME', name: 'ada' },
+  ],
+  [
+    'contract_union_root',
+    'empty string a defaulted field refuses, on a tool not declared read-only',
+    { mode: 'byName', name: 'ada', fuzzy: '' },
+  ],
   ['contract_open_root', 'open root, undeclared key', { id: 'r1', extra: true }],
   ['contract_disabled', 'disabled tool', {}],
 ];

@@ -23,7 +23,6 @@ import {
 import { argumentRejection } from './rejection.js';
 import {
   applyRepairs,
-  type CoercionKind,
   heldRepairs,
   type RepairedArguments,
   repairAsSent,
@@ -31,6 +30,7 @@ import {
   sameValue,
 } from './repair.js';
 import { countCoerced, recordPrevalidation } from './telemetry.js';
+import type { CoercionKind } from './valueRepair.js';
 
 /** What {@link parseToolArguments} needs beyond the definition and the arguments. */
 export interface ParseToolArgumentsOptions {
@@ -69,13 +69,15 @@ export interface ParseToolArgumentsOptions {
  * {@link prevalidateToolArguments} drops client-added keys (#453) and rewrites
  * key aliases (#452); after a failure — and only then —
  * {@link repairRepresentations} undoes a stringified array or object, an
- * integer sent for a string, a string sent for a number or boolean, or a lone
- * string sent for an array, and deletes `null` sent for an optional field, at
+ * integer sent for a string, a string sent for a number or boolean, a lone
+ * string sent for an array, an option sent in another case or padded, or
+ * whitespace around a string a check on its text refused, and deletes `null`,
+ * or `""` on a read-only tool, sent for an optional field, at
  * the paths {@link renderedIssues} names — inside a union field's one surviving
  * branch (#570), at a discriminator or literal tag no variant accepts (#714),
  * and inside a `z.preprocess()` output (#599) included — and the
- * arguments are parsed once more (#234, #479, #487, #707, #602, #616), the
- * repair kept only if the author's own schema now accepts it. The repair
+ * arguments are parsed once more (#234, #479, #487, #707, #602, #616, #933,
+ * #938, #939), the repair kept only if the author's own schema now accepts it. The repair
  * 0.13.13 made, of Zod's own issues in the arguments as sent
  * ({@link repairAsSent}), is parsed before it, so every call that repair
  * validated keeps its value. Every path the
@@ -204,9 +206,14 @@ type ParsedAttempt =
  * substitution last — with the original repairs no rendered issue reached,
  * then, when that fails, without them; arguments equal to the original
  * repair's are not parsed again, and a substitution every transform refused,
- * which leaves the arguments as sent, is not parsed at all. Only the first
- * substitution's parse can be the rejection, since only its repairs sit where
- * the issues name values.
+ * which leaves the arguments as sent, is not parsed at all. A string respelled
+ * beside another repair is left as sent for a first run of the last two steps:
+ * a union branch can refuse a string that the branch the other repairs select
+ * takes, and a string they alone make valid is never changed (#938, #939). A
+ * `""` that would be deleted is left as sent for that run and for one with the
+ * respelled strings, so deleting blanks changes no call valid without it (#933).
+ * Only the substitution that holds every repair can be the rejection, since
+ * only its repairs sit where the issues name values.
  *
  * A call that still fails is rejected from the attempt's arguments with only
  * the repairs that held applied (#706) — those {@link heldRepairs} finds no
@@ -246,31 +253,29 @@ function repairAttempt(
   const parseRepaired = (repaired: unknown) =>
     original && sameValue(repaired, original.args) ? originalParse : reparse(def, repaired);
 
+  const readOnly = def.annotations?.readOnlyHint === true;
   // The original repair, when it is every repair the substitution would make, is the substitution.
   const repair: RepairedArguments =
     original?.exhaustive && readsAsSent(def.input)
       ? original
-      : repairRepresentations(args, renderedIssues(error.issues), def.input, transforms, original);
-  if (repair.inPlace) {
-    const placed = parseRepaired(repair.inPlace.args);
-    if (placed?.success) return { success: true, data: placed.data, coerced: repair.inPlace.kinds };
+      : repairRepresentations(
+          args,
+          renderedIssues(error.issues),
+          def.input,
+          transforms,
+          { blankAsUnset: readOnly && options?.blankAsUnset !== false, readOnly },
+          original,
+        );
+  for (const asSpelled of repair.asSpelled ?? []) {
+    const parsed = parsePlacements(asSpelled, args, parseRepaired);
+    if (parsed?.success) return parsed;
   }
-  // No repair, or each one below a transform that refused it: the first parse read these arguments.
-  if (repair.repairs.length === 0 || sameValue(repair.args, args)) return asSent;
-  const retried = parseRepaired(repair.args);
-  if (retried?.success) return { success: true, data: retried.data, coerced: repair.kinds };
-  if (repair.unaided) {
-    const unaided = parseRepaired(repair.unaided.args);
-    if (unaided?.success) {
-      return { success: true, data: unaided.data, coerced: repair.unaided.kinds };
-    }
-  }
-  if (!retried) return asSent;
+  const repaired = parsePlacements(repair, args, parseRepaired);
+  if (!repaired) return asSent;
+  if (repaired.success) return repaired;
 
-  const held = heldRepairs(repair.repairs, retried.error.issues);
-  if (held.length === repair.repairs.length) {
-    return { success: false, args: repair.args, error: retried.error };
-  }
+  const held = heldRepairs(repair.repairs, repaired.error.issues);
+  if (held.length === repair.repairs.length) return repaired;
   if (held.length === 0) return asSent;
   const reported = applyRepairs(args, held);
   const reparsed = reparse(def, reported);
@@ -280,10 +285,37 @@ function repairAttempt(
 }
 
 /**
+ * Parses one repair's placements of `sent`, in the order {@link repairAttempt}
+ * gives, and returns the first the schema accepts, or else the substitution's
+ * failure — `undefined` when the schema threw on it, or when it leaves the
+ * arguments as sent, which the first parse already read: nothing was repaired,
+ * or every repair sits below a transform that refused it.
+ */
+function parsePlacements(
+  repair: RepairedArguments,
+  sent: unknown,
+  parse: (args: unknown) => InputParse | undefined,
+): ParsedAttempt | undefined {
+  const { args, inPlace, kinds, repairs, unaided } = repair;
+  if (inPlace) {
+    const placed = parse(inPlace.args);
+    if (placed?.success) return { success: true, data: placed.data, coerced: inPlace.kinds };
+  }
+  if (repairs.length === 0 || sameValue(args, sent)) return;
+  const substituted = parse(args);
+  if (substituted?.success) return { success: true, data: substituted.data, coerced: kinds };
+  if (unaided) {
+    const alone = parse(unaided.args);
+    if (alone?.success) return { success: true, data: alone.data, coerced: unaided.kinds };
+  }
+  return substituted && { success: false, args, error: substituted.error };
+}
+
+/**
  * Parses repaired arguments, or `undefined` when the author's schema throws on
  * them: a check written for the values a valid call carries can throw on a
- * repaired one, such as an optional field's `undefined` once its `null` is
- * deleted.
+ * repaired one, such as an optional field's `undefined` once its `null` or `""`
+ * is deleted.
  */
 function reparse(def: AnyToolDefinition, args: unknown): InputParse | undefined {
   try {

@@ -30,7 +30,12 @@ import type { z } from 'zod';
 import type { Context } from '@/core/context.js';
 import type { AnyToolDefinition } from '@/mcp-server/tools/utils/toolDefinition.js';
 import type { StorageService } from '@/storage/core/StorageService.js';
-import type { FetchMockHarness, MockContextOptions, MockSession } from './index.js';
+import type {
+  FetchMockHarness,
+  MockContextOptions,
+  MockSession,
+  RunToolContractOptions,
+} from './index.js';
 import {
   createFetchMock,
   createInMemoryStorage,
@@ -155,12 +160,14 @@ export interface ToolContractErrorCase<TDefinition extends AnyToolDefinition> {
   reason?: string;
 }
 
-/** Cases and shared context for {@link toolContractSuite}. */
+/** Cases, and the context and input switches they share, for {@link toolContractSuite}. */
 export interface ToolContractSuiteOptions<TDefinition extends AnyToolDefinition> {
   /** Context defaults merged into every case. */
   context?: MockContextOptions;
   /** Expected handler failures and their public error envelopes. */
   errors?: readonly ToolContractErrorCase<TDefinition>[];
+  /** The switches the server passes to `createApp({ input })`, applied to every case's arguments. */
+  input?: RunToolContractOptions['input'];
   /** Schema-valid successful invocations. At least one is recommended. */
   success: readonly ToolContractSuccessCase<TDefinition>[];
 }
@@ -206,6 +213,7 @@ export function toolContractSuite<TDefinition extends AnyToolDefinition>(
         const context = mergeContextOptions(options.context, successCase.context);
         const result = await runToolContract(definition, successCase.input, {
           ...(context && { context }),
+          ...(options.input && { input: options.input }),
         });
 
         // `runToolContract` already parsed the output and the enrichment as production does.
@@ -223,6 +231,7 @@ export function toolContractSuite<TDefinition extends AnyToolDefinition>(
         const context = mergeContextOptions(options.context, errorCase.context);
         const result = await runToolContract(definition, errorCase.input, {
           ...(context && { context }),
+          ...(options.input && { input: options.input }),
         });
         const error = (
           result.structuredContent as {

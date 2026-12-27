@@ -201,6 +201,22 @@ export function objectSchemaAt(
 }
 
 /**
+ * The schema an argument path lands on, wrappers included: the one that
+ * validates the value there by itself, apart from any rule of an object or
+ * list around it. Descends as {@link objectSchemaAt} does, so a path two
+ * options of a plain union resolve, or one into an intersection, lands on
+ * nothing.
+ */
+export function schemaAt(
+  schema: unknown,
+  path: readonly PropertyKey[],
+  value: unknown,
+  transforms: TransformCache = new Map(),
+): ZodType | undefined {
+  return walkTo(schema, path, 0, value, transforms, (node) => node as ZodType);
+}
+
+/**
  * Whether any schema an argument path can land on routes its value through a
  * transform ({@link routesThroughPipe}). Descends as {@link objectSchemaAt}
  * does, and a key no `z.object()` declares lands on the author's `.catchall()`

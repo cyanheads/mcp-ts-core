@@ -43,7 +43,10 @@ import {
   readSignal,
 } from '@/mcp-server/inputRequired.js';
 import { fromProtocolError, urlElicitationHandback } from '@/mcp-server/protocolError.js';
-import { parseToolArguments } from '@/mcp-server/tools/utils/arguments/index.js';
+import {
+  type InputHandlingOptions,
+  parseToolArguments,
+} from '@/mcp-server/tools/utils/arguments/index.js';
 import type { AnyToolDefinition } from '@/mcp-server/tools/utils/toolDefinition.js';
 import {
   buildToolSuccessResult,
@@ -562,6 +565,12 @@ export function createFetchMock(
 export interface RunToolContractOptions {
   /** Context capabilities and identity supplied to the handler. */
   context?: MockContextOptions;
+  /**
+   * The switches the server passes to `createApp({ input })`, so arguments are
+   * dropped, renamed, repaired, and rejected as its deployment does. Every stage
+   * is on when unset, as in a server that sets none.
+   */
+  input?: InputHandlingOptions;
 }
 
 /**
@@ -577,16 +586,17 @@ export interface RunToolContractOptions {
  * `content[]` terms line stop at `reason` / `retryable`.
  *
  * Arguments that fail the `input` schema are rejected through
- * `parseToolArguments` — the same call the production handler factory makes —
- * and resolved against the definition's `errors[]` as the factory resolves
- * them, so the envelope is `InvalidParams` (`-32602`) with the tool-naming
- * message a client receives, not a `ValidationError` the wire never carries.
- * An output that breaks the `output` or `enrichment` schema fails as the
- * factory's `InternalError` (`-32603`) naming that contract. An SDK
- * `ProtocolError` the handler throws keeps its code, message, and object
- * `data`, as in production, except a URL elicitation (`-32042`): production
- * hands that back to the SDK as a protocol error, so the runner rejects with
- * the `ProtocolError` production hands back, minus `data.requestId`.
+ * `parseToolArguments` — the same call the production handler factory makes,
+ * under the switches passed as `options.input` — and resolved against the
+ * definition's `errors[]` as the factory resolves them, so the envelope is
+ * `InvalidParams` (`-32602`) with the tool-naming message a client receives, not
+ * a `ValidationError` the wire never carries. An output that breaks the
+ * `output` or `enrichment` schema fails as the factory's `InternalError`
+ * (`-32603`) naming that contract. An SDK `ProtocolError` the handler throws
+ * keeps its code, message, and object `data`, as in production, except a URL
+ * elicitation (`-32042`): production hands that back to the SDK as a protocol
+ * error, so the runner rejects with the `ProtocolError` production hands back,
+ * minus `data.requestId`.
  *
  * A `ctx.requestInput(...)` round is no failure and no `CallToolResult`:
  * production returns its `input_required` result, so the runner rejects with
@@ -618,7 +628,9 @@ export async function runToolContract<TDefinition extends AnyToolDefinition>(
 
   let validatedInput: z.infer<TDefinition['input']>;
   try {
-    validatedInput = parseToolArguments(definition, input);
+    validatedInput = parseToolArguments(definition, input, {
+      ...(options.input && { input: options.input }),
+    });
   } catch (error) {
     // Resolved against `errors[]` as the factory resolves every failure it reports (#856).
     const { failure } = resolveDeclaredFailure(

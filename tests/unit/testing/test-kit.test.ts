@@ -7,6 +7,7 @@ import v8 from 'node:v8';
 import vm from 'node:vm';
 import { afterEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
+import type { InputHandlingOptions } from '@/mcp-server/tools/utils/arguments/index.js';
 import { tool } from '@/mcp-server/tools/utils/toolDefinition.js';
 import {
   createFetchMock,
@@ -602,6 +603,49 @@ describe('runToolContract', () => {
     expect(result.content).toEqual([
       { type: 'text', text: 'Error: Upstream failed.\n\n(reason upstream_down)' },
     ]);
+  });
+
+  describe("a server's input switches", () => {
+    const paged = tool('contract_paged', {
+      description: 'Contract with an optional page size.',
+      annotations: { readOnlyHint: true },
+      input: z.object({ pageSize: z.number().int().optional().describe('Page size.') }),
+      output: z.object({ size: z.number().describe('Resolved page size.') }),
+      handler: (input) => ({ size: input.pageSize ?? 10 }),
+      format: (result) => [{ type: 'text', text: `**${result.size}** per page` }],
+    });
+
+    it.each<
+      [label: string, switches: InputHandlingOptions, args: Record<string, unknown>, size: number]
+    >([
+      ['coerce: false', { coerce: false }, { pageSize: '5' }, 5],
+      ['blankAsUnset: false', { blankAsUnset: false }, { pageSize: '' }, 10],
+      ['caseStyleAliases: false', { caseStyleAliases: false }, { page_size: 5 }, 5],
+      ['ignoreKeys: false', { ignoreKeys: false }, { pageSize: 5, _meta: {} }, 5],
+    ])('rejects under %s a call the defaults accept', async (_label, input, args, size) => {
+      const byDefault = await runToolContract(paged, args);
+      const switched = await runToolContract(paged, args, { input });
+
+      expect(byDefault.structuredContent).toEqual({ size });
+      expect(byDefault.content).toEqual([{ type: 'text', text: `**${size}** per page` }]);
+      expect(switched).toMatchObject({
+        isError: true,
+        structuredContent: {
+          error: { code: JsonRpcErrorCode.InvalidParams, data: { reason: 'invalid_arguments' } },
+        },
+      });
+    });
+
+    it('drops a key the server added to ignoreKeys, beside a handler context', async () => {
+      const args = { pageSize: 5, clientNote: 'x' };
+      const listed = await runToolContract(paged, args as never, {
+        context: { tenantId: 'tenant-a' },
+        input: { ignoreKeys: ['clientNote'] },
+      });
+
+      expect(listed.structuredContent).toEqual({ size: 5 });
+      expect(await runToolContract(paged, args as never)).toMatchObject({ isError: true });
+    });
   });
 
   it('turns a formatter failure into an error envelope', async () => {

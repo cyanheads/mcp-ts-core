@@ -26,7 +26,7 @@ import {
 import { createCounter } from '@/utils/telemetry/metrics.js';
 import type { AnyToolDefinition } from '../toolDefinition.js';
 import type { AliasKind, PrevalidatedArguments } from './prevalidation.js';
-import { COERCION_KINDS, type CoercionKind } from './repair.js';
+import { COERCION_KINDS, type CoercionKind } from './valueRepair.js';
 
 let ignoredKeyCounter: Counter | undefined;
 let aliasedCounter: Counter | undefined;

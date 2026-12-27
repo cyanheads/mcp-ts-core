@@ -1,48 +1,56 @@
 /**
  * @fileoverview Representation repair, the one stage of tool argument handling
  * that runs after a failed parse: each value the rejection names is read for a
- * known encoding slip, the repairs are written onto a copy of the arguments,
- * and a failed re-parse is checked for which repairs held.
+ * known encoding slip (`valueRepair.ts`), the repairs are written onto a copy
+ * of the arguments, and a failed re-parse is checked for which repairs held.
  * @module src/mcp-server/tools/utils/arguments/repair
  */
 
 import type { ZodType } from 'zod';
 
+import { isHeaderDesignated } from '../headerParam.js';
 import {
   argumentAt,
   objectSchemaAt,
   routesThroughPipeAt,
+  schemaAt,
   stepAlong,
   type TransformCache,
   type TransformSite,
 } from '../schemaShape.js';
 import type { ToolInputSchema } from '../toolDefinition.js';
 import type { ArgumentIssue, LocatedIssue } from './issues.js';
+import {
+  COERCION_KINDS,
+  type CoercionKind,
+  type DeletionKind,
+  opensJson,
+  refusedCheck,
+  repairValue,
+  type ValueRepair,
+} from './valueRepair.js';
 
 /**
- * The repairs {@link repairRepresentations} performs, as `mcp.input.coercion`
- * labels them, in the order a call's debug log names them — paired with how
- * that log reads each one.
+ * What a tool's definition and the server's switches let
+ * {@link repairRepresentations} do that the schema alone does not settle.
  */
-export const COERCION_KINDS = {
-  stringified_array: 'a stringified array',
-  stringified_object: 'a stringified object',
-  integer_as_string: 'an integer sent for a string',
-  string_as_number: 'a string sent for a number',
-  string_as_boolean: 'a string sent for a boolean',
-  string_as_array: 'a string sent for an array',
-  null_as_absent: 'null sent for an optional field',
-} as const;
-
-/** One repair {@link repairRepresentations} can perform. */
-export type CoercionKind = keyof typeof COERCION_KINDS;
+export interface RepairGates {
+  /**
+   * `""` at an optional key whose field refuses it may be deleted: the
+   * definition declares `readOnlyHint: true` and the server left the switch on.
+   */
+  readonly blankAsUnset: boolean;
+  /** The definition declares `readOnlyHint: true`, so a string an author's own check refused may be trimmed. */
+  readonly readOnly: boolean;
+}
 
 /**
  * One value {@link repairRepresentations} repaired: where it sits, what the
- * caller sent there, and what replaces it — or, for `null_as_absent`, that the
- * key is deleted. {@link applyRepairs} writes any set of them onto the caller's
- * arguments, so a parse can be retried with only some of a call's repairs
- * applied, and leaving a deletion out of the set keeps the caller's `null`.
+ * caller sent there, and what replaces it — or, for a {@link DeletionKind},
+ * that the key is deleted. {@link applyRepairs} writes any set of them onto the
+ * caller's arguments, so a parse can be retried with only some of a call's
+ * repairs applied, and leaving a deletion out of the set keeps the value the
+ * caller sent.
  *
  * A value below a `z.preprocess()` or a `.transform().pipe()` sits in what the
  * transform made of the argument, not in the argument itself (#599): `within`
@@ -50,20 +58,17 @@ export type CoercionKind = keyof typeof COERCION_KINDS;
  * its output.
  */
 export type Repair = (
-  | {
-      readonly kind: Exclude<CoercionKind, 'null_as_absent'>;
+  | (ValueRepair & {
       /** The full argument path the value sits at. */
       readonly path: readonly PropertyKey[];
       /** The value at `path` — the caller's own, or a transform's output there. */
       readonly sent: unknown;
-      /** The value that replaces it. */
-      readonly value: unknown;
-    }
+    })
   | {
-      readonly kind: 'null_as_absent';
+      readonly kind: DeletionKind;
       /** The full argument path of the key that is deleted. */
       readonly path: readonly PropertyKey[];
-      readonly sent: null;
+      readonly sent: '' | null;
     }
 ) & {
   /** The transforms above `path`, outermost first; absent when there are none. */
@@ -91,6 +96,15 @@ export interface OriginalRepair {
 export interface RepairedArguments {
   /** The repaired arguments — the input itself when nothing was repairable. */
   readonly args: unknown;
+  /**
+   * The same repairs with some strings left as sent: first without those that
+   * respell a string or delete `""`, then, when both were made, without the
+   * deletions alone. Present only when one was made; {@link parseToolArguments}
+   * parses these in order before the rest, so a string the other repairs alone
+   * make valid reaches the handler as sent, and a `""` is deleted only from a
+   * call nothing else makes valid.
+   */
+  readonly asSpelled?: readonly RepairedArguments[];
   /**
    * The arguments with each repair below a transform written in place instead
    * — at its issue path in the arguments as sent, never into the transform's
@@ -122,11 +136,13 @@ export interface RepairedArguments {
  * what it encodes (#234, #479), a safe integer where a string was expected
  * becomes its decimal string (#487), a string where only numbers or booleans
  * are accepted becomes the one it spells (#707), a lone string where an array
- * was expected becomes its only element (#602), and `null` at a key the
- * enclosing `z.object()` of `input` declares optional is deleted (#616). That
- * deletion is the only key change: no key is added or renamed, none is dropped
- * but a `null`-valued one, and a value no issue points at is returned
- * untouched.
+ * was expected becomes its only element (#602), a string naming one listed
+ * option in another case or padded becomes that option (#938), a string only
+ * its surrounding whitespace fails is trimmed (#939), and `null` (#616), or `""`
+ * on a read-only tool (#933), at a key the enclosing `z.object()` of `input`
+ * declares optional is deleted. That deletion is the only key change: no key is
+ * added or renamed, none is dropped but one holding `null` or `""`, and a value
+ * no issue points at is returned untouched.
  *
  * **`null` means unset only where the schema says so.** The key must be one
  * the enclosing object declares — resolved by {@link objectSchemaAt}, through
@@ -137,6 +153,12 @@ export interface RepairedArguments {
  * whose key set is the meaning, so none is deleted. The value, not the issue
  * code, is the trigger: `null` on an optional enum fails as `invalid_value`,
  * whose message never says `null`.
+ *
+ * **`""` means unset by the same test, where `gates.blankAsUnset` allows it.**
+ * Form clients send it for every text field left empty. An omitted field can
+ * widen what a write touches, so only a tool declaring `readOnlyHint: true`
+ * has a blank deleted. A string of whitespace is never one: a field may take it
+ * literally, as a separator.
  *
  * **Targeted, not a full walk.** A rejection names exactly the values the schema
  * could not accept, and repairing anything else loses repairs that should have
@@ -177,7 +199,8 @@ export interface RepairedArguments {
  * rejection reports it, the tag's repair held (#706).
  *
  * `JSON.parse` is the exact inverse of the `JSON.stringify` that produced a
- * string, and `String(n)` of a safe integer is the digits the caller sent, so
+ * string, `String(n)` of a safe integer is the digits the caller sent, and a
+ * respelled string equals the one sent but for case and outer whitespace, so
  * each repair undoes a known encoding rather than matching a nearest candidate —
  * the distinction that makes it safe where nearest-key matching is not (#232).
  * Safety does not rest on that alone: {@link parseToolArguments} runs this only
@@ -194,6 +217,19 @@ export interface RepairedArguments {
  * intersection, or an option whose own tag the caller sent wrong — the tag
  * itself included, so `"1"` stays a string where one branch types its tag
  * through a `z.preprocess()`.
+ *
+ * **A string is respelled last, and only as the caller would resend it.** An
+ * option's own spelling (#938) and a trimmed string (#939) are read as the
+ * other string kinds are, never at a field that routes through a transform, and
+ * under three more gates. Neither is made at a property `headerParam()`
+ * designates ({@link isHeaderDesignated}), whose header already carried the
+ * value as sent, nor is `""` deleted there. A trim where only an author's own
+ * check refused the string needs `gates.readOnly` and that check to be the
+ * string's own ({@link ownCheckRefuses}): a check that says nothing of why it
+ * failed can cap a message's bytes, and a tool that writes would then store text
+ * the caller never sent. And both give way to every other repair: they take only
+ * a path no other repair claimed, and `asSpelled` holds the other repairs
+ * without them, parsed first. A deleted `""` gives way to those and to these.
  *
  * **A value inside a transform's output (#599).** Below a `z.preprocess()` or
  * a `.transform().pipe()`, an issue path runs through what the transform made
@@ -248,10 +284,12 @@ export function repairRepresentations(
   issues: readonly LocatedIssue[],
   input: ToolInputSchema,
   transforms: TransformCache,
+  gates: RepairGates,
   original?: OriginalRepair,
 ): RepairedArguments {
-  let repairs: Repair[] = [];
-  let inPlace: Repair[] = [];
+  const found: Repair[] = [];
+  const foundInPlace: Repair[] = [];
+  const respellings: Respelling[] = [];
   const marks: PathMark = {};
   const strayed: Stray[] = [];
   const originals = original?.repairs ?? [];
@@ -268,63 +306,101 @@ export function repairRepresentations(
     } else if (!mark.placed) {
       const repair = inPlaceRepair(stepAlong(args, path), path, issue);
       if (repair) {
-        inPlace.push(repair);
+        foundInPlace.push(repair);
         mark.placed = true;
       }
     }
     if (mark.claimed || !at.known) continue;
     const within = at.sites.length > 0 ? { within: at.sites } : undefined;
     const sent = at.value;
-    if (sent === null) {
-      if (!unsetAt(input, args, path, transforms)) continue;
-      repairs.push({ kind: 'null_as_absent', path, sent, ...within });
+    if (sent === null || (sent === '' && gates.blankAsUnset)) {
+      if (!unsetAt(input, args, path, sent, transforms)) continue;
+      if (sent === '' && isHeaderDesignated(input, path)) continue;
+      const kind = sent === null ? 'null_as_absent' : 'blank_as_absent';
+      found.push({ kind, path, sent, ...within });
     } else {
       const repair = repairValue(sent, issue);
       if (!repair) continue;
+      if (RESPELLS_A_STRING.has(repair.kind)) {
+        respellings.push({ issue, mark, repair: { ...repair, path, sent, ...within }, tag });
+        continue;
+      }
       if (READS_A_STRING.has(repair.kind) && routesThroughPipeAt(input, path, args, transforms)) {
         continue;
       }
       // The next original repair, where this one is it: the same kind and value at Zod's own issue path.
       const next = originals[matched];
       if (!within && next && sameWrite(next, path, repair)) {
-        repairs.push(next);
+        found.push(next);
         matched++;
       } else {
-        repairs.push({ kind: repair.kind, path, sent, value: repair.value, ...within });
+        found.push({ kind: repair.kind, path, sent, value: repair.value, ...within });
       }
-      if (tag && selectsRival(tag, repair.value)) strayed.push({ at: tag.at, path });
+      const stray = tag && strayedTag(tag, path, repair);
+      if (stray) strayed.push(stray);
     }
     mark.claimed = true;
   }
-  if (strayed.length > 0) {
-    const leftBehind = belowStrayedBranch(strayed);
-    repairs = repairs.filter((repair) => !leftBehind(repair.path));
-    inPlace = inPlace.filter((repair) => !leftBehind(repair.path));
+  // Only then the strings another spelling fits, at the paths no other repair took.
+  for (const { issue, mark, repair, tag } of respellings) {
+    const { kind, path, sent } = repair;
+    if (mark.claimed || isHeaderDesignated(input, path)) continue;
+    if (routesThroughPipeAt(input, path, args, transforms)) continue;
+    const trimsPastCheck = kind === 'padded_string' && refusedCheck(issue) === 'custom';
+    if (
+      trimsPastCheck &&
+      !(gates.readOnly && ownCheckRefuses(input, args, path, sent, transforms))
+    ) {
+      continue;
+    }
+    found.push(repair);
+    const stray = tag && strayedTag(tag, path, repair);
+    if (stray) strayed.push(stray);
+    mark.claimed = true;
   }
-  const rendered = repairs;
-  // A read here took up every original repair, so none is left for the rendered issues to lack.
-  if (matched < originals.length) {
-    repairs = withOriginal(repairs, originals, marks, (path) => {
-      const at = argumentAt(input, path, args, transforms);
-      return at.known && at.sites.length === 0;
-    });
-  }
-  const result: RepairedArguments = {
-    ...(original && sameRepairs(repairs, original.repairs)
-      ? original
-      : {
-          args: repairs.length === 0 ? args : applyRepairs(args, repairs),
-          kinds: kindsOf(repairs),
-          repairs,
-        }),
-    ...unaidedBy(args, rendered, repairs),
+
+  /** The repairs found whose kind `takes`, written in each placement. */
+  const write = (takes: (kind: CoercionKind) => boolean): RepairedArguments => {
+    const strays = strayed.filter(({ kind }) => takes(kind));
+    const leftBehind = belowStrayedBranch(strays.filter(({ leaves }) => leaves === 'all'));
+    const yieldsAt = belowStrayedBranch(strays);
+    const kept = ({ kind, path }: Repair) =>
+      takes(kind) && !(YIELDS.has(kind) ? yieldsAt : leftBehind)(path);
+    const rendered = found.filter(kept);
+    // Where a read above took up every original repair, none is left for the rendered issues to lack.
+    const repairs =
+      matched === originals.length
+        ? rendered
+        : withOriginal(rendered, originals, marks, (path) => {
+            const at = argumentAt(input, path, args, transforms);
+            return at.known && at.sites.length === 0;
+          });
+    const result: RepairedArguments = {
+      ...(original && sameRepairs(repairs, original.repairs)
+        ? original
+        : {
+            args: repairs.length === 0 ? args : applyRepairs(args, repairs),
+            kinds: kindsOf(repairs),
+            repairs,
+          }),
+      ...unaidedBy(args, rendered, repairs),
+    };
+    const inPlace = foundInPlace.filter(kept);
+    if (inPlace.length === 0) return result;
+    const placedRepairs = [...result.repairs.filter(({ within }) => !within), ...inPlace];
+    const writtenInPlace = applyRepairs(args, placedRepairs);
+    // Where the transform leaves every value at its own position, both placements are one parse.
+    if (sameValue(writtenInPlace, result.args)) return result;
+    return { ...result, inPlace: { args: writtenInPlace, kinds: kindsOf(placedRepairs) } };
   };
-  if (inPlace.length === 0) return result;
-  const placedRepairs = [...result.repairs.filter(({ within }) => !within), ...inPlace];
-  const writtenInPlace = applyRepairs(args, placedRepairs);
-  // Where the transform leaves every value at its own position, both placements are one parse.
-  if (sameValue(writtenInPlace, result.args)) return result;
-  return { ...result, inPlace: { args: writtenInPlace, kinds: kindsOf(placedRepairs) } };
+
+  const repaired = write(() => true);
+  const respells = found.some(({ kind }) => RESPELLS_A_STRING.has(kind));
+  const blanks = found.some(({ kind }) => kind === 'blank_as_absent');
+  if (!respells && !blanks) return repaired;
+  const asSpelled = [write((kind) => !YIELDS.has(kind))];
+  if (respells && blanks) asSpelled.push(write((kind) => kind !== 'blank_as_absent'));
+  return { ...repaired, asSpelled };
 }
 
 /** Whether `repairs` are `original`'s, repair for repair. */
@@ -421,7 +497,7 @@ function unaidedBy(
 interface ValueRead {
   readonly issue: ArgumentIssue;
   readonly path: readonly PropertyKey[];
-  /** Present for an entry with {@link LocatedIssue.rivals}: what {@link selectsRival} reads. */
+  /** Present for an entry with {@link LocatedIssue.rivals}: what {@link strayedTag} reads. */
   readonly tag?: RivalTag;
 }
 
@@ -439,10 +515,21 @@ interface RivalTag {
   readonly rivals: readonly ArgumentIssue[];
 }
 
-/** A tag repair that selects a dropped branch: the union at `at`, and the tag's path. */
+/** A tag repair that selects a dropped branch: the union at `at`, the repair's kind, and the tag's path. */
 interface Stray {
   readonly at: readonly PropertyKey[];
+  readonly kind: CoercionKind;
+  /** Which other repairs below the union are dropped with it ({@link strayedTag}). */
+  readonly leaves: 'all' | 'yielding';
   readonly path: readonly PropertyKey[];
+}
+
+/** A string {@link repairRepresentations} could respell, held until every other repair has claimed its path. */
+interface Respelling {
+  readonly issue: ArgumentIssue;
+  readonly mark: PathMark;
+  readonly repair: Extract<Repair, ValueRepair>;
+  readonly tag: RivalTag | undefined;
 }
 
 /**
@@ -543,24 +630,39 @@ function markedAt(root: PathMark, path: readonly PropertyKey[]): PathMark | unde
 }
 
 /**
- * Whether a repaired tag is a value its own branch's literal refuses and a
- * dropped branch's literal takes: `"2"` repaired to `2` where the lifted branch
- * is tagged `1` and a dropped one `2`. The dropped branch failed on that tag
- * alone, so the repaired call selects it, and every other repair the lifted
- * branch's issues asked for belongs to a branch the call no longer selects —
- * one that would turn `id: 7`, valid in the selected branch, into `"7"`.
+ * The {@link Stray} a repaired tag makes where a dropped branch's literal takes
+ * it: `"2"` repaired to `2` where the lifted branch is tagged `1` and a dropped
+ * one `2`. The dropped branch failed on that tag alone, so it takes the rest of
+ * the value as sent, and the other repairs the lifted branch's issues asked for
+ * are not its own:
+ *
+ * - `'all'` of them go where the call no longer selects the lifted branch,
+ *   whose literal refuses the tag: one would turn `id: 7`, valid in the selected
+ *   branch, into `"7"`. So they do beside a respelled tag
+ *   ({@link RESPELLS_A_STRING}), whichever way the lifted branch types it: the
+ *   dropped branch takes the call as it takes one sent with the tag spelled
+ *   right.
+ * - The `'yielding'` ones ({@link YIELDS}) go where the lifted branch takes the
+ *   tag too, as a `z.number()` one does. Either branch may then be the one
+ *   selected, and a string one of them takes as sent is never changed.
  */
-function selectsRival({ own, rivals }: RivalTag, value: unknown): boolean {
+function strayedTag(
+  { at, own, rivals }: RivalTag,
+  path: readonly PropertyKey[],
+  { kind, value }: ValueRepair,
+): Stray | undefined {
   const takes = (literal: ArgumentIssue) =>
     literal.code === 'invalid_value' && literal.values.includes(value as never);
-  return own.code === 'invalid_value' && !takes(own) && rivals.some(takes);
+  if (!rivals.some(takes)) return;
+  const leavesOwn = RESPELLS_A_STRING.has(kind) || (own.code === 'invalid_value' && !takes(own));
+  return { at, kind, leaves: leavesOwn ? 'all' : 'yielding', path };
 }
 
 /**
  * Whether a repair's path lies below a union in `strayed` other than at that
- * union's tag — a repair {@link selectsRival} says belongs to a branch the call
- * no longer selects. The unions are held as a tree of their paths, so each
- * question costs the depth of the path asked about.
+ * union's tag — a repair {@link strayedTag} says the call goes without. The
+ * unions are held as a tree of their paths, so each question costs the depth of
+ * the path asked about.
  */
 function belowStrayedBranch(strayed: readonly Stray[]): (path: readonly PropertyKey[]) => boolean {
   interface Node {
@@ -731,15 +833,18 @@ function asUnionIssue(issue: ArgumentIssue, rivals: readonly ArgumentIssue[]): A
 }
 
 /**
- * Whether `null` at `path` means the key is unset: the enclosing `z.object()`
- * declares the key, and its field refuses `null` but accepts `undefined`
+ * Whether `sent` at `path` means the key is unset: the enclosing `z.object()`
+ * declares the key, and its field refuses `sent` but accepts `undefined`
  * (`.optional()`, `.default()`). `.exactOptional()` fails the second test even
- * though its object accepts the key absent, so its `null` keeps the rejection.
+ * though its object accepts the key absent, so the value there keeps its
+ * rejection. The field is asked by itself, so a value it accepts is never read
+ * as unset over a rule of the object around it.
  */
 function unsetAt(
   input: ToolInputSchema,
   args: unknown,
   path: readonly PropertyKey[],
+  sent: '' | null,
   transforms: TransformCache,
 ): boolean {
   const key = path.at(-1);
@@ -749,20 +854,30 @@ function unsetAt(
   const field = shape[key] as ZodType;
   /**
    * An author check or transform that throws on `undefined` throws for the
-   * omitted key too; here it only means the `null` keeps its rejection.
+   * omitted key too; here it only means the value keeps its rejection.
    */
   try {
-    return !field.safeParse(null).success && field.safeParse(undefined).success;
+    return !field.safeParse(sent).success && field.safeParse(undefined).success;
   } catch {
     return false;
   }
 }
 
 /**
+ * The kinds that replace a string with another string: a listed option's own
+ * spelling (#938), or the string without its surrounding whitespace (#939).
+ */
+const RESPELLS_A_STRING: ReadonlySet<CoercionKind> = new Set(['string_as_option', 'padded_string']);
+
+/** The kinds that give way to every other repair: a respelled string, and a deleted `""` (#933). */
+const YIELDS: ReadonlySet<CoercionKind> = new Set([...RESPELLS_A_STRING, 'blank_as_absent']);
+
+/**
  * The kinds that read a string as another type. Each is refused at a field
  * that routes its value through a transform ({@link routesThroughPipeAt}): there
  * the rejection can describe the transform's output, so the string the caller
- * sent may be one the field takes — a name its lookup lacks, not a number.
+ * sent may be one the field takes — a name its lookup lacks, not a number. A
+ * respelled string is refused there for the same reason.
  */
 const READS_A_STRING: ReadonlySet<CoercionKind> = new Set([
   'string_as_number',
@@ -771,215 +886,26 @@ const READS_A_STRING: ReadonlySet<CoercionKind> = new Set([
 ]);
 
 /**
- * The repair for one value the parse rejected, or `undefined` when none applies.
- *
- * A string is decoded only when its trimmed form opens a JSON array or object —
- * the grammar then guarantees the decoded kind — and such a string is never
- * read any other way, even when it does not parse. A number becomes a string
- * only when it is a safe integer other than `-0` (`String(-0)` is `"0"`, and an
- * unsafe integer already lost digits in `JSON.parse`), and only when the issue
- * says it failed for being a number ({@link failedAsNumber}). Any other string
- * is wrapped as a one-element array where the issue is `invalid_type`
- * expecting an array ({@link wrapsAsArray}) — never a tuple
- * (`expected: "tuple"`) or a union field (`invalid_union`) — and otherwise
- * becomes the number or boolean it spells, only where the issue accepts
- * nothing but those ({@link scalarTypesAt}). Each string matches one rule at
- * most, so the kinds never compete.
+ * Whether an author's own check on the string at `path` refuses `sent`, found
+ * by parsing it alone with the schema there. A `custom` issue at a string can
+ * also be the rule of an object or list around it (`end must follow start`),
+ * which says nothing of the string by itself (#939). A check that throws on
+ * this second run answers no.
  */
-function repairValue(value: unknown, issue: ArgumentIssue): ValueRepair | undefined {
-  if (typeof value === 'number') {
-    return Number.isSafeInteger(value) && !Object.is(value, -0) && failedAsNumber(issue)
-      ? { kind: 'integer_as_string', value: String(value) }
-      : undefined;
-  }
-  if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim();
-  if (opensJson(trimmed)) {
-    try {
-      return {
-        kind: trimmed.startsWith('[') ? 'stringified_array' : 'stringified_object',
-        value: JSON.parse(trimmed),
-      };
-    } catch {
-      return undefined;
-    }
-  }
-  if (issue.code === 'invalid_type' && issue.expected === 'array') {
-    return wrapsAsArray(value, trimmed) ? { kind: 'string_as_array', value: [value] } : undefined;
-  }
-  return scalarFromString(trimmed, scalarTypesAt(issue));
-}
-
-/** A repair that replaces a value — every kind but `null_as_absent`'s deletion. */
-type ValueRepair = Pick<Extract<Repair, { value: unknown }>, 'kind' | 'value'>;
-
-/** Whether a trimmed string opens a JSON array or object, the only way {@link repairValue} reads one that does. */
-function opensJson(trimmed: string): boolean {
-  return trimmed.startsWith('[') || trimmed.startsWith('{');
-}
-
-/**
- * Whether a string sent where an array was expected is its one element, as
- * sent (#602). Never a blank string — a form client's unset field — and never
- * one holding a comma or a line break, which may be a joined list: splitting it
- * is the server's call, and the rejection already says to send an array. A line
- * break is any Unicode mandatory break: `\n`, `\v`, `\f`, `\r`, next line
- * (U+0085), and the line and paragraph separators (U+2028, U+2029).
- */
-function wrapsAsArray(value: string, trimmed: string): boolean {
-  return trimmed.length > 0 && !/[,\n\v\f\r\x85\p{Zl}\p{Zp}]/u.test(value);
-}
-
-/** A JSON scalar other than a string, as {@link scalarTypesAt} names it. */
-type NonStringScalar = 'boolean' | 'number';
-
-/**
- * The number or boolean a trimmed string spells, when `accepted` takes it.
- *
- * A number only when `String(n)` gives the string back — the decimal form
- * `JSON.stringify` writes — so the repair is an exact inverse: `"15"`, `"2.5"`,
- * `"-3"` convert, while `"01"`, `"1e3"`, `"-0"`, `"1.50"`, `"0x10"`, a blank,
- * and an integer past 2^53 (it would lose digits) never do. A boolean only from
- * `"true"` or `"false"` exactly.
- */
-function scalarFromString(
-  trimmed: string,
-  accepted: ReadonlySet<NonStringScalar>,
-): ValueRepair | undefined {
-  if (accepted.has('number')) {
-    const number = Number(trimmed);
-    if (Number.isFinite(number) && String(number) === trimmed) {
-      return { kind: 'string_as_number', value: number };
-    }
-  }
-  if (accepted.has('boolean') && (trimmed === 'true' || trimmed === 'false')) {
-    return { kind: 'string_as_boolean', value: trimmed === 'true' };
-  }
-  return undefined;
-}
-
-/**
- * Each set {@link scalarTypesAt} returns, by the flags it is built from — 1
- * for `number`, 2 for `boolean` — shared, since a repair asks once per value.
- * `0` is what an issue that takes a string some way gets.
- */
-const SCALAR_SETS: readonly ReadonlySet<NonStringScalar>[] = [
-  new Set(),
-  new Set(['number']),
-  new Set(['boolean']),
-  new Set(['number', 'boolean']),
-];
-
-/**
- * The scalar types a string could be converted into at an issue — empty unless
- * the issue says the string failed for its type where only numbers and booleans
- * are accepted, the mirror of {@link failedAsNumber}'s gate (#707):
- *
- * - `invalid_type` expecting `number` or `boolean`.
- * - `invalid_value` listing only numbers, booleans, and `null` — a numeric
- *   literal set or enum, `z.literal(true)`.
- * - `invalid_union` whose every branch failed one of those ways, or as
- *   `invalid_type` expecting `null`, at its own root.
- *
- * Anything else takes a string some way and keeps its rejection: `"15"` against
- * `z.union([z.number(), z.literal('auto')])` fails a branch that lists a
- * string, so the field takes strings and `"15"` is a wrong one, and a branch
- * expecting an array gives the string a second reading. A discriminated
- * union's unmatched discriminator reports no branches and never passes:
- * {@link repairRepresentations} asks with the tags it lists instead
- * ({@link unmatchedDiscriminator}).
- */
-function scalarTypesAt(issue: ArgumentIssue): ReadonlySet<NonStringScalar> {
-  if (issue.code !== 'invalid_union')
-    return SCALAR_SETS[scalarFlags(issue)] as ReadonlySet<NonStringScalar>;
-  let flags = 0;
-  const gated =
-    issue.errors.length > 0 &&
-    issue.errors.every(
-      (branch) =>
-        branch.length > 0 &&
-        branch.every((branchIssue) => {
-          if (branchIssue.path.length > 0) return false;
-          const admitted = scalarFlags(branchIssue);
-          flags |= admitted;
-          return admitted !== 0 || admitsNull(branchIssue);
-        }),
+function ownCheckRefuses(
+  input: ToolInputSchema,
+  args: unknown,
+  path: readonly PropertyKey[],
+  sent: unknown,
+  transforms: TransformCache,
+): boolean {
+  try {
+    const parsed = schemaAt(input, path, args, transforms)?.safeParse(sent);
+    return !!parsed?.error?.issues.some(
+      (issue) => issue.path.length === 0 && refusedCheck(issue) === 'custom',
     );
-  return SCALAR_SETS[gated ? flags : 0] as ReadonlySet<NonStringScalar>;
-}
-
-/**
- * The {@link SCALAR_SETS} flags of the scalar types one issue says the
- * value failed for, where it accepts nothing but numbers, booleans, and
- * `null` — `0` when it takes anything else, or only `null` ({@link admitsNull}).
- */
-function scalarFlags(issue: ArgumentIssue): number {
-  switch (issue.code) {
-    case 'invalid_type':
-      return issue.expected === 'number' ? 1 : issue.expected === 'boolean' ? 2 : 0;
-    case 'invalid_value': {
-      if (issue.values.length === 0) return 0;
-      let flags = 0;
-      for (const value of issue.values) {
-        if (typeof value === 'number') flags |= 1;
-        else if (typeof value === 'boolean') flags |= 2;
-        else if (value !== null) return 0;
-      }
-      return flags;
-    }
-    default:
-      return 0;
-  }
-}
-
-/** Whether an issue accepts only `null` — a union branch that leaves the scalar gate open. */
-function admitsNull(issue: ArgumentIssue): boolean {
-  if (issue.code === 'invalid_type') return issue.expected === 'null';
-  return (
-    issue.code === 'invalid_value' &&
-    issue.values.length > 0 &&
-    issue.values.every((value) => value === null)
-  );
-}
-
-/**
- * Whether an issue says its value failed for being a number, rather than for
- * failing a number's own check — the gate that keeps the integer repair from
- * laundering a number into a string branch (#487).
- *
- * - `invalid_type` — the value's type is what the schema there refused.
- * - `invalid_value` listing only strings — a `z.enum` or string literal.
- * - `invalid_union` whose every branch failed one of those two ways at its own
- *   root.
- *
- * Anything else keeps its rejection. `-1` against
- * `z.union([z.number().int().positive(), z.string()])` arrives as the number
- * branch's own `too_small` — that union takes numbers, and `"-1"` would slip
- * past the author's constraint through the string branch — and `6` against
- * `z.union([z.literal(5), z.string()])` fails a branch that lists a number. A
- * discriminated union's unmatched discriminator reports no branches and never
- * passes: {@link repairRepresentations} asks with the tags it lists instead
- * ({@link unmatchedDiscriminator}).
- */
-function failedAsNumber(issue: ArgumentIssue): boolean {
-  switch (issue.code) {
-    case 'invalid_type':
-      return true;
-    case 'invalid_value':
-      return issue.values.length > 0 && issue.values.every((value) => typeof value === 'string');
-    case 'invalid_union':
-      return (
-        issue.errors.length > 0 &&
-        issue.errors.every(
-          (branch) =>
-            branch.length > 0 &&
-            branch.every(
-              (branchIssue) => branchIssue.path.length === 0 && failedAsNumber(branchIssue),
-            ),
-        )
-      );
-    default:
-      return false;
+  } catch {
+    return false;
   }
 }
 
@@ -1073,7 +999,7 @@ function repairTree(repairs: readonly Repair[]): RepairNode {
 /**
  * Writes `repairs` onto `args`, copying each container on their paths once and
  * leaving the caller's own objects untouched — so a thousand repaired elements
- * of one array cost one copy of it, not a thousand. A `null_as_absent` repair
+ * of one array cost one copy of it, not a thousand. A {@link DeletionKind}
  * leaves its key out of the copy of the object that holds it. A path two
  * repairs share takes the first, and a repair below another is never written:
  * the value of the one above it is. Any subset of one call's
@@ -1109,7 +1035,8 @@ export function applyRepairs(args: unknown, repairs: readonly Repair[]): unknown
  * The checks a value of the type its field takes fails for its magnitude — a
  * length, a range, a step. Each repair keeps the magnitude the caller sent (the
  * number `"600"` spells, the digits `String(n)` writes, the decoded list's
- * length), so such a check at the repaired value is the caller's own failure.
+ * length), so such a check at the repaired value is the caller's own failure. A
+ * trimmed string's length is the one the check would measure on a resend.
  */
 const MAGNITUDE_CHECKS: ReadonlySet<ArgumentIssue['code']> = new Set([
   'too_big',
@@ -1277,7 +1204,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  */
 function writeNode(value: unknown, node: RepairNode, inOutput: boolean): unknown {
   const { repair, steps } = node;
-  if (repair) return repair.kind === 'null_as_absent' ? value : repair.value;
+  if (repair) return 'value' in repair ? repair.value : value;
   if (!steps || value === null || typeof value !== 'object') return value;
 
   if (Array.isArray(value)) {
@@ -1299,7 +1226,8 @@ function writeNode(value: unknown, node: RepairNode, inOutput: boolean): unknown
     Object.entries(value as Record<string, unknown>).flatMap(([key, entry]) => {
       const child = childAt(node, stepKey(key));
       if (!child) return [[key, entry]];
-      if (child.repair?.kind === 'null_as_absent') return [];
+      // A repair that replaces nothing deletes its key.
+      if (child.repair && !('value' in child.repair)) return [];
       const written = applyNode(entry, child, inOutput);
       if (written === UNCOPIED) uncopied = true;
       return [[key, written]];

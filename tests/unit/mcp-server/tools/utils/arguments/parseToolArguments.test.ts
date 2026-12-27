@@ -2,9 +2,11 @@
  * @fileoverview The ordered pre-validation step tool arguments pass through:
  * dropping client-added root keys (#453), rewriting key aliases (#452, #563),
  * repairing a stringified array, a stringified object, an integer sent for a
- * string, a number or boolean sent as a string, or a lone string sent for an
- * array, and deleting `null` sent for an optional field, after a failed parse
- * (#234, #479, #487, #707, #602, #616) — inside a union field's surviving branch
+ * string, a number or boolean sent as a string, a lone string sent for an
+ * array, or an option or a string a check refused sent in another spelling, and
+ * deleting `null`, or `""` on a read-only tool, sent for an optional field,
+ * after a failed parse (#234, #479, #487, #707, #602, #938, #939, #616, #933)
+ * — inside a union field's surviving branch
  * (#570), inside what a `z.preprocess` made of a value (#599), and at a
  * discriminator or literal tag no variant accepts (#714) included — and
  * reporting what the pre-parse stages changed on a rejection (#468).
@@ -77,13 +79,17 @@ import {
   parseToolArguments,
 } from '@/mcp-server/tools/utils/arguments/index.js';
 import { heldRepairs, type Repair } from '@/mcp-server/tools/utils/arguments/repair.js';
-import type { AnyToolDefinition } from '@/mcp-server/tools/utils/toolDefinition.js';
+import type {
+  AnyToolDefinition,
+  ToolAnnotations,
+} from '@/mcp-server/tools/utils/toolDefinition.js';
 import { headerParam, tool } from '@/mcp-server/tools/utils/toolDefinition.js';
 import {
   createToolHandler,
   type HandlerServices,
   type NotifierSources,
 } from '@/mcp-server/tools/utils/toolHandlerFactory.js';
+import { CanvasIdSchema } from '@/services/canvas/core/CanvasRegistry.js';
 import { runToolContract } from '@/testing/index.js';
 
 // ---------------------------------------------------------------------------
@@ -139,16 +145,17 @@ function debugLines(fragment: string): string[] {
 }
 
 /**
- * Asserts a call the repair could not rescue gets exactly the rejection the
- * same call gets with repair switched off — `data.input` and the hint included,
- * on both client surfaces.
+ * Asserts a call the repair could not rescue, run under `input`, gets exactly
+ * the rejection the same call gets with repair switched off — `data.input` and
+ * the hint included, on both client surfaces.
  */
 async function expectOriginalRejection(
   definition: unknown,
   args: Record<string, unknown>,
+  input?: InputHandlingOptions,
 ): Promise<CallToolResult> {
-  const on = await call(definition, args);
-  const off = await call(definition, args, { coerce: false });
+  const on = await call(definition, args, input);
+  const off = await call(definition, args, { ...input, coerce: false });
   /** The result with its own request id masked: every call gets a fresh one (#584). */
   const sansRequestId = (result: CallToolResult): unknown => {
     const requestId = envelope(result).data?.requestId;
@@ -864,6 +871,39 @@ const nullableUnion = tool('prevalidation_nullable_union', {
   output: ok,
   handler: record,
 });
+
+/** {@link nullable} declared read-only, where `""` at an optional field reads as unset too (#933). */
+const blankable = {
+  ...nullable,
+  name: 'prevalidation_blankable',
+  annotations: { readOnlyHint: true },
+};
+
+/** A tool taking `input`, for the cases (#933, #938, #939) that each need their own schema. */
+const toolTaking = (input: z.ZodObject<z.ZodRawShape>, annotations?: ToolAnnotations) =>
+  tool('prevalidation_respelled', {
+    description: 'Takes the fields a case declares.',
+    ...(annotations && { annotations }),
+    input,
+    output: ok,
+    handler: record,
+  });
+
+/** {@link toolTaking} one field `v` of `schema`. */
+const toolTakingOne = (schema: z.ZodType, annotations?: ToolAnnotations) =>
+  toolTaking(z.object({ v: schema.describe('Value.') }), annotations);
+
+/** The two ways a definition can stand on `readOnlyHint`, for cases both must settle alike. */
+const TOOL_HINTS: ReadonlyArray<[label: string, annotations: ToolAnnotations | undefined]> = [
+  ['no annotations', undefined],
+  ['readOnlyHint: true', { readOnlyHint: true }],
+];
+
+const SORT = z.enum(['relevance', 'date']);
+const GRADE = z.union([z.enum(['a', 'b']), z.array(z.enum(['a', 'b']))]);
+const CIRCLE = z.object({ kind: z.literal('circle'), radius: z.number() });
+const SQUARE = z.object({ kind: z.literal('square'), side: z.number() });
+const DIGITS = z.string().regex(/^\d+$/);
 
 /** PMIDs against a cap: integers the repair turns into strings beside a real failure (#706). */
 const cappedPmids = tool('prevalidation_capped_pmids', {
@@ -3570,10 +3610,940 @@ describe('tool argument pre-validation', () => {
   });
 
   // -----------------------------------------------------------------------
-  // #479, #487, #707, #602, #616 — several repair kinds on one call
+  // #933 — "" sent for an optional field of a read-only tool
   // -----------------------------------------------------------------------
 
-  describe('several repair kinds on one call (#479, #487, #707, #602, #616)', () => {
+  describe('blank-for-optional repair (#933)', () => {
+    const readOnly: ToolAnnotations = { readOnlyHint: true };
+    const lowercased = (value: unknown): unknown =>
+      typeof value === 'string' ? value.toLowerCase() : value;
+    const Part = z.object({ article: z.number(), item: z.string().min(1).optional() });
+    /** A tree whose every node may be named. */
+    const Named: z.ZodType = z.lazy(() =>
+      z.object({ name: z.string().min(1).optional(), child: Named.optional() }),
+    );
+
+    describe.each<
+      [label: string, schema: z.ZodType, unset: Record<string, unknown>, invalid: unknown]
+    >([
+      ['a string with a length floor', z.string().min(1).optional(), {}, 5.5],
+      [
+        'a patterned string',
+        z
+          .string()
+          .regex(/^\d{4}$/)
+          .optional(),
+        {},
+        'nope',
+      ],
+      [
+        'a refined string',
+        z
+          .string()
+          .refine((v) => v.trim().length > 0)
+          .optional(),
+        {},
+        '  ',
+      ],
+      ['a canvas ID', CanvasIdSchema.optional(), {}, 'x'],
+      ['a number', z.number().int().optional(), {}, 'nope'],
+      ['a boolean', z.boolean().optional(), {}, 'nope'],
+      ['an object', CIRCLE.optional(), {}, 'nope'],
+      ['a list', z.array(z.string()).optional(), {}, 'a,b'],
+      ['a nullish enum', SORT.nullish(), {}, 'nope'],
+      [
+        'a union of literals',
+        z.union([z.literal('summary'), z.literal('full')]).optional(),
+        {},
+        'nope',
+      ],
+      ['a one-or-many field', GRADE.optional(), {}, 'nope'],
+      [
+        'a number beside a pattern',
+        z.union([z.number().int(), z.string().regex(/^[1-9]\d*$/)]).optional(),
+        {},
+        'nope',
+      ],
+      ['an enum with a .default()', SORT.default('relevance'), { v: 'relevance' }, 'nope'],
+      [
+        'a z.preprocess() with a .prefault()',
+        z.preprocess(lowercased, z.enum(['house', 'senate'])).prefault('house'),
+        { v: 'house' },
+        'nope',
+      ],
+      [
+        'a field made optional inside a z.preprocess()',
+        z.preprocess(lowercased, z.enum(['vfgh', 'vwgh']).optional()),
+        {},
+        'nope',
+      ],
+    ])('at %s', (_label, schema, unset, invalid) => {
+      it('reads "" as unset on a read-only tool, counted once', async () => {
+        const definition = toolTakingOne(schema, readOnly);
+        const result = await call(definition, { v: '' });
+
+        expect(result.isError).toBeUndefined();
+        expect(seen).toEqual(unset);
+        expect(adds('mcp.input.coerced')).toEqual([
+          { 'mcp.tool.name': 'prevalidation_respelled', 'mcp.input.coercion': 'blank_as_absent' },
+        ]);
+
+        const viaBlank = seen;
+        await call(definition, {});
+        expect(seen).toStrictEqual(viaBlank);
+      });
+
+      it('keeps the coerce: false rejection of "" on any other tool, and under blankAsUnset: false', async () => {
+        for (const annotations of [undefined, { readOnlyHint: false }, { idempotentHint: true }]) {
+          await expectOriginalRejection(toolTakingOne(schema, annotations), { v: '' });
+        }
+        await expectOriginalRejection(
+          toolTakingOne(schema, readOnly),
+          { v: '' },
+          { blankAsUnset: false },
+        );
+        expect(seen).toBeUndefined();
+        expect(adds('mcp.input.coerced')).toEqual([]);
+      });
+
+      it('keeps the coerce: false rejection of an invalid value that is not blank', async () => {
+        const result = await expectOriginalRejection(toolTakingOne(schema, readOnly), {
+          v: invalid,
+        });
+
+        expect(envelope(result).data?.issues?.length).toBeGreaterThan(0);
+        expect(seen).toBeUndefined();
+      });
+    });
+
+    it.each<[label: string, args: Record<string, unknown>, expected: Record<string, unknown>]>([
+      [
+        'a defaulted field, which takes its default',
+        { query: 'x', limit: '' },
+        { query: 'x', limit: 10 },
+      ],
+      ['an optional object, whole', { query: 'x', dateRange: '' }, { query: 'x', limit: 10 }],
+      [
+        'an optional object two levels down',
+        { query: 'x', filter: { field: 'a', scope: '' } },
+        { query: 'x', limit: 10, filter: { field: 'a' } },
+      ],
+      [
+        'an optional key three levels down',
+        { query: 'x', filter: { field: 'a', scope: { depth: '' } } },
+        { query: 'x', limit: 10, filter: { field: 'a', scope: {} } },
+      ],
+      [
+        'a key the case-style alias stage rewrote',
+        { query: 'x', max_results: '' },
+        { query: 'x', limit: 10 },
+      ],
+      [
+        'no field whose schema accepts it',
+        {
+          query: '',
+          region: '',
+          before: '',
+          filter: { field: '', note: '' },
+          items: [{ name: '', note: '' }],
+          labels: { a: '' },
+          ids: [''],
+          sort: '',
+        },
+        {
+          query: '',
+          limit: 10,
+          region: '',
+          before: '',
+          filter: { field: '', note: '' },
+          items: [{ name: '', note: '' }],
+          labels: { a: '' },
+          ids: [''],
+        },
+      ],
+    ])('deletes "" at %s', async (_label, args, expected) => {
+      const result = await call(blankable, args);
+
+      expect(result.isError).toBeUndefined();
+      expect(seen).toStrictEqual(expected);
+    });
+
+    it.each<[label: string, schema: z.ZodType, sent: unknown, expected: unknown]>([
+      [
+        'an object of a list whose other elements are strings',
+        z.array(z.union([z.string().min(1), Part])),
+        ['a', { article: 3, item: '' }],
+        ['a', { article: 3 }],
+      ],
+      [
+        'an object of a list inside an object of a list',
+        z.array(z.object({ parts: z.array(Part) })),
+        [
+          { parts: [{ article: 1 }] },
+          {
+            parts: [
+              { article: 2, item: 'a' },
+              { article: 3, item: '' },
+            ],
+          },
+        ],
+        [{ parts: [{ article: 1 }] }, { parts: [{ article: 2, item: 'a' }, { article: 3 }] }],
+      ],
+      [
+        'each node of a recursive tree',
+        Named,
+        { name: '', child: { name: 'b', child: { name: '', child: { name: 'd' } } } },
+        { child: { name: 'b', child: { child: { name: 'd' } } } },
+      ],
+      [
+        'the variant a discriminator selects',
+        z.discriminatedUnion('kind', [CIRCLE.extend({ sort: SORT.optional() }), SQUARE]),
+        { kind: 'circle', radius: 1, sort: '' },
+        { kind: 'circle', radius: 1 },
+      ],
+      [
+        'the variant a literal tag selects',
+        z.union([
+          CIRCLE.extend({ sort: SORT.optional() }),
+          z.object({ kind: z.literal('any'), sort: z.string() }),
+        ]),
+        { kind: 'circle', radius: 1, sort: '' },
+        { kind: 'circle', radius: 1 },
+      ],
+      [
+        'an object a z.preprocess() wrapped as a list',
+        z.preprocess(wrapLone, z.array(Part)),
+        { article: 3, item: '' },
+        [{ article: 3 }],
+      ],
+    ])('deletes "" at an optional key of %s', async (_label, schema, sent, expected) => {
+      const result = await call(toolTakingOne(schema, readOnly), { v: sent });
+
+      expect(result.isError).toBeUndefined();
+      expect(seen).toStrictEqual({ v: expected });
+      expect(adds('mcp.input.coerced')).toEqual([
+        { 'mcp.tool.name': 'prevalidation_respelled', 'mcp.input.coercion': 'blank_as_absent' },
+      ]);
+    });
+
+    it('deletes "" at an optional field of a discriminated-union root\'s selected variant', async () => {
+      const definition = { ...nullableUnion, annotations: readOnly };
+      const result = await call(definition, { mode: 'byName', fullName: '', fuzzy: '' });
+
+      expect(result.isError).toBeUndefined();
+      expect(seen).toStrictEqual({ mode: 'byName', fullName: '' });
+    });
+
+    it.each<[label: string, schema: z.ZodType, sent: unknown]>([
+      ['"" at a required field', z.string().min(1), ''],
+      ['"" at a required nullable field', SORT.nullable(), ''],
+      ['whitespace at an optional pattern', DIGITS.optional(), '  '],
+      ['whitespace at an optional enum', SORT.optional(), ' '],
+      ['a blank member of a one-or-many field', GRADE.optional(), ['']],
+      [
+        'a blank member of a list of strings or objects',
+        z.array(z.union([z.string().min(1), Part])),
+        [''],
+      ],
+      ['a blank record value', z.record(z.string(), SORT), { x: '' }],
+      ['a blank under a typed catchall', z.object({}).catchall(SORT), { x: '' }],
+      ['"" at a required key of a list element', z.array(z.object({ id: DIGITS })), [{ id: '' }]],
+      [
+        '"" at an .exactOptional() field',
+        z.object({ note: z.string().min(1).exactOptional() }),
+        { note: '' },
+      ],
+      [
+        'a blank discriminator',
+        z.discriminatedUnion('kind', [CIRCLE, SQUARE]),
+        { kind: '', radius: 1 },
+      ],
+      ['a blank literal tag', z.union([CIRCLE, SQUARE]), { kind: '', radius: 1 }],
+      [
+        '"" at an optional key two untagged branches both declare',
+        z.union([
+          z.object({ note: SORT.optional(), a: z.number() }),
+          z.object({ note: DIGITS.optional(), b: z.number() }),
+        ]),
+        { note: '', a: 1 },
+      ],
+      [
+        'the blank element a z.preprocess() splits "" into',
+        z.preprocess(splitComma, z.array(SORT)).optional(),
+        '',
+      ],
+    ])(
+      'keeps the coerce: false rejection of %s on a read-only tool',
+      async (_label, schema, sent) => {
+        await expectOriginalRejection(toolTakingOne(schema, readOnly), { v: sent });
+        expect(seen).toBeUndefined();
+        expect(adds('mcp.input.coerced')).toEqual([]);
+      },
+    );
+
+    it('deletes null and "" on a read-only tool, and null alone on any other', async () => {
+      const sent = { query: 'x', sort: null, maxResults: '' };
+      const both = await call(blankable, sent);
+
+      expect(both.isError).toBeUndefined();
+      expect(seen).toStrictEqual({ query: 'x', limit: 10 });
+      expect(adds('mcp.input.coerced').map((entry) => entry['mcp.input.coercion'])).toEqual([
+        'null_as_absent',
+        'blank_as_absent',
+      ]);
+
+      seen = undefined;
+      const nullAlone = await call(nullable, sent);
+      expect(envelope(nullAlone).data?.issues).toEqual([
+        expect.objectContaining({ code: 'invalid_type', path: ['maxResults'] }),
+      ]);
+      expect(envelope(nullAlone).data?.recovery?.hint).toBe(
+        'Send maxResults as a number, not a string.',
+      );
+      expect(seen).toBeUndefined();
+    });
+
+    it('reports only an unrelated invalid field beside a blank whose deletion held (#706)', async () => {
+      const result = await call(blankable, { query: 'x', sort: '', maxResults: 'many' });
+
+      expect(envelope(result).data?.issues).toEqual([
+        expect.objectContaining({ path: ['maxResults'] }),
+      ]);
+      expect(envelope(result).data?.recovery?.hint).toBe(
+        'Send maxResults as a number, not a string.',
+      );
+      expect(adds('mcp.input.coerced')).toEqual([]);
+    });
+
+    it('reports the rule of an object that needs one of its optional fields', async () => {
+      const either = toolTakingOne(
+        z
+          .object({ from: DIGITS.optional(), to: DIGITS.optional() })
+          .refine(({ from, to }) => from !== undefined || to !== undefined, 'Provide from or to.'),
+        readOnly,
+      );
+      const result = await call(either, { v: { from: '' } });
+
+      expect(envelope(result).data?.issues).toEqual([
+        expect.objectContaining({ code: 'custom', message: 'Provide from or to.', path: ['v'] }),
+      ]);
+    });
+
+    it('keeps the rejection when the field’s own check throws on an unset value', async () => {
+      const guarded = toolTakingOne(
+        z
+          .string()
+          .optional()
+          .refine((code) => (code as string).length > 2, 'Too short.'),
+        readOnly,
+      );
+
+      const result = await expectOriginalRejection(guarded, { v: '' });
+      expect(envelope(result).data?.recovery?.hint).toBe('v: Too short.');
+    });
+
+    it('counts two blanks once, with one debug log', async () => {
+      await call(blankable, { query: 'x', maxResults: '', sort: '' });
+
+      expect(seen).toStrictEqual({ query: 'x', limit: 10 });
+      expect(adds('mcp.input.coerced')).toEqual([
+        { 'mcp.tool.name': 'prevalidation_blankable', 'mcp.input.coercion': 'blank_as_absent' },
+      ]);
+      expect(debugLines('arguments validated after repairing')).toEqual([
+        "Tool 'prevalidation_blankable': arguments validated after repairing an empty string sent for an optional field.",
+      ]);
+    });
+
+    it('leaves every other repair on under blankAsUnset: false', async () => {
+      const result = await call(
+        blankable,
+        { query: 'x', maxResults: '3', sort: null },
+        { blankAsUnset: false },
+      );
+
+      expect(result.isError).toBeUndefined();
+      expect(seen).toStrictEqual({ query: 'x', maxResults: 3, limit: 10 });
+    });
+  });
+
+  // -----------------------------------------------------------------------
+  // #938 — an option spelled in another case or with surrounding whitespace
+  // -----------------------------------------------------------------------
+
+  describe('option-spelling repair (#938)', () => {
+    describe.each(TOOL_HINTS)('on a tool with %s', (_hints, annotations) => {
+      it.each([
+        ['an enum option in another case', SORT, 'DATE', 'date'],
+        ['an enum option in another case, padded', SORT, ' DATE ', 'date'],
+        ['an exact enum option, padded', SORT, 'date\n', 'date'],
+        ['an uppercase option sent in lowercase', z.enum(['US', 'CA']), 'us', 'US'],
+        ['a numeric string option, padded', z.enum(['1', '7']), ' 7 ', '7'],
+        ['an accented option', z.enum(['séance']), 'SÉANCE', 'séance'],
+        ['a short word in capitals', z.enum(['min', 'max']), 'MAX', 'max'],
+        ['a short word with a capital', z.enum(['MON', 'TUE']), 'Mon', 'MON'],
+        ['an interval in a word', z.enum(['1min', '5min']), '1MIN', '1min'],
+        ['an interval of days', z.enum(['1m', '1d']), '1D', '1d'],
+        ['a unit in one case', z.enum(['kb', 'mb']), 'MB', 'mb'],
+        ['a unit padded', z.enum(['mW', 'kW']), ' mW', 'mW'],
+        ['a mixed-case name in lowercase', z.enum(['iOS', 'macOS']), 'ios', 'iOS'],
+        ['a name ending in one letter', z.enum(['type_m', 'type_b']), 'TYPE_M', 'type_m'],
+        ['a single literal', z.literal('summary'), 'Summary', 'summary'],
+        ['a union of literals', z.union([z.literal('summary'), z.literal('full')]), 'FULL', 'full'],
+        [
+          'an option two enums of a union both list',
+          z.union([z.enum(['a', 'b']), z.enum(['b', 'c'])]),
+          'B',
+          'b',
+        ],
+        [
+          'a list element',
+          z.array(z.enum(['name', 'brand'])),
+          ['name', 'BRAND'],
+          ['name', 'brand'],
+        ],
+        ['a record value', z.record(z.string(), SORT), { x: 'DATE' }, { x: 'date' }],
+        ['an optional enum', SORT.optional(), 'DATE', 'date'],
+        ['a nullable enum', SORT.nullable(), 'DATE', 'date'],
+        ['an enum beside a blank sentinel', z.union([z.literal(''), SORT]), 'DATE', 'date'],
+        ['one option of a one-or-many field', GRADE, 'A', 'a'],
+        ['an option beside a number', z.union([z.number(), z.literal('auto')]), 'AUTO', 'auto'],
+        [
+          'a discriminator',
+          z.discriminatedUnion('kind', [CIRCLE, SQUARE]),
+          { kind: 'CIRCLE', radius: 1 },
+          { kind: 'circle', radius: 1 },
+        ],
+        [
+          'a literal tag',
+          z.union([CIRCLE, SQUARE]),
+          { kind: 'CIRCLE', radius: 1 },
+          { kind: 'circle', radius: 1 },
+        ],
+      ])('repairs %s, counted once', async (_label, schema, sent, expected) => {
+        const definition = toolTakingOne(schema, annotations);
+        const result = await call(definition, { v: sent });
+
+        expect(result.isError).toBeUndefined();
+        expect(seen).toEqual({ v: expected });
+        expect(adds('mcp.input.coerced')).toEqual([
+          { 'mcp.tool.name': 'prevalidation_respelled', 'mcp.input.coercion': 'string_as_option' },
+        ]);
+        seen = undefined;
+        expect((await call(definition, { v: sent }, { coerce: false })).isError).toBe(true);
+        expect(seen).toBeUndefined();
+      });
+
+      it.each([
+        ['a string two options fold to', z.enum(['1m', '1M']), ' 1M'],
+        ['a string two options differing in whitespace fold to', z.enum(['a', 'a ']), 'A'],
+        [
+          'a string options of two enums in a union fold to',
+          z.union([z.enum(['a']), z.enum(['A', 'b'])]),
+          ' a',
+        ],
+        ['a blank beside a whitespace option', z.enum([',', ' ']), ''],
+        ['whitespace beside a whitespace option', z.enum([',', ' ']), '  '],
+        ['a dotted capital I', z.enum(['title']), 'TİTLE'],
+        ['a dotless i', z.enum(['title']), 'tıtle'],
+        ['SS for a sharp s', z.enum(['straße']), 'STRASSE'],
+        ['another separator', z.enum(['income_statement']), 'income statement'],
+        ['a string that is no option', SORT, 'dat'],
+        ['a month against a minute', z.enum(['1m', '5m', '1h', '1d']), '1M'],
+        ['a minute against a month', z.enum(['D', 'W', 'M']), 'm'],
+        ['a megawatt against a milliwatt', z.enum(['mW', 'kW']), 'MW'],
+        ['a megahertz against a millihertz', z.enum(['mHz', 'Hz']), 'MHz'],
+        ['a megabyte against a megabit', z.enum(['Mb', 'Gb']), 'MB'],
+        ['megabytes against megabits a second', z.enum(['Mb/s', 'Gb/s']), 'MB/s'],
+        [
+          'an option of a field that also takes a pattern',
+          z.union([z.literal('all'), z.string().regex(/^\d{4}$/)]),
+          'ALL',
+        ],
+        [
+          'an option of a field that also takes a sized string',
+          z.union([z.literal('all'), z.string().min(5)]),
+          'ALL',
+        ],
+        ['an option behind a z.preprocess()', z.preprocess((value) => value, SORT), 'DATE'],
+        ['an option behind a .pipe()', z.string().pipe(SORT), 'DATE'],
+        ['an option before a .transform()', SORT.transform((value) => value.length), 'DATE'],
+        ['a stringified list of options in another case', z.array(SORT), '["DATE"]'],
+        ['one option in another case for a list', z.array(SORT), 'DATE'],
+        ['a list of options at a one-or-many field (#570)', GRADE, ['A']],
+      ])('keeps exactly the coerce: false rejection of %s', async (_label, schema, sent) => {
+        await expectOriginalRejection(toolTakingOne(schema, annotations), { v: sent });
+        expect(seen).toBeUndefined();
+        expect(adds('mcp.input.coerced')).toEqual([]);
+      });
+    });
+
+    it("repairs a discriminated-union root's own discriminator", async () => {
+      const result = await call(nullableUnion, { mode: 'BYNAME', fullName: 'Ada' });
+
+      expect(result.isError).toBeUndefined();
+      expect(seen).toEqual({ mode: 'byName', fullName: 'Ada' });
+    });
+
+    it('repairs a value an alias carried to its key', async () => {
+      const result = await call(nullable, { query: 'x', Sort: 'Relevance' });
+
+      expect(result.isError).toBeUndefined();
+      expect(seen).toEqual({ query: 'x', sort: 'relevance', limit: 10 });
+    });
+
+    it('repairs an option inside what a z.preprocess() made of a value', async () => {
+      const split = toolTakingOne(z.preprocess(splitComma, z.array(SORT)));
+      const result = await call(split, { v: 'DATE,relevance' });
+
+      expect(result.isError).toBeUndefined();
+      expect(seen).toEqual({ v: ['date', 'relevance'] });
+    });
+
+    it('counts several repaired options once, with one debug log', async () => {
+      await call(toolTakingOne(z.array(SORT)), { v: ['DATE', 'date', ' Relevance'] });
+
+      expect(seen).toEqual({ v: ['date', 'date', 'relevance'] });
+      expect(adds('mcp.input.coerced')).toEqual([
+        { 'mcp.tool.name': 'prevalidation_respelled', 'mcp.input.coercion': 'string_as_option' },
+      ]);
+      expect(debugLines('arguments validated after repairing')).toEqual([
+        "Tool 'prevalidation_respelled': arguments validated after repairing an option sent in " +
+          'another case or with surrounding whitespace.',
+      ]);
+    });
+
+    it('reports only an unrelated invalid field beside an option whose repair held (#706)', async () => {
+      const result = await call(nullable, { query: 'x', sort: 'RELEVANCE', maxResults: 'many' });
+
+      expect(envelope(result).data?.issues).toEqual([
+        expect.objectContaining({ path: ['maxResults'] }),
+      ]);
+      expect(envelope(result).data?.recovery?.hint).toBe(
+        'Send maxResults as a number, not a string.',
+      );
+      expect(adds('mcp.input.coerced')).toEqual([]);
+    });
+
+    it('reports a second slip in the variant a repaired discriminator selects', async () => {
+      const shape = toolTakingOne(
+        z.discriminatedUnion('kind', [CIRCLE.extend({ unit: z.enum(['cm', 'in']) }), SQUARE]),
+      );
+      const result = await call(shape, { v: { kind: 'CIRCLE', radius: 1, unit: 'CM' } });
+
+      expect(envelope(result).data?.issues).toEqual([
+        expect.objectContaining({ code: 'invalid_value', path: ['v', 'unit'] }),
+      ]);
+      expect(seen).toBeUndefined();
+    });
+
+    it('leaves every other value as sent in the variant a repaired tag selects', async () => {
+      // The first variant refuses the tag and the ID; the second refuses the tag alone.
+      const crossed = toolTakingOne(
+        z.union([
+          z.object({ kind: z.union([z.literal('circle'), z.literal('round')]), id: z.string() }),
+          z.object({ kind: z.literal('square'), id: z.union([z.number(), z.string()]) }),
+        ]),
+      );
+      const result = await call(crossed, { v: { kind: 'SQUARE', id: 7 } });
+
+      expect(result.isError).toBeUndefined();
+      expect(seen).toEqual({ v: { kind: 'square', id: 7 } });
+    });
+  });
+
+  // -----------------------------------------------------------------------
+  // #939 — a string only its surrounding whitespace fails
+  // -----------------------------------------------------------------------
+
+  describe('padded-string repair (#939)', () => {
+    const noSpaces = z.string().refine((value) => !/\s/.test(value), 'no spaces');
+    /** A size cap written as a refine, which cutting a trailing newline can pass. */
+    const eightBytes = z
+      .string()
+      .refine((value) => new TextEncoder().encode(value).length <= 8, 'at most 8 bytes');
+
+    describe.each(TOOL_HINTS)('on a tool with %s', (_hints, annotations) => {
+      it.each([
+        ['a pattern', DIGITS, ' 42 ', '42'],
+        ['a pattern, by a trailing newline', DIGITS, '42\n', '42'],
+        ['a pattern in a list', z.array(z.string().regex(/^[A-Z]{4}$/)), [' KSEA '], ['KSEA']],
+        ['a pattern in a record', z.record(z.string(), DIGITS), { x: '42 ' }, { x: '42' }],
+        ['a date format', z.iso.date(), '2026-01-02 ', '2026-01-02'],
+        ['.startsWith()', z.string().startsWith('10.'), ' 10.1038/x', '10.1038/x'],
+        ['an optional pattern', DIGITS.optional(), ' 42 ', '42'],
+        ['a pattern beside a length check', z.string().max(4).regex(/^\d+$/), ' 1234 ', '1234'],
+        [
+          'a pattern beside a number',
+          z.union([z.number().int(), z.string().regex(/^[1-9]\d*$/)]),
+          ' 42 ',
+          '42',
+        ],
+        ['one of two patterns', z.union([DIGITS, z.string().regex(/^10\./)]), ' 10.1/x ', '10.1/x'],
+        ['a pattern of a one-or-many field', z.union([DIGITS, z.array(DIGITS)]), ' 42 ', '42'],
+        [
+          'a pattern in the list of a one-or-many field',
+          z.union([DIGITS, z.array(DIGITS)]),
+          ['1', ' 2 '],
+          ['1', '2'],
+        ],
+        ['a pattern beside an option', z.union([z.literal('all'), DIGITS]), ' 2024 ', '2024'],
+        [
+          'an exact option of a field that also takes a pattern',
+          z.union([z.literal('all'), DIGITS]),
+          ' all ',
+          'all',
+        ],
+      ])('trims a string failing %s, counted once', async (_label, schema, sent, expected) => {
+        const definition = toolTakingOne(schema, annotations);
+        const result = await call(definition, { v: sent });
+
+        expect(result.isError).toBeUndefined();
+        expect(seen).toEqual({ v: expected });
+        expect(adds('mcp.input.coerced')).toEqual([
+          { 'mcp.tool.name': 'prevalidation_respelled', 'mcp.input.coercion': 'padded_string' },
+        ]);
+        expect(debugLines('arguments validated after repairing')).toEqual([
+          "Tool 'prevalidation_respelled': arguments validated after repairing a string sent " +
+            'with surrounding whitespace.',
+        ]);
+        seen = undefined;
+        expect((await call(definition, { v: sent }, { coerce: false })).isError).toBe(true);
+        expect(seen).toBeUndefined();
+      });
+
+      it.each([
+        ['one that fails its length alone', z.string().max(4), ' 1234 '],
+        ['one that is only whitespace', DIGITS, '   '],
+        ['one its pattern refuses trimmed', DIGITS, ' 4x2 '],
+        ['a pattern behind a z.preprocess()', z.preprocess((value) => value, DIGITS), ' 42 '],
+        ['a pattern before a .transform()', DIGITS.transform(Number), ' 42 '],
+        ['a pattern before a .pipe()', DIGITS.pipe(z.string()), ' 42 '],
+        ['a pattern whose match ends in whitespace', z.string().endsWith('\n'), 'x\n '],
+        [
+          'one only a branch capping its length takes trimmed',
+          z.union([DIGITS, z.string().max(8)]),
+          'line one\n',
+        ],
+        [
+          'one its refine refuses trimmed',
+          z.string().refine((value) => value.startsWith('A'), 'must start with A'),
+          ' bb ',
+        ],
+        [
+          'padded text that opens a JSON object',
+          z.string().refine((value) => !/^\s/.test(value), 'no leading space'),
+          ' {"a":1}',
+        ],
+      ])('keeps exactly the coerce: false rejection of %s', async (_label, schema, sent) => {
+        await expectOriginalRejection(toolTakingOne(schema, annotations), { v: sent });
+        expect(seen).toBeUndefined();
+        expect(adds('mcp.input.coerced')).toEqual([]);
+      });
+
+      it("keeps exactly the coerce: false rejection of an enclosing object's rule at a string", async () => {
+        const ranged = (end: z.ZodType) =>
+          toolTakingOne(
+            z
+              .object({ start: z.string(), end })
+              .refine((value) => String(value.end) > value.start, {
+                message: 'end must follow start',
+                path: ['end'],
+              }),
+            annotations,
+          );
+        const sent = { v: { start: '2026-02-01', end: ' 2026-03-01' } };
+
+        const result = await expectOriginalRejection(ranged(z.string()), sent);
+        expect(envelope(result).data?.issues).toEqual([
+          expect.objectContaining({ code: 'custom', path: ['v', 'end'] }),
+        ]);
+        // Here the string's own schema refuses it too, but for its length: the rule is still the object's.
+        const sized = await expectOriginalRejection(ranged(z.string().max(10)), sent);
+        expect(envelope(sized).data?.issues).toEqual([
+          expect.objectContaining({ code: 'too_big', path: ['v', 'end'] }),
+          expect.objectContaining({ code: 'custom', path: ['v', 'end'] }),
+        ]);
+        expect(adds('mcp.input.coerced')).toEqual([]);
+      });
+
+      it("keeps exactly the coerce: false rejection of a list's rule at an element", async () => {
+        const spaceless = toolTakingOne(
+          z.array(z.string()).superRefine((list, ctx) => {
+            for (const [index, entry] of list.entries()) {
+              if (/\s/.test(entry)) {
+                ctx.addIssue({ code: 'custom', message: 'no spaces', path: [index] });
+              }
+            }
+          }),
+          annotations,
+        );
+
+        const result = await expectOriginalRejection(spaceless, { v: ['a', ' b '] });
+        expect(envelope(result).data?.issues).toEqual([
+          expect.objectContaining({ code: 'custom', path: ['v', 1] }),
+        ]);
+      });
+
+      it('rejects a string too long once trimmed exactly as the trimmed string', async () => {
+        const capped = toolTakingOne(z.string().max(4).regex(/^\d+$/), annotations);
+        const padded = await call(capped, { v: ' 12345 ' });
+        const trimmed = await call(capped, { v: '12345' });
+
+        expect(envelope(padded).data?.issues).toEqual([
+          expect.objectContaining({ code: 'too_big', maximum: 4, path: ['v'] }),
+        ]);
+        expect(withoutRequestId(padded)).toEqual(withoutRequestId(trimmed));
+      });
+    });
+
+    it.each([
+      ['a refine', noSpaces, ' bsky.app ', 'bsky.app'],
+      ['a refine in a list', z.array(noSpaces), ['a', ' b '], ['a', 'b']],
+      ['a refine of a one-or-many field', z.union([noSpaces, z.array(noSpaces)]), ' b ', 'b'],
+      ['a size cap written as a refine', eightBytes, 'line one\n', 'line one'],
+      ['a refine beside a length check', noSpaces.max(4), ' abcd ', 'abcd'],
+      [
+        'a refine beside a pattern in a union',
+        z.union([DIGITS, eightBytes]),
+        'line one\n',
+        'line one',
+      ],
+      [
+        'a .superRefine()',
+        z.string().superRefine((value, ctx) => {
+          if (/\s/.test(value)) ctx.addIssue({ code: 'custom', message: 'no spaces' });
+        }),
+        ' x ',
+        'x',
+      ],
+    ])(
+      'trims a string failing %s only where readOnlyHint is true',
+      async (_label, schema, sent, expected) => {
+        const result = await call(toolTakingOne(schema, { readOnlyHint: true }), { v: sent });
+
+        expect(result.isError).toBeUndefined();
+        expect(seen).toEqual({ v: expected });
+        expect(adds('mcp.input.coerced')).toEqual([
+          { 'mcp.tool.name': 'prevalidation_respelled', 'mcp.input.coercion': 'padded_string' },
+        ]);
+
+        counterAdds.length = 0;
+        seen = undefined;
+        for (const annotations of [undefined, { readOnlyHint: false }, { idempotentHint: true }]) {
+          await expectOriginalRejection(toolTakingOne(schema, annotations), { v: sent });
+        }
+        expect(seen).toBeUndefined();
+        expect(adds('mcp.input.coerced')).toEqual([]);
+      },
+    );
+
+    it('keeps exactly the coerce: false rejection when a refine throws on the trimmed string', async () => {
+      const throwing = toolTakingOne(
+        z.string().refine((value) => {
+          if (value === 'a') throw new Error('boom');
+          return !/\s/.test(value);
+        }, 'no spaces'),
+        { readOnlyHint: true },
+      );
+
+      await expectOriginalRejection(throwing, { v: ' a ' });
+    });
+
+    it('reports only an unrelated invalid field beside a trim that held (#706)', async () => {
+      const lookup = toolTaking(
+        z.object({
+          pmid: DIGITS.describe('PMID.'),
+          limit: z.number().max(5).describe('Maximum results.'),
+        }),
+      );
+      const result = await call(lookup, { pmid: ' 42 ', limit: 9 });
+
+      expect(envelope(result).data?.issues).toEqual([
+        expect.objectContaining({ code: 'too_big', path: ['limit'] }),
+      ]);
+      expect(adds('mcp.input.coerced')).toEqual([]);
+    });
+  });
+
+  // -----------------------------------------------------------------------
+  // #933, #938, #939 — what the repairs that respell or delete a string share
+  // -----------------------------------------------------------------------
+
+  describe('a string respelled or deleted (#933, #938, #939)', () => {
+    it.each([
+      ['an option', { region: 'US' }],
+      ['a padded string', { code: ' 42 ' }],
+      ['a blank', { region: '' }],
+      ['an option two objects down', { routing: { to: { region: 'US' } } }],
+      ['a padded string two objects down', { routing: { to: { code: ' 42 ' } } }],
+      ['a blank two objects down', { routing: { to: { code: '' } } }],
+    ])(
+      'keeps the coerce: false rejection of %s at a headerParam property',
+      async (_label, args) => {
+        const region = z.enum(['us', 'eu']);
+        const routed = toolTaking(
+          z.object({
+            region: headerParam(region, 'Region').optional(),
+            code: headerParam(DIGITS, 'Code').optional(),
+            routing: z
+              .object({
+                to: z.object({
+                  region: headerParam(region, 'To-Region').optional(),
+                  code: headerParam(DIGITS, 'To-Code').optional(),
+                  fallback: region.optional(),
+                }),
+              })
+              .optional(),
+          }),
+          { readOnlyHint: true },
+        );
+
+        await expectOriginalRejection(routed, args);
+        expect(adds('mcp.input.coerced')).toEqual([]);
+        // A field no header carries is still repaired beside the designated ones.
+        expect(
+          (await call(routed, { routing: { to: { fallback: 'US' } } })).isError,
+        ).toBeUndefined();
+        expect(seen).toEqual({ routing: { to: { fallback: 'us' } } });
+      },
+    );
+
+    it.each([
+      [
+        'an option',
+        z.union([
+          z.object({ kind: z.number(), code: SORT }),
+          z.object({ kind: z.literal(2), code: z.string() }),
+        ]),
+        { kind: '2', code: 'DATE' },
+        { kind: 2, code: 'DATE' },
+      ],
+      [
+        'a padded string',
+        z.union([
+          z.object({ kind: z.number(), code: DIGITS }),
+          z.object({ kind: z.literal(2), code: z.string() }),
+        ]),
+        { kind: '2', code: ' 42 ' },
+        { kind: 2, code: ' 42 ' },
+      ],
+      [
+        'an option beside a tag inside a nested union',
+        z.union([
+          z.object({
+            to: z.union([
+              z.object({ kind: z.literal(1), id: z.string() }),
+              z.object({ kind: z.literal(2) }),
+            ]),
+            code: SORT,
+          }),
+          z.object({ to: z.object({ kind: z.literal(3) }), code: z.string() }),
+        ]),
+        { to: { kind: '3' }, code: 'DATE' },
+        { to: { kind: 3 }, code: 'DATE' },
+      ],
+      [
+        'a blank',
+        z.union([
+          z.object({ kind: z.number(), code: SORT.optional() }),
+          z.object({ kind: z.literal(2), code: z.string() }),
+        ]),
+        { kind: '2', code: '' },
+        { kind: 2, code: '' },
+      ],
+    ])(
+      'keeps %s as sent where the other repairs alone select a branch that takes it',
+      async (_label, schema, sent, expected) => {
+        const result = await call(toolTakingOne(schema, { readOnlyHint: true }), { v: sent });
+
+        expect(result.isError).toBeUndefined();
+        expect(seen).toEqual({ v: expected });
+        expect(adds('mcp.input.coerced')).toEqual([
+          { 'mcp.tool.name': 'prevalidation_respelled', 'mcp.input.coercion': 'string_as_number' },
+        ]);
+      },
+    );
+
+    it('keeps a blank as sent in the branch a respelled tag selects', async () => {
+      // The first branch refuses the tag and the blank; the second refuses the tag alone.
+      const crossed = toolTakingOne(
+        z.union([
+          z.object({ kind: z.enum(['a', 'b']), code: SORT.optional() }),
+          z.object({ kind: z.literal('c'), code: z.string() }),
+        ]),
+        { readOnlyHint: true },
+      );
+      const result = await call(crossed, { v: { kind: 'C', code: '' } });
+
+      expect(result.isError).toBeUndefined();
+      expect(seen).toStrictEqual({ v: { kind: 'c', code: '' } });
+      expect(adds('mcp.input.coerced')).toEqual([
+        { 'mcp.tool.name': 'prevalidation_respelled', 'mcp.input.coercion': 'string_as_option' },
+      ]);
+    });
+
+    it('keeps a blank as sent where the repairs beside it, a respelled option included, make the call valid', async () => {
+      const mixed = toolTaking(
+        z.object({
+          to: z.union([
+            z.object({ kind: z.number(), code: SORT.optional() }),
+            z.object({ kind: z.literal(2), code: z.string() }),
+          ]),
+          sort: SORT,
+        }),
+        { readOnlyHint: true },
+      );
+      const sent = { to: { kind: '2', code: '' }, sort: 'DATE' };
+      const on = await call(mixed, sent);
+      const viaOn = seen;
+      const off = await call(mixed, sent, { blankAsUnset: false });
+
+      expect(on.isError).toBeUndefined();
+      expect(viaOn).toStrictEqual({ to: { kind: 2, code: '' }, sort: 'date' });
+      expect(off.isError).toBeUndefined();
+      expect(seen).toStrictEqual(viaOn);
+    });
+
+    it.each<[label: string, field: z.ZodType, sent: string, beside: Record<string, unknown>]>([
+      ['an option', SORT, 'DATE', { code: 'date' }],
+      ['a padded string', DIGITS, ' 42 ', { code: '42' }],
+      ['a blank', SORT.optional(), '', {}],
+    ])(
+      'keeps %s as sent in the branch a repaired tag selects, though one elsewhere is repaired',
+      async (_label, field, sent, beside) => {
+        // The first branch takes any number as its tag; the second failed on the quoted tag alone.
+        const paired = toolTaking(
+          z.object({
+            to: z.union([
+              z.object({ kind: z.number(), code: field }),
+              z.object({ kind: z.literal(2), code: z.string() }),
+            ]),
+            code: field,
+          }),
+          { readOnlyHint: true },
+        );
+        const result = await call(paired, { to: { kind: '2', code: sent }, code: sent });
+
+        expect(result.isError).toBeUndefined();
+        expect(seen).toStrictEqual({ to: { kind: 2, code: sent }, ...beside });
+      },
+    );
+
+    it('leaves a string two issues name to the repair that reads it as another type', async () => {
+      // One side takes a number or a pattern and the other only a number: its issue comes second.
+      const joined = toolTakingOne(z.intersection(z.union([z.number(), DIGITS]), z.number()));
+      const result = await call(joined, { v: ' 42 ' });
+
+      expect(result.isError).toBeUndefined();
+      expect(seen).toEqual({ v: 42 });
+    });
+  });
+
+  // -----------------------------------------------------------------------
+  // #479, #487, #707, #602, #616, #933, #938, #939 — several repair kinds on one call
+  // -----------------------------------------------------------------------
+
+  describe('several repair kinds on one call (#479, #487, #707, #602, #616, #933, #938, #939)', () => {
     it('adds one increment per kind and writes one debug log naming every kind', async () => {
       const result = await call(objecty, {
         target: STRINGIFIED_TARGET,
@@ -3629,6 +4599,7 @@ describe('tool argument pre-validation', () => {
     it('names every kind once, in kind order, whatever order the arguments arrive in', async () => {
       const everyKind = tool('prevalidation_every_kind', {
         description: 'Takes a field each repair kind applies to.',
+        annotations: { readOnlyHint: true },
         input: z.object({
           tags: z.array(z.string()).optional().describe('Tags.'),
           section: z
@@ -3639,14 +4610,20 @@ describe('tool argument pre-validation', () => {
           limit: z.number().optional().describe('Limit.'),
           exact: z.boolean().optional().describe('Exact match only.'),
           ids: z.array(z.string()).optional().describe('IDs.'),
+          sort: SORT.optional().describe('Sort order.'),
+          pmid: DIGITS.optional().describe('PMID.'),
           note: z.string().optional().describe('Note.'),
+          before: DIGITS.optional().describe('Cursor.'),
         }),
         output: ok,
         handler: record,
       });
 
       const result = await call(everyKind, {
+        before: '',
         note: null,
+        pmid: ' 42 ',
+        sort: ' DATE ',
         ids: 'a',
         exact: 'true',
         limit: '5',
@@ -3657,6 +4634,8 @@ describe('tool argument pre-validation', () => {
 
       expect(result.isError).toBeUndefined();
       expect(seen).toEqual({
+        pmid: '42',
+        sort: 'date',
         ids: ['a'],
         exact: true,
         limit: 5,
@@ -3671,13 +4650,18 @@ describe('tool argument pre-validation', () => {
         'string_as_number',
         'string_as_boolean',
         'string_as_array',
+        'string_as_option',
+        'padded_string',
         'null_as_absent',
+        'blank_as_absent',
       ]);
       expect(debugLines('arguments validated after repairing')).toEqual([
         "Tool 'prevalidation_every_kind': arguments validated after repairing a stringified " +
           'array, a stringified object, an integer sent for a string, a string sent for a ' +
-          'number, a string sent for a boolean, a string sent for an array and null sent for ' +
-          'an optional field.',
+          'number, a string sent for a boolean, a string sent for an array, an option sent in ' +
+          'another case or with surrounding whitespace, a string sent with surrounding ' +
+          'whitespace, null sent for an optional field and an empty string sent for an ' +
+          'optional field.',
       ]);
     });
 
@@ -5010,9 +5994,9 @@ describe('tool argument pre-validation', () => {
           AB,
         ],
         [
-          'a miscased tag beside a repaired ID',
+          'a misspelled tag beside a repaired ID',
           searchOrFetch,
-          { target: { kind: 'Search', query: 'x', id: 5 } },
+          { target: { kind: 'serach', query: 'x', id: 5 } },
           'target.kind: Invalid option: expected one of "search"|"fetch"',
           'target.kind: Invalid option: expected one of "search"|"fetch"',
         ],
@@ -5083,6 +6067,19 @@ describe('tool argument pre-validation', () => {
         expect(envelope(off).message).toContain(
           'target.kind: Invalid option: expected one of "1"|"2"',
         );
+      });
+
+      it('repairs a miscased tag on the branch it names, beside a key that branch strips (#938)', async () => {
+        const result = await call(searchOrFetch, { target: { kind: 'Search', query: 'x', id: 5 } });
+
+        expect(result.isError).toBeUndefined();
+        expect(seen).toEqual({ target: { kind: 'search', query: 'x' } });
+        expect(adds('mcp.input.coerced')).toEqual([
+          {
+            'mcp.tool.name': 'prevalidation_search_or_fetch',
+            'mcp.input.coercion': 'string_as_option',
+          },
+        ]);
       });
     });
 
@@ -7355,6 +8352,14 @@ describe('tool argument pre-validation', () => {
         'accepted',
       ],
       [
+        'blanks sent for optional fields of a read-only tool (#933)',
+        toolTakingOne(z.array(z.object({ id: z.number(), note: SORT.optional() })), {
+          readOnlyHint: true,
+        }),
+        (n: number) => ({ v: Array.from({ length: n }, (_, i) => ({ id: i, note: '' })) }),
+        'accepted',
+      ],
+      [
         'nulls sent for optional fields 20 levels into a recursive schema (#616)',
         tree,
         (n: number) => deepLeaves(Array.from({ length: n }, (_, i) => ({ id: i, note: null }))),
@@ -7624,6 +8629,59 @@ describe('tool argument pre-validation', () => {
 
           // ~6× on Bun and Node, ~8× under coverage.
           expectCostToParseUnder(digits, args, 12);
+        },
+        CPU_COST_TIMEOUT_MS,
+      );
+
+      it(
+        'accepts 20,000 options in another case, folding their 500-option list once (#938)',
+        () => {
+          const options = Array.from({ length: 500 }, (_, i) => `option_${i}`);
+          const picked = toolTakingOne(z.array(z.enum(options)));
+          const args = { v: Array.from({ length: 20_000 }, () => 'OPTION_499') };
+          expect(parseToolArguments(picked, args)).toEqual({
+            v: Array.from({ length: 20_000 }, () => 'option_499'),
+          });
+
+          // Beside Zod's own failure, which names all 500 options in every issue it raises.
+          const failure = cpuMs(() => picked.input.safeParse(args).error?.issues.length, 3);
+          const through = cpuMs(
+            () => parseToolArguments(picked, args),
+            3,
+            (ms) => ms / failure < 2,
+          );
+          // ~1.1×; ~3× when the list is folded for each value.
+          expect(through / failure).toBeLessThan(2);
+        },
+        CPU_COST_TIMEOUT_MS,
+      );
+
+      it(
+        'accepts 20,000 rows that each need a number read and a string trimmed (#939)',
+        () => {
+          const rows = toolTakingOne(z.array(z.object({ n: z.number(), id: DIGITS })));
+          const row = (n: unknown, id: string) => Array.from({ length: 20_000 }, () => ({ n, id }));
+          const args = { v: row('1', ' 42 ') };
+          expect(parseToolArguments(rows, args)).toEqual({ v: row(1, '42') });
+
+          // The numbers alone are parsed first, then both: ~7× on Bun, ~8× on Node.
+          expectCostToParseUnder(rows, args, 18);
+        },
+        CPU_COST_TIMEOUT_MS,
+      );
+
+      it(
+        'accepts 20,000 rows that each need a number read, a string trimmed, and a blank deleted (#933)',
+        () => {
+          const rows = toolTakingOne(
+            z.array(z.object({ n: z.number(), id: DIGITS, sort: SORT.optional() })),
+            { readOnlyHint: true },
+          );
+          const row = (value: unknown) => Array.from({ length: 20_000 }, () => value);
+          const args = { v: row({ n: '1', id: ' 42 ', sort: '' }) };
+          expect(parseToolArguments(rows, args)).toStrictEqual({ v: row({ n: 1, id: '42' }) });
+
+          expectCostToParseUnder(rows, args, 24);
         },
         CPU_COST_TIMEOUT_MS,
       );
@@ -8059,6 +9117,7 @@ describe('tool argument pre-validation', () => {
       ['a repaired number and boolean (#707)', scalars, { maxResults: '15', freeFullText: 'true' }],
       ['a lone string for a list (#602)', lists, { parkCode: 'yell' }],
       ['null for optional fields (#616)', nullable, { query: 'x', sort: null, limit: null }],
+      ['a blank for optional fields (#933)', blankable, { query: 'x', sort: '', limit: '' }],
       ['a quoted discriminator (#714)', tagField, { s: { kind: '1', id: 'x' } }],
       ['a quoted literal tag (#714)', plainTag, { target: { kind: '1', id: '7' } }],
     ])('succeeds through the helper for %s', async (_label, def, args) => {
@@ -8243,9 +9302,13 @@ describe('tool argument pre-validation', () => {
       expect(result.content).toEqual([{ type: 'text', text: '**1 park**, first: yell' }]);
     });
 
-    it('renders a call rescued by deleting null on both surfaces', async () => {
+    it.each([
+      ['null', null],
+      ['a blank (#933)', ''],
+    ])('renders a call rescued by deleting %s on both surfaces', async (_label, unset) => {
       const formatted = tool('prevalidation_formatted_sort', {
         description: 'Formats the sort and page size it resolved.',
+        annotations: { readOnlyHint: true },
         input: z.object({
           sort: z.enum(['relevance', 'date']).default('relevance').describe('Sort order.'),
           limit: z.number().int().default(10).describe('Page size.'),
@@ -8261,7 +9324,7 @@ describe('tool argument pre-validation', () => {
         },
       });
 
-      const result = await call(formatted, { sort: null, limit: null });
+      const result = await call(formatted, { sort: unset, limit: unset });
 
       expect(result.structuredContent).toEqual({ sort: 'relevance', limit: 10 });
       expect(result.content).toEqual([{ type: 'text', text: '**10** by relevance' }]);
@@ -8342,15 +9405,22 @@ describe('tool argument pre-validation', () => {
     });
 
     it('publishes the same listing under every pre-validation switch', async () => {
-      const reference = await listed(probes);
+      const tools = [...probes, blankable];
+      const reference = await listed(tools);
 
       for (const input of [
+        { blankAsUnset: false },
         { coerce: false },
         { ignoreKeys: false as const },
         { caseStyleAliases: false },
-        { ignoreKeys: ['some_client_field'], caseStyleAliases: false, coerce: false },
+        {
+          ignoreKeys: ['some_client_field'],
+          caseStyleAliases: false,
+          blankAsUnset: false,
+          coerce: false,
+        },
       ]) {
-        expect(await listed(probes, input)).toBe(reference);
+        expect(await listed(tools, input)).toBe(reference);
       }
     });
 

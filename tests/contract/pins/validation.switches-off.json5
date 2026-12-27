@@ -397,6 +397,70 @@
       }
     }
   },
+  "contract_probe: empty string a defaulted field refuses": {
+    "rejected": {
+      "content": [
+        {
+          "text": "Error: Input validation error: Invalid arguments for tool contract_probe: limit: Invalid input: expected number, received string\n\nRecovery: Send limit as a number, not a string.\n\n(reason invalid_arguments · request <requestId>)",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "structuredContent": {
+        "error": {
+          "code": -32602,
+          "data": {
+            "issues": [
+              {
+                "code": "invalid_type",
+                "path": [
+                  "limit"
+                ]
+              }
+            ],
+            "reason": "invalid_arguments",
+            "recovery": {
+              "hint": "Send limit as a number, not a string."
+            },
+            "requestId": "<requestId>"
+          },
+          "message": "Input validation error: Invalid arguments for tool contract_probe: limit: Invalid input: expected number, received string"
+        }
+      }
+    }
+  },
+  "contract_probe: empty string an optional field refuses": {
+    "rejected": {
+      "content": [
+        {
+          "text": "Error: Input validation error: Invalid arguments for tool contract_probe: maxResults: Invalid input: expected number, received string\n\nRecovery: Send maxResults as a number, not a string.\n\n(reason invalid_arguments · request <requestId>)",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "structuredContent": {
+        "error": {
+          "code": -32602,
+          "data": {
+            "issues": [
+              {
+                "code": "invalid_type",
+                "path": [
+                  "maxResults"
+                ]
+              }
+            ],
+            "reason": "invalid_arguments",
+            "recovery": {
+              "hint": "Send maxResults as a number, not a string."
+            },
+            "requestId": "<requestId>"
+          },
+          "message": "Input validation error: Invalid arguments for tool contract_probe: maxResults: Invalid input: expected number, received string"
+        }
+      }
+    }
+  },
   "contract_probe: empty string on an optional field": {
     "accepted": {
       "content": [
@@ -430,6 +494,39 @@
       },
       "structuredContent": {
         "ok": true
+      }
+    }
+  },
+  "contract_probe: enum option in another case": {
+    "rejected": {
+      "content": [
+        {
+          "text": "Error: Input validation error: Invalid arguments for tool contract_probe: filter.op: Invalid option: expected one of \"eq\"\\|\"ne\"\n\n(reason invalid_arguments · request <requestId>)",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "structuredContent": {
+        "error": {
+          "code": -32602,
+          "data": {
+            "issues": [
+              {
+                "code": "invalid_value",
+                "path": [
+                  "filter",
+                  "op"
+                ]
+              }
+            ],
+            "reason": "invalid_arguments",
+            "recovery": {
+              "hint": "filter.op: Invalid option: expected one of \"eq\"|\"ne\""
+            },
+            "requestId": "<requestId>"
+          },
+          "message": "Input validation error: Invalid arguments for tool contract_probe: filter.op: Invalid option: expected one of \"eq\"|\"ne\""
+        }
       }
     }
   },
@@ -633,6 +730,39 @@
             "requestId": "<requestId>"
           },
           "message": "Input validation error: Invalid arguments for tool contract_probe: query: Invalid input: expected string, received undefined"
+        }
+      }
+    }
+  },
+  "contract_probe: nested union, discriminator in another case": {
+    "rejected": {
+      "content": [
+        {
+          "text": "Error: Input validation error: Invalid arguments for tool contract_probe: shape.kind: Invalid discriminator value. Expected 'circle' \\| 'square'\n\n(reason invalid_arguments · request <requestId>)",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "structuredContent": {
+        "error": {
+          "code": -32602,
+          "data": {
+            "issues": [
+              {
+                "code": "invalid_union",
+                "path": [
+                  "shape",
+                  "kind"
+                ]
+              }
+            ],
+            "reason": "invalid_arguments",
+            "recovery": {
+              "hint": "shape.kind: Invalid discriminator value. Expected 'circle' | 'square'"
+            },
+            "requestId": "<requestId>"
+          },
+          "message": "Input validation error: Invalid arguments for tool contract_probe: shape.kind: Invalid discriminator value. Expected 'circle' | 'square'"
         }
       }
     }
@@ -1125,6 +1255,38 @@
       }
     }
   },
+  "contract_union_root: empty string a defaulted field refuses, on a tool not declared read-only": {
+    "rejected": {
+      "content": [
+        {
+          "text": "Error: Input validation error: Invalid arguments for tool contract_union_root: fuzzy: Invalid input: expected boolean, received string\n\nRecovery: Send fuzzy as a boolean, not a string.\n\n(reason invalid_arguments · request <requestId>)",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "structuredContent": {
+        "error": {
+          "code": -32602,
+          "data": {
+            "issues": [
+              {
+                "code": "invalid_type",
+                "path": [
+                  "fuzzy"
+                ]
+              }
+            ],
+            "reason": "invalid_arguments",
+            "recovery": {
+              "hint": "Send fuzzy as a boolean, not a string."
+            },
+            "requestId": "<requestId>"
+          },
+          "message": "Input validation error: Invalid arguments for tool contract_union_root: fuzzy: Invalid input: expected boolean, received string"
+        }
+      }
+    }
+  },
   "contract_union_root: union root, defaulted branch": {
     "accepted": {
       "content": [
@@ -1140,6 +1302,38 @@
       },
       "structuredContent": {
         "ok": true
+      }
+    }
+  },
+  "contract_union_root: union root, discriminator in another case": {
+    "rejected": {
+      "content": [
+        {
+          "text": "Error: Input validation error: Invalid arguments for tool contract_union_root: mode: Invalid discriminator value. Expected 'byId' \\| 'byName'\n\n(reason invalid_arguments · request <requestId>)",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "structuredContent": {
+        "error": {
+          "code": -32602,
+          "data": {
+            "issues": [
+              {
+                "code": "invalid_union",
+                "path": [
+                  "mode"
+                ]
+              }
+            ],
+            "reason": "invalid_arguments",
+            "recovery": {
+              "hint": "mode: Invalid discriminator value. Expected 'byId' | 'byName'"
+            },
+            "requestId": "<requestId>"
+          },
+          "message": "Input validation error: Invalid arguments for tool contract_union_root: mode: Invalid discriminator value. Expected 'byId' | 'byName'"
+        }
       }
     }
   },
