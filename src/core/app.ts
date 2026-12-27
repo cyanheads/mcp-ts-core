@@ -17,6 +17,7 @@ import { z } from 'zod';
 import { resolveAppRoot } from '@/config/appRoot.js';
 import { loadEnvFile, preloadEnvFile } from '@/config/envFile.js';
 import { config, normalizeEnv, resetConfig } from '@/config/index.js';
+import { registerCapacityGauges, registerProcessGauges } from '@/core/gauges.js';
 import { startGcPressureLoop } from '@/core/gcPressure.js';
 import {
   buildServerManifest,
@@ -64,6 +65,7 @@ import { SpeechService } from '@/services/speech/core/SpeechService.js';
 import type { SpeechProviderConfig } from '@/services/speech/types.js';
 import { StorageService } from '@/storage/core/StorageService.js';
 import { createStorageProvider } from '@/storage/core/storageFactory.js';
+import { InMemoryProvider } from '@/storage/providers/inMemory/inMemoryProvider.js';
 import type { Database } from '@/storage/providers/supabase/supabase.types.js';
 import { configurationError, JsonRpcErrorCode, McpError } from '@/types-global/errors.js';
 import {
@@ -83,7 +85,6 @@ import {
   sdk as openTelemetrySdk,
   shutdownOpenTelemetry,
 } from '@/utils/telemetry/instrumentation.js';
-import { createObservableGauge } from '@/utils/telemetry/metrics.js';
 import { runDetached, withSpan } from '@/utils/telemetry/trace.js';
 
 import frameworkPackageJson from '../../package.json' with { type: 'json' };
@@ -231,9 +232,12 @@ export interface CreateAppOptions<TSupabaseClient extends object = SupabaseClien
    * passes through: dropping client-added root keys, then rewriting key
    * aliases, and, after a failed parse, repairing a JSON-stringified array or
    * object, an integer sent for a string, a string sent for a number or
-   * boolean, a lone string sent for an array, or `null` sent for an optional
-   * field. When that still fails and the drop discarded a key, the stages rerun
-   * alias-first, kept only if the call then validates.
+   * boolean, a lone string sent for an array, a listed option sent in another
+   * case or with surrounding whitespace, a string a pattern or format refused
+   * for its surrounding whitespace, `null` sent for an optional field, or, on a
+   * tool declaring `readOnlyHint: true`, `""` sent for one. When that still
+   * fails and the drop discarded a key, the stages rerun alias-first, kept only
+   * if the call then validates.
    *
    * Every stage is on with no configuration. An entry here either extends a
    * stage or turns it off for the whole server; nothing about the advertised
@@ -244,7 +248,8 @@ export interface CreateAppOptions<TSupabaseClient extends object = SupabaseClien
    * input: {
    *   ignoreKeys: ['some_client_field'], // adds to the built-in list; `false` disables the stage
    *   caseStyleAliases: false,           // declared `inputAliases` only
-   *   coerce: false,                     // never repair an argument value
+   *   blankAsUnset: false,               // keep rejecting `""` on read-only tools
+   *   coerce: false,                     // never repair an argument value, blanks included
    * }
    * ```
    */
@@ -484,6 +489,8 @@ export interface ComposedApp<TSupabaseClient extends object = SupabaseClientHand
   bus: ServerEventBus;
   coreServices: CoreServices<TSupabaseClient>;
   createServer: FrameworkServerFactory;
+  /** The storage provider when it is the in-memory one, whose entries `createApp` measures. */
+  inMemoryStorage?: InMemoryProvider;
   /**
    * Server manifest — the single source of truth for the `/mcp` status JSON,
    * the SEP-1649 Server Card at `/.well-known/mcp.json`, and the HTML landing
@@ -808,6 +815,7 @@ export async function composeServices<TSupabaseClient extends object = SupabaseC
     coreServices,
     createServer,
     manifest,
+    ...(storageProvider instanceof InMemoryProvider && { inMemoryStorage: storageProvider }),
     ...(skills && { skillNames: skills.names }),
   };
 }
@@ -1026,7 +1034,7 @@ export async function createApp<TSupabaseClient extends object = SupabaseClientH
     }
     throw err;
   }
-  const { bus, coreServices, createServer, manifest, skillNames } = composed;
+  const { bus, coreServices, createServer, inMemoryStorage, manifest, skillNames } = composed;
   const { definitionCounts } = manifest;
 
   // --- Initialize OTEL ---
@@ -1034,76 +1042,9 @@ export async function createApp<TSupabaseClient extends object = SupabaseClientH
     console.error('[Startup] Failed to initialize OpenTelemetry:', err);
   });
 
-  // --- Process-level observable gauges (registered once after OTEL init) ---
-  if (typeof process !== 'undefined' && typeof process.memoryUsage === 'function') {
-    // Share a single memoryUsage() syscall across the three gauge callbacks per collection cycle. The snapshot is refreshed at most once per 100 ms.
-    let memSnapshot: NodeJS.MemoryUsage | undefined;
-    let memSnapshotTs = 0;
-    const getMemSnapshot = (): NodeJS.MemoryUsage => {
-      const now = Date.now();
-      if (!memSnapshot || now - memSnapshotTs > 100) {
-        memSnapshot = process.memoryUsage();
-        memSnapshotTs = now;
-      }
-      return memSnapshot;
-    };
-
-    createObservableGauge(
-      'process.memory.rss',
-      'Process resident set size',
-      () => getMemSnapshot().rss,
-      'bytes',
-    );
-    createObservableGauge(
-      'process.memory.heap_used',
-      'V8 heap memory used',
-      () => getMemSnapshot().heapUsed,
-      'bytes',
-    );
-    createObservableGauge(
-      'process.memory.heap_total',
-      'V8 total heap size',
-      () => getMemSnapshot().heapTotal,
-      'bytes',
-    );
-  }
-  if (typeof process !== 'undefined' && typeof process.uptime === 'function') {
-    createObservableGauge(
-      'process.uptime',
-      'Process uptime in seconds',
-      () => process.uptime(),
-      's',
-    );
-  }
-
-  // --- Event loop gauges (delay + utilization) ---
-  if (typeof process !== 'undefined') {
-    try {
-      const { monitorEventLoopDelay, performance } = await import('node:perf_hooks');
-      const eld = monitorEventLoopDelay({ resolution: 20 });
-      eld.enable();
-      createObservableGauge(
-        'process.event_loop.delay',
-        'Event loop delay p99 in milliseconds',
-        () => eld.percentile(99) / 1e6, // ns → ms
-        'ms',
-      );
-      let prevELU = performance.eventLoopUtilization();
-      createObservableGauge(
-        'process.event_loop.utilization',
-        'Event loop utilization ratio (0 = idle, 1 = saturated)',
-        () => {
-          const current = performance.eventLoopUtilization();
-          const delta = performance.eventLoopUtilization(prevELU, current);
-          prevELU = current;
-          return delta.utilization;
-        },
-        '1',
-      );
-    } catch {
-      // perf_hooks unavailable in this runtime — skip silently
-    }
-  }
+  // --- Observable gauges, which bind to the provider that init just registered ---
+  await registerProcessGauges();
+  registerCapacityGauges({ canvas: coreServices.canvas, inMemoryStorage });
 
   // --- Initialize logger ---
   await logger.initialize(config.logLevel as McpLogLevel, config.mcpTransportType);

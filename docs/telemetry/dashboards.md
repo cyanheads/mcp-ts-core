@@ -29,11 +29,12 @@ The dashboard targets the **OTel Collector → Prometheus exporter** translation
 | Histogram `mcp.tool.input_bytes` | `mcp_tool_input_bytes_{bucket,sum,count}` |
 | UpDownCounter `mcp.requests.active` | `mcp_requests_active` |
 | Observable gauge `mcp.sessions.active` | `mcp_sessions_active` |
+| Observable gauge `mcp.canvas.memory` (`bytes`) | `mcp_canvas_memory_bytes` |
 | Observable gauge `process.event_loop.utilization` (unit `1`) | `process_event_loop_utilization_ratio` |
 | Resource attribute `service.name` | label `service_name` |
 | Attribute key `mcp.tool.name` | label `mcp_tool_name` |
 
-Dots become underscores everywhere. Counters get `_total`. Histograms with physical units (`s`, `ms`, `bytes`) get the unit appended; non-physical units (`{calls}`, `{requests}`) get nothing. Dimensionless ratio (unit `1`) becomes `_ratio`.
+Dots become underscores everywhere. Counters get `_total`. Histograms and gauges with physical units (`s`, `ms`, `bytes`) get the unit appended; non-physical units (`{calls}`, `{requests}`) get nothing. Dimensionless ratio (unit `1`) becomes `_ratio`.
 
 ---
 
@@ -49,7 +50,7 @@ Dots become underscores everywhere. Counters get `_total`. Histograms with physi
 | **HTTP server & client** | Server: req rate by method, p50/p95/p99 latency, status code distribution. Client: p95 duration by upstream `server_address`. |
 | **Sessions / Auth** | Session events (`created`/`terminated`/`rejected`/`stale_cleanup`), heartbeat failures by transport, auth attempts and p95 by outcome (`success`/`failure`/`missing`). |
 | **Errors & rate limits** | Classified errors keyed on JSON-RPC code (`-32603`, `-32001`, …), and the rate-limit rejection rate (one series; the limiter key is not a label). |
-| **Process health** | RSS / heap used / heap total, event loop p99 delay (thresholded 50/200 ms), event loop utilization (thresholded 0.7/0.9), and process uptime. |
+| **Process health** | RSS / heap used / heap total, event loop p99 delay (thresholded 50/200 ms), event loop utilization (thresholded 0.7/0.9), and process uptime. Then what fills that memory: bytes held by open canvases, in-memory storage, and each cache, how many canvases and entries that is, and canvas events (`created`/`dropped`/`expired`/`evicted`/`refused`). A server without canvases, in-memory storage, or a cache has no line for it. |
 
 ---
 

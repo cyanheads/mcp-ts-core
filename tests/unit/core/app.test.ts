@@ -13,6 +13,7 @@ const {
   mockCreateStorageProvider,
   mockInitializeOpenTelemetry,
   mockLogger,
+  mockMeter,
   mockObserveStdinEof,
   mockStopWatchingStdin,
   mockPromptRegistry,
@@ -74,6 +75,7 @@ const {
 
   const mockLogger = {
     close: vi.fn(async () => {}),
+    debug: vi.fn(),
     drainPendingToStderr: vi.fn(),
     error: vi.fn(),
     fatal: vi.fn(),
@@ -134,6 +136,10 @@ const {
   const mockInitializeOpenTelemetry = vi.fn(async () => {});
   const mockShutdownOpenTelemetry = vi.fn(async () => {});
   const mockCreateObservableGauge = vi.fn();
+  /** What `getMeter()` returns: its gauges take callbacks that observe with attributes. */
+  const mockMeter = {
+    createObservableGauge: vi.fn((_name: string, _options: unknown) => ({ addCallback: vi.fn() })),
+  };
   const mockWithSpan = vi.fn(
     async (_name: string, fn: (span: { setAttribute: typeof vi.fn }) => unknown) => {
       const span = { setAttribute: vi.fn() };
@@ -197,6 +203,7 @@ const {
     mockCreateStorageProvider,
     mockInitializeOpenTelemetry,
     mockLogger,
+    mockMeter,
     mockObserveStdinEof,
     mockStopWatchingStdin,
     mockPromptRegistry,
@@ -323,6 +330,7 @@ vi.mock('@/utils/telemetry/instrumentation.js', () => ({
 
 vi.mock('@/utils/telemetry/metrics.js', () => ({
   createObservableGauge: mockCreateObservableGauge,
+  getMeter: () => mockMeter,
 }));
 
 vi.mock('@/utils/telemetry/trace.js', () => ({
@@ -338,6 +346,7 @@ import { composeServices, createApp } from '@/core/app.js';
 import { prompt } from '@/mcp-server/prompts/utils/promptDefinition.js';
 import { resource } from '@/mcp-server/resources/utils/resourceDefinition.js';
 import { disabledTool, tool } from '@/mcp-server/tools/utils/toolDefinition.js';
+import { InMemoryProvider } from '@/storage/providers/inMemory/inMemoryProvider.js';
 import { JsonRpcErrorCode } from '@/types-global/errors.js';
 import { runtimeCaps } from '@/utils/internal/runtime.js';
 
@@ -673,6 +682,65 @@ describe('core/app', () => {
     uptimeSpy.mockRestore();
     memoryUsageSpy.mockRestore();
     nowSpy.mockRestore();
+  });
+
+  describe('capacity gauges (#969)', () => {
+    /** The `mcp.*` gauges `createApp()` created. */
+    const mcpGauges = () =>
+      [...mockCreateObservableGauge.mock.calls, ...mockMeter.createObservableGauge.mock.calls]
+        .map(([name]) => String(name))
+        .filter((name) => name.startsWith('mcp.'))
+        .sort();
+
+    const canvasStub = (measuresMemory: boolean) => ({
+      measuresMemory,
+      memoryBytes: vi.fn(() => 4_096),
+      shutdown: vi.fn(async () => {}),
+      totalActive: vi.fn(() => 3),
+    });
+
+    it('measures the canvas service and in-memory storage, once telemetry has started', async () => {
+      const canvas = canvasStub(true);
+      const storage = new InMemoryProvider();
+      mockCreateCanvasService.mockReturnValueOnce(canvas);
+      mockCreateStorageProvider.mockReturnValueOnce(storage as never);
+      mockInitializeOpenTelemetry.mockImplementationOnce(async () => {
+        await Promise.resolve();
+        expect(mockCreateObservableGauge).not.toHaveBeenCalled();
+      });
+
+      const handle = await createApp();
+
+      expect(mockInitializeOpenTelemetry).toHaveBeenCalledTimes(1);
+      expect(mcpGauges()).toEqual([
+        'mcp.cache.entries',
+        'mcp.cache.memory',
+        'mcp.canvas.active',
+        'mcp.canvas.memory',
+        'mcp.storage.entries',
+        'mcp.storage.memory',
+      ]);
+      expect(getGaugeCallback('mcp.canvas.active')()).toBe(3);
+      expect(getGaugeCallback('mcp.canvas.memory')()).toBe(4_096);
+      await storage.set('tenant-a', 'key', 'four', { requestId: 'r', timestamp: 't' });
+      expect(getGaugeCallback('mcp.storage.entries')()).toBe(1);
+      // 'key' and '"four"' are 9 characters.
+      expect(getGaugeCallback('mcp.storage.memory')()).toBe(18);
+      await handle.shutdown();
+    });
+
+    it('leaves out canvas memory that cannot be read, and storage held elsewhere', async () => {
+      mockCreateCanvasService.mockReturnValueOnce(canvasStub(false));
+      const handle = await createApp();
+      expect(mcpGauges()).toEqual(['mcp.cache.entries', 'mcp.cache.memory', 'mcp.canvas.active']);
+      await handle.shutdown();
+    });
+
+    it('registers no canvas gauge without a canvas service', async () => {
+      const handle = await createApp();
+      expect(mcpGauges()).toEqual(['mcp.cache.entries', 'mcp.cache.memory']);
+      await handle.shutdown();
+    });
   });
 
   it('logs shutdown errors and still flushes telemetry when transport stop fails', async () => {
@@ -1296,7 +1364,7 @@ describe('core/app', () => {
 
   describe('Node.js engines floor', () => {
     const NODE_22_MESSAGE =
-      "@cyanheads/mcp-ts-core requires Node.js >=24.0.0, but this server is running Node.js 22.23.3 (/usr/local/bin/node). Point the client's command at a Node.js 24+ binary, or run the server under Bun >=1.4.4.";
+      "@cyanheads/mcp-ts-core requires Node.js >=24.0.0, but this server is running Node.js 22.23.3 (/usr/local/bin/node). Point the client's command at a Node.js 24+ binary, or run the server under Bun >=1.5.0.";
     const originalCaps = { ...runtimeCaps };
     const versionsDescriptor = Object.getOwnPropertyDescriptor(
       process,

@@ -378,6 +378,46 @@
       "fieldConfig": { "defaults": { "unit": "s", "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "blue", "value": null }] } } },
       "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "auto" },
       "targets": [{ "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "max(process_uptime_seconds{service_name=~\"(?:@[^/]+/)?(?:$service)\"})", "refId": "A" }]
+    },
+    {
+      "id": 95, "type": "timeseries", "title": "Memory held by canvases, storage, and caches",
+      "description": "Canvas memory leaves out blocks spilled to disk and each engine's own overhead of a few MB. Storage and cache memory are estimates.",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 149 },
+      "fieldConfig": { "defaults": { "unit": "bytes", "custom": { "drawStyle": "line", "fillOpacity": 5, "lineInterpolation": "smooth", "lineWidth": 1 }, "color": { "mode": "palette-classic" } } },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "targets": [
+        { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "sum(mcp_canvas_memory_bytes{service_name=~\"(?:@[^/]+/)?(?:$service)\"})", "legendFormat": "Open canvases", "refId": "A" },
+        { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "sum(mcp_storage_memory_bytes{service_name=~\"(?:@[^/]+/)?(?:$service)\"})", "legendFormat": "In-memory storage", "refId": "B" },
+        { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "sum by (mcp_cache_name) (mcp_cache_memory_bytes{service_name=~\"(?:@[^/]+/)?(?:$service)\"})", "legendFormat": "Cache {{mcp_cache_name}}", "refId": "C" }
+      ]
+    },
+    {
+      "id": 96, "type": "timeseries", "title": "Open canvases",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 149 },
+      "fieldConfig": { "defaults": { "unit": "short", "custom": { "drawStyle": "line", "fillOpacity": 10, "lineInterpolation": "smooth", "lineWidth": 1 }, "color": { "mode": "palette-classic" } } },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "targets": [{ "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "sum(mcp_canvas_active{service_name=~\"(?:@[^/]+/)?(?:$service)\"})", "legendFormat": "open", "refId": "A" }]
+    },
+    {
+      "id": 97, "type": "timeseries", "title": "Stored and cached entries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 157 },
+      "fieldConfig": { "defaults": { "unit": "short", "custom": { "drawStyle": "line", "fillOpacity": 5, "lineInterpolation": "smooth", "lineWidth": 1 }, "color": { "mode": "palette-classic" } } },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "targets": [
+        { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "sum(mcp_storage_entries{service_name=~\"(?:@[^/]+/)?(?:$service)\"})", "legendFormat": "In-memory storage", "refId": "A" },
+        { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "sum by (mcp_cache_name) (mcp_cache_entries{service_name=~\"(?:@[^/]+/)?(?:$service)\"})", "legendFormat": "Cache {{mcp_cache_name}}", "refId": "B" }
+      ]
+    },
+    {
+      "id": 98, "type": "timeseries", "title": "Canvas events / sec",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 157 },
+      "fieldConfig": { "defaults": { "unit": "cps", "custom": { "drawStyle": "line", "fillOpacity": 10, "lineInterpolation": "smooth", "lineWidth": 1 }, "color": { "mode": "palette-classic" } } },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "targets": [{ "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "sum by (mcp_canvas_event) (rate(mcp_canvas_events_total{service_name=~\"(?:@[^/]+/)?(?:$service)\"}[$__rate_interval]))", "legendFormat": "{{mcp_canvas_event}}", "refId": "A" }]
     }
   ]
 }

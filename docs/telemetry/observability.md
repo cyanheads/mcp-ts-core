@@ -106,7 +106,7 @@ Trace context propagates across HTTP boundaries via W3C `traceparent` headers. H
 
 ## Metrics
 
-All custom metrics are namespaced `mcp.*` (or `process.*`/`http.client.*` where standard semconv applies). Counters and histograms are created on first use, and the SDK exports a series only once a value has been recorded on it: a path a server never takes (a rate-limit rejection, a heartbeat failure) has no series, not a zero one. The observable gauges (`process.*`, `mcp.sessions.active`) report from the first export cycle.
+All custom metrics are namespaced `mcp.*` (or `process.*`/`http.client.*` where standard semconv applies). Counters and histograms are created on first use, and the SDK exports a series only once a value has been recorded on it: a path a server never takes (a rate-limit rejection, a heartbeat failure) has no series, not a zero one. The observable gauges (`process.*`, `mcp.sessions.active`, and the [canvas, storage, and cache ones](#open-canvases-in-memory-storage-caches)) report from the first export cycle.
 
 ### Tools, resources, prompts
 
@@ -143,13 +143,13 @@ All custom metrics are namespaced `mcp.*` (or `process.*`/`http.client.*` where 
 |:-------|:-----|:-----|:-----------|
 | `mcp.input.ignored_key` | counter | `{keys}` | `mcp.tool.name`, `mcp.input.ignore_rule` (the ignore-list entry that matched, or `underscore_prefix`) |
 | `mcp.input.aliased` | counter | `{keys}` | `mcp.tool.name`, `mcp.input.target` (the declared key), `mcp.input.alias_kind` (`declared`/`case_style`) |
-| `mcp.input.coerced` | counter | `{calls}` | `mcp.tool.name`, `mcp.input.coercion` (`stringified_array`/`stringified_object`/`integer_as_string`/`string_as_number`/`string_as_boolean`/`string_as_array`/`null_as_absent`) |
+| `mcp.input.coerced` | counter | `{calls}` | `mcp.tool.name`, `mcp.input.coercion` (`stringified_array`/`stringified_object`/`integer_as_string`/`string_as_number`/`string_as_boolean`/`string_as_array`/`string_as_option`/`padded_string`/`null_as_absent`/`blank_as_absent`) |
 | `mcp.pacer.cooldowns` | counter | `{cooldowns}` | `mcp.pacer.name` |
 | `mcp.pacer.queue_depth` | up/down counter | `{requests}` | `mcp.pacer.name` |
 | `mcp.pacer.sheds` | counter | `{requests}` | `mcp.pacer.name` |
 | `mcp.pacer.wait` | histogram | `ms` | `mcp.pacer.name` |
 
-Every value above is author- or framework-defined; the caller's own key text never becomes an attribute (it rides the debug log instead). `mcp.input.coerced` adds one per repaired call per kind, not per repaired value: a call repairing an array and an object adds one to each `mcp.input.coercion` series, and `null_as_absent` counts a call whose `null` for an optional field was deleted. The three `mcp.input.*` counters describe the arguments the handler receives — a key the alias-first retry rewrote counts as aliased, never also as ignored — and a rejected call counts the attempt its rejection reports, the alias-first retry's when it ran.
+Every value above is author- or framework-defined; the caller's own key text never becomes an attribute (it rides the debug log instead). `mcp.input.coerced` adds one per repaired call per kind, not per repaired value: a call repairing an array and an object adds one to each `mcp.input.coercion` series, `null_as_absent` counts a call whose `null` for an optional field was deleted, and `blank_as_absent` one whose `""` for an optional field was, on a `readOnlyHint: true` tool. The three `mcp.input.*` counters describe the arguments the handler receives — a key the alias-first retry rewrote counts as aliased, never also as ignored — and a rejected call counts the attempt its rejection reports, the alias-first retry's when it ran.
 
 ### Storage, LLM, speech, graph
 
@@ -168,6 +168,28 @@ Every value above is author- or framework-defined; the caller's own key text nev
 | `mcp.graph.operations` | counter | `{ops}` | `mcp.graph.operation`, `mcp.graph.success` |
 | `mcp.graph.duration` | histogram | `ms` | `mcp.graph.operation`, `mcp.graph.success` |
 | `mcp.graph.errors` | counter | `{errors}` | `mcp.graph.operation` |
+
+### Open canvases, in-memory storage, caches
+
+What a Node or Bun server holds in its own memory. A server with no canvas service, or with another storage provider, has no series for it.
+
+| Metric | Type | Unit | Attributes |
+|:-------|:-----|:-----|:-----------|
+| `mcp.canvas.active` | observable gauge | `{canvases}` | — (every tenant's) |
+| `mcp.canvas.memory` | observable gauge | `bytes` | — |
+| `mcp.canvas.events` | counter | `{events}` | `mcp.canvas.event` (`created`/`dropped`/`expired`/`evicted`/`refused`) |
+| `mcp.storage.entries` | observable gauge | `{entries}` | — (in-memory provider only) |
+| `mcp.storage.memory` | observable gauge | `bytes` | — (in-memory provider only) |
+| `mcp.cache.entries` | observable gauge | `{entries}` | `mcp.cache.name` |
+| `mcp.cache.memory` | observable gauge | `bytes` | `mcp.cache.name` |
+
+`mcp.canvas.memory` is what the open canvases' staged tables and running queries hold, by DuckDB's own count. It leaves out blocks spilled to disk and each engine's own overhead of a few MB, so an empty canvas is 0 bytes. The canvas sweep (`CANVAS_SWEEPER_INTERVAL_MS`) reads one canvas at a time once a first collection has asked, so the value trails by up to a sweep and a collection queries no engine. A reading extends no canvas's life, and one that fails keeps the last value. With the sweep disabled there is no series.
+
+`mcp.canvas.events` counts a canvas as `created` and then ends it once: `dropped` (by a call, or at shutdown), `expired`, or `evicted` (idle, with its tenant at the cap). `refused` is a mint turned away at the tenant cap. A mint that fails any other way counts as nothing.
+
+`mcp.storage.memory` counts keys and stored JSON at two bytes a character: about twice the real heap for ASCII text, close to it for text outside Latin-1. It leaves out per-entry overhead.
+
+`mcp.cache.name` is the `name` a `BoundedCache` was given. Caches that share one are summed, and a name whose caches are gone reports 0. Memory is the cache's own `bytes`: keys, estimated values, and bookkeeping.
 
 ### Transport, auth, sessions
 
@@ -210,6 +232,16 @@ Auto-registered when `process.memoryUsage`/`process.uptime`/`perf_hooks` are ava
 Every framework log record carries `requestId`, `traceId`, `spanId`, and `tenantId` from the request context, so every log line is searchable by trace. `@opentelemetry/instrumentation-pino` does not touch these records: it patches only a `pino` loaded after the SDK starts. To ship the records to the same backend as traces, set `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` (see Enabling export).
 
 The MCP SDK's own diagnostics (an invalid tool name or `x-mcp-header` declaration, a schema it could not convert) are framework records as well, at `warning` or `debug` under the operation `McpSdkDiagnostic`, never `console` lines.
+
+The canvas registry and in-memory storage write these records:
+
+| Event | Level | Fields |
+|:------|:------|:-------|
+| Canvas created | `debug` | `canvasId`, `provider` |
+| Canvas evicted at the cap | `info` | `canvasId`, `idleMs` |
+| Canvas sweep closed expired canvases (one line a sweep) | `info` | `destroyedCount`, `activeCount` still open |
+| Canvas refused at the tenant cap, or a write refused by full in-memory storage | `warning`, at most one a minute | `refusedCount` since the last line, `cap` |
+| In-memory storage sweep reclaimed entries | `debug` | the count, in the message |
 
 For domain logging inside handlers, use `ctx.log` (`debug`/`info`/`notice`/`warning`/`error`). It auto-includes `requestId`, `traceId`, `tenantId`, `spanId`. The completion log emitted at the end of every handler — at `info`, whatever the outcome — carries a `metrics` payload, with fields tuned to each surface:
 
@@ -271,5 +303,7 @@ Cardinality discipline matters — these series are cheap to emit but expensive 
 - ❌ `mcp.resource.uri` (URI with IDs, capped at 1,024 characters) and `mcp.resource.uri_length` only on spans
 - ✅ `gen_ai.request.model` on metrics
 - ❌ `mcp.tenant.id`, `mcp.client.id`, `mcp.auth.subject` only on spans/logs
+- ✅ `mcp.canvas.event` and `mcp.cache.name` (set by the author) on metrics
+- ❌ canvas IDs, storage keys, and cache keys on no metric
 
 When adding your own metric attributes, follow the same rule: bounded enums and template names go on metrics; per-request unique IDs stay on spans.
