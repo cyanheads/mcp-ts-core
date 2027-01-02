@@ -6,6 +6,8 @@
  * @module src/linter/rules/landing-rules
  */
 
+import { z } from 'zod';
+
 import {
   CONNECT_SNIPPET_TABS,
   GITHUB_REPO_ROOT_PATTERN,
@@ -13,6 +15,7 @@ import {
   LANDING_MAX_ENV_EXAMPLE,
   LANDING_MAX_LINKS,
   LANDING_MAX_LOGO_BYTES,
+  LANDING_MAX_RELATED,
   LANDING_MAX_TAGLINE_LENGTH,
 } from '@/core/serverManifest.js';
 
@@ -54,6 +57,31 @@ function approximateDataUriBytes(uri: string): number {
   }
   // URL-encoded payload — treat byte count as character count.
   return payload.length;
+}
+
+const name = z.string().min(1, 'must be a non-empty string');
+const webUrl = z.url({ protocol: /^https?$/, error: 'must be an absolute http(s) URL' });
+
+const PublisherSchema = z.strictObject({
+  name,
+  href: webUrl,
+  serversHref: webUrl.optional(),
+  github: z
+    .string()
+    .regex(/^[a-z\d](?:[a-z\d-]{0,38})$/i, 'must be a GitHub username, without the @')
+    .optional(),
+});
+
+const RelatedServerSchema = z.strictObject({
+  name,
+  href: webUrl,
+  description: z.string().optional(),
+});
+
+/** What `schema` rejects in the value at `path`, one line per problem, each naming the field at fault. */
+function problemsAt(path: string, schema: z.ZodType, value: unknown): string[] {
+  const issues = schema.safeParse(value).error?.issues ?? [];
+  return issues.map((issue) => `${[path, ...issue.path].join('.')}: ${issue.message}.`);
 }
 
 /**
@@ -136,6 +164,34 @@ export function lintLandingConfig(landing: unknown): LintDiagnostic[] {
           );
         }
       }
+    }
+  }
+
+  // related
+  if (l.related != null) {
+    if (!Array.isArray(l.related)) {
+      diagnostics.push(error('landing-related-type', 'landing.related must be an array.'));
+    } else {
+      if (l.related.length > LANDING_MAX_RELATED) {
+        diagnostics.push(
+          warn(
+            'landing-related-count',
+            `landing.related has ${l.related.length} entries; max is ${LANDING_MAX_RELATED}. Extras will be dropped.`,
+          ),
+        );
+      }
+      for (const [i, entry] of l.related.entries()) {
+        for (const problem of problemsAt(`landing.related[${i}]`, RelatedServerSchema, entry)) {
+          diagnostics.push(error('landing-related-entry', problem));
+        }
+      }
+    }
+  }
+
+  // publisher
+  if (l.publisher != null) {
+    for (const problem of problemsAt('landing.publisher', PublisherSchema, l.publisher)) {
+      diagnostics.push(error('landing-publisher', problem));
     }
   }
 
@@ -243,7 +299,7 @@ export function lintLandingConfig(landing: unknown): LintDiagnostic[] {
           diagnostics.push(
             error(
               'landing-theme-accent-format',
-              `landing.theme.accent ${JSON.stringify(theme.accent)} is not a recognized CSS color. Use a hex literal (#6366f1), named color (indigo), or functional form (rgb(...), oklch(...), color-mix(...)). Values containing ; { } < > \\ or CSS comments are rejected.`,
+              `landing.theme.accent ${JSON.stringify(theme.accent)} is not a recognized CSS color. Use a hex literal (#0e7490), named color (teal), or functional form (rgb(...), oklch(...), color-mix(...)). Values containing ; { } < > \\ or CSS comments are rejected.`,
             ),
           );
         }

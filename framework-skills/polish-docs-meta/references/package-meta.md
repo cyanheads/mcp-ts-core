@@ -14,6 +14,7 @@ Fields that may still be empty or generic from scaffolding. Check each one and f
 | `homepage` | _(often missing)_ | Repository URL or docs URL. |
 | `bugs` | _(often missing)_ | `{ "url": "https://github.com/org/repo/issues" }` |
 | `author` | `{{AUTHOR}}`, filled by `init` from git config: `Name <email>`, `Name` alone without an email, `""` without a `user.name` | `"Name <email> (https://author-site.example)"`. The URL is the **author's** site, not the repo — `repository`/`homepage` already carry that. Name should match the LICENSE copyright holder. `lint:packaging` errors while it is absent, empty, or an object without a `name`. |
+| `funding` | _(missing)_ | Optional. A URL, `{ "type", "url" }`, or an array of either. The landing page links the first web URL as "Sponsor". |
 | `keywords` | `["mcp", "mcp-server", "model-context-protocol"]` | Add domain-specific keywords. Keep the MCP ones. |
 | `license` | `Apache-2.0` | Change if using a different license. Must match the LICENSE file. |
 

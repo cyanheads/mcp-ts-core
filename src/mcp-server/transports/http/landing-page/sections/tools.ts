@@ -1,10 +1,10 @@
 /**
- * @fileoverview Tools section — responsive card grid grouped by safety
- * mutability (read / write / destructive). Each card carries annotation
- * pills, a scope chip, a JSON-RPC invocation snippet, and a collapsible
- * input-schema preview. A filter bar above the grid wires chip + search
- * filtering through `data-mutability` / `data-name` attributes consumed
- * by the inline filter script.
+ * @fileoverview Tools section: one row per tool in registration order, each a
+ * call signature beside its first sentence, opening in place to the full
+ * description, inputs, returns, an example call, and the raw input schema.
+ * Only a tool that isn't read-only carries an access label, so the ones that
+ * change something stand out. The search box and access filter are wired by the
+ * inline script.
  *
  * @module src/mcp-server/transports/http/landing-page/sections/tools
  */
@@ -12,281 +12,169 @@
 import type { ManifestTool } from '@/core/serverManifest.js';
 import { html, type SafeHtml } from '@/utils/formatting/html.js';
 
-import { renderPill, renderSectionHeading, renderSnippet } from '../primitives.js';
+import {
+  ACCESS_LABEL,
+  ACCESS_ORDER,
+  type Access,
+  countAccess,
+  declaredAccess,
+  toolAccess,
+} from '../access.js';
+import { renderCode, renderSourceLink } from '../primitives.js';
+import {
+  fieldCount,
+  fieldsOf,
+  inputVariants,
+  type JsonSchema,
+  renderInputFields,
+  renderOutputFields,
+} from '../schema.js';
+import { joinWith, renderName, renderProse, sharedPrefix, splitSentences } from '../text.js';
 
-type Mutability = 'read' | 'unspecified' | 'write' | 'destructive';
-type Bucket = Mutability | 'disabled';
+/** A shorter list is scanned faster than it is searched. */
+const MIN_SEARCHABLE_TOOLS = 6;
 
-/**
- * Bucket order — safety-ascending (`read` → `unspecified` → `write` →
- * `destructive`), then `disabled` last as operator-facing context for tools
- * that exist in this server but are skipped at registration. Filter chips
- * render in this order too.
- */
-const BUCKET_ORDER: readonly Bucket[] = ['read', 'unspecified', 'write', 'destructive', 'disabled'];
-
-export function renderToolsSection(tools: ManifestTool[]): SafeHtml {
+export function renderToolsSection(tools: readonly ManifestTool[]): SafeHtml {
   if (tools.length === 0) return html``;
-
-  const buckets = bucketTools(tools);
-  const populatedBuckets = BUCKET_ORDER.filter((b) => buckets[b].length > 0);
-  // A single bucket is redundant with the section header — skip per-group
-  // labels in that case but keep `data-mutability` on cards so the filter
-  // chips still work.
-  const showHeadings = populatedBuckets.length > 1;
-
-  const groups = populatedBuckets.map((bucket) => {
-    const bucketTools = buckets[bucket];
-    const heading = showHeadings
-      ? html`<h4 class="group-heading" data-group="${bucket}">${bucket} <span class="group-count">${String(bucketTools.length)}</span></h4>`
-      : html``;
-    return html`${heading}<div class="card-grid" data-grid="${bucket}">${bucketTools.map((t) => renderToolCard(t, bucket))}</div>`;
-  });
-
+  const prefix = sharedPrefix(tools.map((tool) => tool.name));
   return html`
-    <section aria-labelledby="section-tools" data-tools-section>
-      ${renderSectionHeading('section-tools', 'Tools', tools.length)}
-      ${renderToolFilterBar(populatedBuckets)}
-      <div class="tools-body">${groups}</div>
-      <p class="tools-empty" hidden>No tools match the current filter.</p>
+    <section aria-labelledby="section-tools">
+      <div class="bar">
+        <h2 id="section-tools">Tools</h2>
+        ${renderAccessFilter(tools)}
+        ${
+          tools.length >= MIN_SEARCHABLE_TOOLS
+            ? html`<input type="search" data-search placeholder="Search tools" aria-label="Search tools by name, description, or input" aria-keyshortcuts="/" autocomplete="off" spellcheck="false" />`
+            : ''
+        }
+      </div>
+      ${tools.map((tool) => renderTool(tool, prefix))}
+      <p class="no-match" role="status" data-no-match hidden>No tools match.</p>
     </section>
   `;
 }
 
-function renderToolFilterBar(populatedBuckets: readonly Bucket[]): SafeHtml {
-  const chips: SafeHtml[] = [
-    html`<button type="button" class="tool-chip" data-filter-mutability="all" aria-pressed="true">all</button>`,
-  ];
-  for (const b of populatedBuckets) {
-    chips.push(
-      html`<button type="button" class="tool-chip tool-chip--${b}" data-filter-mutability="${b}" aria-pressed="false">${b}</button>`,
-    );
-  }
+/** Access filter, shown when the tools a client can call differ in what they may do. */
+function renderAccessFilter(tools: readonly ManifestTool[]): SafeHtml {
+  const counts = countAccess(tools);
+  const present = ACCESS_ORDER.filter((access) => counts[access] > 0);
+  if (present.filter((access) => access !== 'disabled').length < 2) return html``;
+  const option = (value: string, label: string, checked = false) =>
+    html`<label><input type="radio" name="access" value="${value}"${checked ? html` checked` : ''} /><span>${label}</span></label>`;
+  return html`<fieldset class="filter"><legend class="visually-hidden">Filter by access</legend>${option('all', 'All', true)}${present.map((access) => option(access, `${ACCESS_LABEL[access]} ${counts[access]}`))}</fieldset>`;
+}
+
+function renderTool(tool: ManifestTool, prefix: string): SafeHtml {
+  const access = toolAccess(tool);
+  const [lead = '', ...rest] = splitSentences(tool.description);
+  const input = tool.inputSchema as JsonSchema | undefined;
+  const output = tool.outputSchema as JsonSchema | undefined;
 
   return html`
-    <div class="tool-filter-bar" role="search" aria-label="Filter tools">
-      <div class="tool-chips" role="group" aria-label="Filter by mutability">${chips}</div>
-      <label class="tool-search">
-        <span class="visually-hidden">Search tools</span>
-        <input
-          type="search"
-          data-tool-search
-          placeholder="Search tools…"
-          autocomplete="off"
-          spellcheck="false"
-        />
-      </label>
-    </div>
+    <details class="row" id="tool-${tool.name}" data-tool data-access="${access}">
+      <summary>
+        <h3 class="signature"><span class="name">${renderName(tool.name, prefix)}</span>(${renderParameters(tool, input)})</h3>
+        <div class="brief">${access === 'read' ? '' : renderAccess(access)}<p>${renderProse(lead)}</p></div>
+      </summary>
+      <p class="facts">${renderFacts(tool)}${renderSourceLink(tool.name, tool.sourceUrl)}</p>
+      <div class="columns">
+        <div class="description">
+          <p class="lead">${renderProse(lead)}</p>
+          ${renderDisabledNotice(tool)}
+          ${rest.map((sentence) => html`<p>${renderProse(sentence)}</p>`)}
+        </div>
+        <div>
+          ${input ? html`<section class="inputs"><h4>Inputs</h4>${renderInputFields(input)}</section>` : ''}
+          ${
+            output && fieldsOf(output).length > 0
+              ? html`<details class="more"><summary><h4>Returns</h4><span>${fieldCount(output)}</span></summary>${renderOutputFields(output)}</details>`
+              : ''
+          }
+          ${
+            tool.disabled
+              ? ''
+              : html`<details class="more"><summary><h4>Example call</h4><span>JSON-RPC</span></summary>${renderCode(`call-${tool.name}`, buildExampleCall(tool, input), `Copy an example ${tool.name} call`)}</details>`
+          }
+          ${
+            input
+              ? html`<details class="more"><summary><h4>Input schema</h4><span>JSON Schema</span></summary>${renderCode(`schema-${tool.name}`, JSON.stringify(input, null, 2), `Copy the ${tool.name} input schema`)}</details>`
+              : ''
+          }
+        </div>
+      </div>
+    </details>
   `;
 }
 
-function renderToolCard(tool: ManifestTool, bucket: Bucket): SafeHtml {
-  const anchor = `tool-${tool.name}`;
-  const annotations = tool.annotations as { openWorldHint?: boolean } | undefined;
-  const isDisabled = bucket === 'disabled';
+const renderAccess = (access: Access, suffix = ''): SafeHtml =>
+  html`<span class="access ${access}">${ACCESS_LABEL[access]}${suffix}</span>`;
 
-  // The spine carries the mutability glance signal; the pill remains for
-  // a11y (colorblind users, screen-reader text) but de-emphasized into the
-  // card meta strip. Disabled cards still lead with the disabled pill +
-  // underlying classification companion so operators see what's gated.
-  const mutabilityPills: SafeHtml[] = [renderPill(bucket, bucket)];
-  if (isDisabled) {
-    const underlying = classifyMutability(tool);
-    if (underlying !== 'unspecified') {
-      mutabilityPills.push(renderPill(`would be ${underlying}`, `${underlying}-muted`));
-    }
-  }
-  // Auxiliary signals are orthogonal to mutability and worth a dedicated
-  // slot — these surface inline with the title rather than in the meta strip
-  // because they're rare and meaningful.
-  const auxPills: SafeHtml[] = [];
-  if (annotations?.openWorldHint) auxPills.push(renderPill('open-world', 'openworld'));
-  if (tool.isApp) auxPills.push(renderPill('app', 'app'));
+/** The signature's parameters: required inputs by name, then how many more there are. */
+function renderParameters(
+  { requiredFields }: ManifestTool,
+  input: JsonSchema | undefined,
+): SafeHtml {
+  const variants = inputVariants(input);
+  const optional = (input ? fieldsOf(input).length : 0) - requiredFields.length;
+  const parameters = requiredFields.map((name) => ({ style: 'parameter', text: name }));
+  if (variants) parameters.push({ style: 'rest', text: `${variants.length} variants` });
+  else if (optional > 0) parameters.push({ style: 'rest', text: `${optional} optional` });
+  // The comma sits inside its parameter, so a wrapped line never starts with one.
+  return joinWith(
+    parameters.map(
+      ({ style, text }, i) =>
+        html`<span class="${style}">${text}${i < parameters.length - 1 ? ',' : ''}</span>`,
+    ),
+    ' ',
+  );
+}
 
-  const auxPillRow =
-    auxPills.length > 0 ? html`<div class="pill-row" role="list">${auxPills}</div>` : html``;
-
-  const scopeChips =
+/** Everything the annotations, scopes, and metadata say about calling this tool. */
+function renderFacts(tool: ManifestTool): SafeHtml {
+  const { annotations } = tool;
+  const access = toolAccess(tool);
+  const declared = declaredAccess(tool);
+  return html`${renderAccess(access)}${
+    access === 'disabled' && declared !== 'unspecified' ? renderAccess(declared, ' when on') : ''
+  }${
+    // A read is safe to repeat anyway.
+    annotations?.idempotentHint && declared !== 'read' ? html`<span>Safe to repeat</span>` : ''
+  }${annotations?.openWorldHint ? html`<span>Reaches outside services</span>` : ''}${
+    tool.isApp ? html`<span>MCP App</span>` : ''
+  }${
     tool.auth && tool.auth.length > 0
-      ? html`<span class="card-scope" title="${tool.auth.join(', ')}"><span class="card-meta-label">scope</span>${tool.auth.map(
-          (scope) => html` <code class="scope-chip">${scopeAccessLevel(scope)}</code>`,
+      ? html`<span>Needs scope ${joinWith(
+          tool.auth.map((scope) => html`<code>${scope}</code>`),
+          ', ',
         )}</span>`
-      : html``;
-
-  const schemaPreview = tool.inputSchema
-    ? html`
-        <details class="card-detail">
-          <summary>schema</summary>
-          <pre><code>${JSON.stringify(tool.inputSchema, null, 2)}</code></pre>
-        </details>
-      `
-    : html``;
-
-  // Disabled tools replace the invocation snippet with an operator-facing
-  // disabled notice (reason + optional hint + optional `since`). Schema
-  // preview stays — the contract a tool exposes is still useful info even
-  // when the tool can't be invoked.
-  const callout = isDisabled
-    ? renderDisabledCallout(tool)
-    : html`
-        <details class="card-detail">
-          <summary>invocation</summary>
-          ${renderSnippet(`tool-${tool.name}`, buildInvocationSnippet(tool))}
-        </details>
-      `;
-
-  const source = tool.sourceUrl
-    ? html`<a class="source-link" href="${tool.sourceUrl}" rel="noopener" aria-label="View source for ${tool.name}">view source ↗</a>`
-    : html``;
-
-  // Search target: name + description as a single lowercase string. Hidden
-  // attribute (not visible) so the filter script can match without parsing
-  // DOM text repeatedly. Description gets normalized whitespace so multi-line
-  // entries don't waste haystack length.
-  const searchTarget = `${tool.name} ${tool.description}`.replace(/\s+/g, ' ').toLowerCase();
-
-  const cardClass = isDisabled ? 'card tool-card tool-card--disabled' : 'card tool-card';
-
-  return html`
-    <article
-      class="${cardClass}"
-      id="${anchor}"
-      data-tool-card
-      data-mutability="${bucket}"
-      data-name="${tool.name}"
-      data-search="${searchTarget}"
-    >
-      <header class="card-head">
-        <h3 class="card-title"><a href="#${anchor}">${tool.name}</a></h3>
-        ${auxPillRow}
-      </header>
-      <p class="card-desc">${tool.description}</p>
-      <footer class="card-foot">
-        <div class="card-meta">
-          <div class="pill-row pill-row--meta" role="list">${mutabilityPills}</div>
-          ${scopeChips}
-        </div>
-        <div class="card-actions">
-          ${callout}
-          ${schemaPreview}
-          ${source}
-        </div>
-      </footer>
-    </article>
-  `;
+      : ''
+  }`;
 }
 
-function renderDisabledCallout(tool: ManifestTool): SafeHtml {
-  const meta = tool.disabled;
-  if (!meta) return html``;
-  const since = meta.since
-    ? html` <span class="disabled-since">since ${meta.since}</span>`
-    : html``;
-  const hint = meta.hint
-    ? html`<pre class="disabled-hint"><code>${meta.hint}</code></pre>`
-    : html``;
-  return html`
-    <div class="disabled-callout" role="note">
-      <p class="disabled-reason"><strong>Disabled.</strong> ${meta.reason}${since}</p>
-      ${hint}
-    </div>
-  `;
+/** Why a disabled tool is off and how the operator turns it on. */
+function renderDisabledNotice({ disabled }: ManifestTool): SafeHtml {
+  if (!disabled) return html``;
+  return html`<div class="notice"><p>${disabled.reason}${disabled.since ? ` Since ${disabled.since}.` : ''}</p>${
+    disabled.hint ? html`<p>To turn it on: <code>${disabled.hint}</code></p>` : ''
+  }</div>`;
 }
 
 /**
- * Map a tool to a mutability bucket using its annotations. Renders only what
- * the author actually declared:
- *
- * - `destructiveHint === true`        → `destructive`
- * - `readOnlyHint === true`           → `read`
- * - `readOnlyHint === false` (only)   → `write` (deliberate mutation claim)
- * - neither set                       → `unspecified` (no claim either way)
- *
- * The MCP spec defaults `destructiveHint` to `true` when `readOnlyHint` is
- * `false`, but treating annotation-less tools as `destructive` (or `write`,
- * the prior fallback) surprises readers — surfacing `unspecified` is
- * honest, gently nudges authors to declare, and keeps the safety pills as
- * deliberate signals rather than inferred ones.
+ * A `tools/call` request with every required input in place. A multi-variant
+ * tool shows its first variant whole: `requiredFields` is the intersection
+ * across variants, a call none of them accepts.
  */
-function classifyMutability(tool: ManifestTool): Mutability {
-  const a = tool.annotations as { readOnlyHint?: boolean; destructiveHint?: boolean } | undefined;
-  if (a?.destructiveHint === true) return 'destructive';
-  if (a?.readOnlyHint === true) return 'read';
-  if (a?.readOnlyHint === false) return 'write';
-  return 'unspecified';
-}
-
-function bucketTools(tools: ManifestTool[]): Record<Bucket, ManifestTool[]> {
-  const buckets: Record<Bucket, ManifestTool[]> = {
-    read: [],
-    unspecified: [],
-    write: [],
-    destructive: [],
-    disabled: [],
-  };
-  for (const tool of tools) {
-    if (tool.disabled) {
-      buckets.disabled.push(tool);
-      continue;
-    }
-    buckets[classifyMutability(tool)].push(tool);
-  }
-  return buckets;
-}
-
-/**
- * Reduce a colon-delimited scope (`tool:foo:read`) to its trailing access
- * level (`read`). Scopes that don't match the convention render verbatim —
- * the linter doesn't enforce shape, so falling back is friendlier than
- * eating the value.
- */
-function scopeAccessLevel(scope: string): string {
-  const idx = scope.lastIndexOf(':');
-  if (idx < 0 || idx === scope.length - 1) return scope;
-  return scope.slice(idx + 1);
-}
-
-/** One `oneOf` branch of an advertised input schema, as far as the snippet reads it. */
-interface InputBranch {
-  properties?: Record<string, { const?: unknown } | undefined>;
-  required?: string[];
-}
-
-/**
- * The first variant of a discriminated-union input schema, or `undefined` for
- * the ordinary single-object shape.
- */
-function firstInputBranch(inputSchema: unknown): InputBranch | undefined {
-  if (!inputSchema || typeof inputSchema !== 'object') return undefined;
-  const oneOf = (inputSchema as { oneOf?: unknown }).oneOf;
-  if (!Array.isArray(oneOf) || oneOf.length === 0) return undefined;
-  const first = oneOf[0];
-  return first && typeof first === 'object' ? (first as InputBranch) : undefined;
-}
-
-function buildInvocationSnippet(tool: ManifestTool): string {
-  // A multi-mode tool's `requiredFields` is the intersection across variants,
-  // which on its own would render a call no branch accepts. Show the first
-  // branch instead — a complete, valid example — with the discriminator's
-  // literal value in place of a placeholder.
-  const branch = firstInputBranch(tool.inputSchema);
-  const fields = branch?.required ?? tool.requiredFields;
-
-  const args: Record<string, unknown> = {};
-  for (const field of fields) {
-    const constant = branch?.properties?.[field]?.const;
-    args[field] = constant === undefined ? `<${field}>` : constant;
-  }
+function buildExampleCall(tool: ManifestTool, input: JsonSchema | undefined): string {
+  const variant = inputVariants(input)?.[0];
+  const fields = (variant ?? input)?.properties;
+  const args = Object.fromEntries(
+    (variant?.required ?? tool.requiredFields).map((name) => [
+      name,
+      fields?.[name]?.const ?? `<${name}>`,
+    ]),
+  );
   return JSON.stringify(
-    {
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'tools/call',
-      params: {
-        name: tool.name,
-        arguments: args,
-      },
-    },
+    { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: tool.name, arguments: args } },
     null,
     2,
   );

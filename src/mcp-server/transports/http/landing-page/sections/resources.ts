@@ -1,6 +1,6 @@
 /**
- * @fileoverview Resources section — responsive card grid showing each
- * resource's URI template, mime type, description, and optional source link.
+ * @fileoverview Resources section: one row per resource with its URI template,
+ * name, media type, full description, and source link.
  *
  * @module src/mcp-server/transports/http/landing-page/sections/resources
  */
@@ -8,35 +8,33 @@
 import type { ManifestResource } from '@/core/serverManifest.js';
 import { html, type SafeHtml } from '@/utils/formatting/html.js';
 
-import { renderSectionHeading } from '../primitives.js';
+import { renderSourceLink } from '../primitives.js';
+import { renderIdentifier, renderProse } from '../text.js';
 
-export function renderResourcesSection(resources: ManifestResource[]): SafeHtml {
+export function renderResourcesSection(resources: readonly ManifestResource[]): SafeHtml {
   if (resources.length === 0) return html``;
   return html`
     <section aria-labelledby="section-resources">
-      ${renderSectionHeading('section-resources', 'Resources', resources.length)}
-      <div class="card-grid">${resources.map(renderResourceCard)}</div>
+      <h2 id="section-resources">Resources</h2>
+      ${resources.map(renderResource)}
     </section>
   `;
 }
 
-function renderResourceCard(resource: ManifestResource): SafeHtml {
-  const anchor = `resource-${slugifyUri(resource.uriTemplate || resource.name)}`;
-  const source = resource.sourceUrl
-    ? html`<a class="source-link" href="${resource.sourceUrl}" rel="noopener">view source ↗</a>`
-    : html``;
-
+function renderResource({
+  description,
+  mimeType,
+  name,
+  sourceUrl,
+  uriTemplate,
+}: ManifestResource): SafeHtml {
   return html`
-    <article class="card" id="${anchor}">
-      <div class="card-head">
-        <h3 class="card-title"><a href="#${anchor}">${resource.name}</a></h3>
+    <article class="row plain" id="resource-${slugifyUri(uriTemplate || name)}">
+      <div>
+        <h3 class="signature"><span class="name">${renderIdentifier(uriTemplate)}</span></h3>
+        <p class="facts"><span>${name}</span>${mimeType ? html`<span>${mimeType}</span>` : ''}${renderSourceLink(name, sourceUrl)}</p>
       </div>
-      <p class="card-desc">${resource.description}</p>
-      <div class="card-meta">
-        <span><span class="card-meta-label">uri</span> <code>${resource.uriTemplate}</code></span>
-        ${resource.mimeType ? html`<span><span class="card-meta-label">mime</span> <code>${resource.mimeType}</code></span>` : html``}
-      </div>
-      ${source ? html`<footer class="card-foot">${source}</footer>` : html``}
+      <p>${renderProse(description)}</p>
     </article>
   `;
 }

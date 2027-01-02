@@ -1,13 +1,15 @@
 /**
  * @fileoverview Tests for the HTML landing page renderer.
- * Covers rendering correctness, the automatic-polish derivations (GitHub link
- * cluster, pre-release pill, auth banner, tool grouping), and safety
- * invariants (escape behavior under adversarial input).
+ * Covers the header, the connect panel's per-client snippets, the tool rows and
+ * their detail, the gated page, the HTTP handler, and safety invariants (escape
+ * behavior under adversarial input). Text, schema, and script behavior have
+ * their own suites in `landing-page/`.
  * @module tests/mcp-server/transports/http/landing-page.test
  */
 
 import { LATEST_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS } from '@modelcontextprotocol/server';
 import { Hono } from 'hono';
+import { parseHTML } from 'linkedom';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { z } from 'zod';
 import type { AppConfig } from '@/config/index.js';
@@ -99,15 +101,32 @@ function makePrompt(name: string, extra: Partial<ManifestPrompt> = {}): Manifest
   };
 }
 
-/**
- * Rendered markup without the inlined `<style>` and `<script>` blocks. The
- * stylesheet's attribute/class selectors and the filter script's query
- * selectors name the same tokens the markup carries, so a whole-document
- * substring match passes whether or not any element renders them.
- */
-function markupOnly(html: string): string {
-  return html.replace(/<style>[\s\S]*?<\/style>/g, '').replace(/<script\b[\s\S]*?<\/script>/g, '');
+const ORIGIN = 'https://example.com';
+
+/** `defaultServerManifest` with a replaced inventory and landing config. */
+function manifestWith({
+  landing,
+  definitions,
+  ...rest
+}: Omit<Partial<ServerManifest>, 'definitions' | 'landing'> & {
+  definitions?: Partial<ServerManifest['definitions']>;
+  landing?: Partial<ServerManifest['landing']>;
+} = {}): ServerManifest {
+  return {
+    ...defaultServerManifest,
+    ...rest,
+    definitions: { ...defaultServerManifest.definitions, ...definitions },
+    landing: { ...defaultServerManifest.landing, ...landing },
+  };
 }
+
+/** The page as a visitor's browser parses it. */
+function renderDocument(manifest: ServerManifest, { degraded = false, origin = ORIGIN } = {}) {
+  return parseHTML(renderLandingPage(manifest, origin, degraded)).document;
+}
+
+const textOf = (node: { textContent: string | null } | null | undefined): string =>
+  (node?.textContent ?? '').replace(/\s+/g, ' ').trim();
 
 describe('renderLandingPage — structure', () => {
   test('returns a complete HTML document', () => {
@@ -153,21 +172,6 @@ describe('renderLandingPage — structure', () => {
     expect(html).not.toContain('<meta name="generator"');
   });
 
-  test('emits the auth-status banner', () => {
-    const html = renderLandingPage(defaultServerManifest, 'https://example.com');
-    expect(html).toContain('Public access');
-  });
-
-  test('emits a "Requires OAuth" banner when auth.mode is oauth', () => {
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      auth: { mode: 'oauth', oauthIssuer: 'https://auth.example.com' },
-    };
-    const html = renderLandingPage(manifest, 'https://example.com');
-    expect(html).toContain('Requires OAuth');
-    expect(html).toContain('https://auth.example.com');
-  });
-
   test('uses remote landing logo as Open Graph image', () => {
     const manifest: ServerManifest = {
       ...defaultServerManifest,
@@ -183,6 +187,30 @@ describe('renderLandingPage — structure', () => {
     expect(html).not.toContain('<link rel="icon" href="https://cdn.example.com/logo.png" />');
   });
 
+  test("previews a shared link with GitHub's card for the repository, refreshed per version", () => {
+    const repoRoot = { url: 'https://github.com/acme/x', owner: 'acme', repo: 'x' };
+    const metaOf = (landing: Partial<ServerManifest['landing']>, key: string) =>
+      renderDocument(
+        manifestWith({
+          server: { ...defaultServerManifest.server, version: '2.0.0-rc.1' },
+          landing,
+        }),
+      )
+        .querySelector(`meta[property="${key}"], meta[name="${key}"]`)
+        ?.getAttribute('content');
+
+    expect(metaOf({ repoRoot }, 'og:image')).toBe(
+      'https://opengraph.githubassets.com/2.0.0-rc.1/acme/x',
+    );
+    expect(metaOf({ repoRoot }, 'twitter:card')).toBe('summary_large_image');
+
+    const logo = 'https://cdn.example.com/logo.png';
+    expect(metaOf({ repoRoot, logo }, 'og:image')).toBe(logo);
+    expect(metaOf({ repoRoot, logo }, 'twitter:card')).toBe('summary');
+    expect(metaOf({}, 'og:image')).toBeUndefined();
+    expect(metaOf({}, 'twitter:card')).toBe('summary');
+  });
+
   test('uses image data URI landing logo as favicon', () => {
     const logo = 'data:image/png;base64,aGVsbG8=';
     const manifest: ServerManifest = {
@@ -196,746 +224,869 @@ describe('renderLandingPage — structure', () => {
     expect(html).toContain(`<link rel="icon" href="${logo}" />`);
     expect(html).not.toContain('<meta property="og:image"');
   });
-});
 
-describe('renderLandingPage — connect snippets', () => {
-  function manifestWithEnv(): ServerManifest {
-    return {
-      ...defaultServerManifest,
-      landing: {
-        ...defaultServerManifest.landing,
-        envExample: [
-          { key: 'API_KEY', value: 'your-api-key' },
-          { key: 'ADMIN_EMAIL', value: 'you@example.com' },
-        ],
-        npmPackage: {
-          name: '@acme/my-server',
-          url: 'https://www.npmjs.com/package/@acme/my-server',
-        },
-      },
-    };
-  }
-
-  /**
-   * Extract a single connect-panel's raw snippet content (pre-escape reversal
-   * not needed — we just match on the escaped HTML form).
-   */
-  function extractSnippet(html: string, panelId: string): string {
-    const match = html.match(
-      new RegExp(`<pre id="connect-snippet-${panelId}"><code>([\\s\\S]*?)</code></pre>`),
+  test('falls back to the server initial on its accent color as favicon', () => {
+    const document = renderDocument(
+      manifestWith({
+        server: { ...defaultServerManifest.server, name: '@acme/weather-mcp-server' },
+        landing: { theme: { accent: '#e85d04' } },
+      }),
     );
-    if (!match) throw new Error(`panel ${panelId} snippet not found`);
-    return match[1] ?? '';
-  }
-
-  test('stdio config includes env block when envExample is set', () => {
-    const html = renderLandingPage(manifestWithEnv(), 'https://example.com');
-    const stdio = extractSnippet(html, 'stdio');
-    expect(stdio).toContain('API_KEY');
-    expect(stdio).toContain('ADMIN_EMAIL');
-    expect(stdio).toContain('&quot;env&quot;');
-  });
-
-  test('http config omits env block even when envExample is set', () => {
-    const html = renderLandingPage(manifestWithEnv(), 'https://example.com');
-    const http = extractSnippet(html, 'http');
-    expect(http).toContain('&quot;type&quot;: &quot;http&quot;');
-    expect(http).toContain('https://example.com/mcp');
-    expect(http).not.toContain('API_KEY');
-    expect(http).not.toContain('ADMIN_EMAIL');
-    expect(http).not.toContain('&quot;env&quot;');
-  });
-
-  test('claude command uses http transport pointing at the endpoint', () => {
-    const html = renderLandingPage(manifestWithEnv(), 'https://example.com');
-    const claude = extractSnippet(html, 'claude');
-    expect(claude).toContain('claude mcp add --transport http');
-    expect(claude).toContain('https://example.com/mcp');
-    expect(claude).not.toContain('--transport stdio');
-    expect(claude).not.toContain('--env');
-    expect(claude).not.toContain('bunx');
-  });
-
-  test('wraps each connect snippet in Cloudflare email_off comments', () => {
-    const html = renderLandingPage(manifestWithEnv(), 'https://example.com');
-    // One pair per tab (claude, codex, cursor, gemini, stdio, http, curl) — 7 total.
-    const opens = (html.match(/<!--email_off-->/g) ?? []).length;
-    const closes = (html.match(/<!--\/email_off-->/g) ?? []).length;
-    expect(opens).toBe(7);
-    expect(closes).toBe(7);
-  });
-
-  test('claude tab is the default checked panel', () => {
-    const html = renderLandingPage(manifestWithEnv(), 'https://example.com');
-    // The claude input carries `checked`; no other connect-tab-input does.
-    expect(html).toMatch(/id="connect-tab-claude"[^>]*\schecked/);
-    for (const tab of ['codex', 'cursor', 'gemini', 'stdio', 'http', 'curl']) {
-      expect(html).not.toMatch(new RegExp(`id="connect-tab-${tab}"[^>]*\\schecked`));
-    }
-  });
-
-  test('codex tab renders `codex mcp add --url` against the HTTP endpoint', () => {
-    const html = renderLandingPage(manifestWithEnv(), 'https://example.com');
-    const codex = extractSnippet(html, 'codex');
-    expect(codex).toContain('codex mcp add test-mcp-server --url https://example.com/mcp');
-    expect(codex).not.toContain('bunx');
-  });
-
-  test('cursor tab renders mcpServers JSON with bare `url` field', () => {
-    const html = renderLandingPage(manifestWithEnv(), 'https://example.com');
-    const cursor = extractSnippet(html, 'cursor');
-    expect(cursor).toContain('&quot;mcpServers&quot;');
-    expect(cursor).toContain('&quot;url&quot;: &quot;https://example.com/mcp&quot;');
-    // No env block (HTTP transport carries no spawned-process env).
-    expect(cursor).not.toContain('&quot;env&quot;');
-    expect(cursor).not.toContain('API_KEY');
-  });
-
-  test('gemini tab renders `gemini mcp add --transport http` command', () => {
-    const html = renderLandingPage(manifestWithEnv(), 'https://example.com');
-    const gemini = extractSnippet(html, 'gemini');
-    expect(gemini).toContain(
-      'gemini mcp add --transport http test-mcp-server https://example.com/mcp',
-    );
-    expect(gemini).not.toContain('bunx');
-  });
-
-  test('curl tab sends a legacy initialize handshake, never the modern per-request revision', () => {
-    // What the real manifest advertises: the modern revision leads the ladder
-    // and is `latestVersion`, but `initialize` does not accept it.
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      protocol: {
-        supportedVersions: [MODERN_PROTOCOL_REVISION, ...SUPPORTED_PROTOCOL_VERSIONS],
-        latestVersion: MODERN_PROTOCOL_REVISION,
-      },
-    };
-    const curl = extractSnippet(renderLandingPage(manifest, 'https://example.com'), 'curl');
-    expect(curl).toContain('curl -X POST https://example.com/mcp');
-    expect(curl).toContain('-H &quot;Accept: application/json, text/event-stream&quot;');
-    expect(curl).toContain(`&quot;protocolVersion&quot;:&quot;${LATEST_PROTOCOL_VERSION}&quot;`);
-    expect(SUPPORTED_PROTOCOL_VERSIONS).toContain(LATEST_PROTOCOL_VERSION);
-    expect(curl).not.toContain(MODERN_PROTOCOL_REVISION);
-    expect(curl).not.toContain('MCP-Protocol-Version');
-  });
-
-  test('honors a curl connectSnippets override', () => {
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      landing: { ...defaultServerManifest.landing, connectSnippets: { curl: 'curl-custom' } },
-    };
-    const curl = extractSnippet(renderLandingPage(manifest, 'https://example.com'), 'curl');
-    expect(curl).toContain('curl-custom');
-    expect(curl).not.toContain('initialize');
-  });
-
-  test('honors codex/cursor/gemini connectSnippets overrides', () => {
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      landing: {
-        ...defaultServerManifest.landing,
-        connectSnippets: {
-          codex: 'codex-custom',
-          cursor: '{"custom":"cursor"}',
-          gemini: 'gemini-custom',
-        },
-      },
-    };
-    const html = renderLandingPage(manifest, 'https://example.com');
-    expect(extractSnippet(html, 'codex')).toContain('codex-custom');
-    expect(extractSnippet(html, 'cursor')).toContain('custom&quot;:&quot;cursor');
-    expect(extractSnippet(html, 'gemini')).toContain('gemini-custom');
-  });
-
-  test('honors operator-supplied connectSnippets overrides per tab', () => {
-    const customStdio = '{"custom":"stdio-shape"}';
-    const customClaude = 'custom-claude-cmd --flag value';
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      landing: {
-        ...defaultServerManifest.landing,
-        connectSnippets: {
-          stdio: customStdio,
-          claude: customClaude,
-        },
-      },
-    };
-    const html = renderLandingPage(manifest, 'https://example.com');
-    const stdio = extractSnippet(html, 'stdio');
-    const claude = extractSnippet(html, 'claude');
-    const http = extractSnippet(html, 'http');
-    expect(stdio).toContain('custom&quot;:&quot;stdio-shape');
-    expect(stdio).not.toContain('bunx');
-    expect(claude).toContain('custom-claude-cmd');
-    // Unset tab still derives the default.
-    expect(http).toContain('&quot;type&quot;: &quot;http&quot;');
-  });
-
-  test('claude command uses http transport even for published packages', () => {
-    // Published package used to route to stdio with env flags; the landing
-    // page is always served over HTTP, so HTTP is the correct target.
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      landing: {
-        ...defaultServerManifest.landing,
-        npmPackage: {
-          name: '@acme/my-server',
-          url: 'https://www.npmjs.com/package/@acme/my-server',
-        },
-      },
-    };
-    const html = renderLandingPage(manifest, 'https://example.com');
-    const claude = extractSnippet(html, 'claude');
-    expect(claude).toContain(
-      'claude mcp add --transport http test-mcp-server https://example.com/mcp',
-    );
-    expect(claude).not.toContain('bunx');
+    const [scheme, svg = ''] = (
+      document.querySelector('link[rel=icon]')?.getAttribute('href') ?? ''
+    ).split(',');
+    expect(scheme).toBe('data:image/svg+xml');
+    expect(decodeURIComponent(svg)).toContain('fill="#e85d04"');
+    expect(decodeURIComponent(svg)).toContain('>W</text>');
   });
 });
 
-describe('renderLandingPage — polish derivations', () => {
-  test('emits GitHub link cluster when repoRoot is set', () => {
-    const manifest = buildServerManifest({
-      config: stubConfig({
-        mcpServerHomepage: 'https://github.com/acme/x',
-        mcpServerVersion: '2.5.0',
+describe('renderLandingPage — header', () => {
+  const summaryOf = (manifest: ServerManifest) =>
+    textOf(renderDocument(manifest).querySelector('.summary'));
+
+  test('names the server and dims its scope and suffix without changing the text', () => {
+    const document = renderDocument(
+      manifestWith({
+        server: { ...defaultServerManifest.server, name: '@acme/weather-mcp-server' },
       }),
-      tools: [],
-      resources: [],
-      prompts: [],
-    });
-    const html = renderLandingPage(manifest, 'https://example.com');
-    expect(html).toContain('https://github.com/acme/x/blob/main/CHANGELOG.md');
-    expect(html).toContain('https://github.com/acme/x/issues');
-    expect(html).toContain('https://github.com/acme/x/releases/tag/v2.5.0');
-  });
-
-  test('status strip surfaces a github repo link near the top', () => {
-    const manifest = buildServerManifest({
-      config: stubConfig({ mcpServerHomepage: 'https://github.com/acme/x' }),
-      tools: [],
-      resources: [],
-      prompts: [],
-    });
-    const html = renderLandingPage(manifest, 'https://example.com');
-    // status-strip-scoped match: a link to the repo with the owner/repo
-    // value alongside the dim 'github' label.
-    const strip = html.match(/<div class="status-strip"[^>]*>([\s\S]*?)<\/div>/)?.[1] ?? '';
-    expect(strip).toContain('href="https://github.com/acme/x"');
-    expect(strip).toContain('>github<');
-    expect(strip).toContain('>acme/x<');
-  });
-
-  test('status strip omits the github link when repoRoot is unknown', () => {
-    const manifest = buildServerManifest({
-      config: stubConfig({ mcpServerHomepage: undefined }),
-      tools: [],
-      resources: [],
-      prompts: [],
-    });
-    const html = renderLandingPage(manifest, 'https://example.com');
-    const strip = html.match(/<div class="status-strip"[^>]*>([\s\S]*?)<\/div>/)?.[1] ?? '';
-    expect(strip).not.toContain('github');
-  });
-
-  test('version badge links to release tag when repo is known', () => {
-    const manifest = buildServerManifest({
-      config: stubConfig({
-        mcpServerHomepage: 'https://github.com/acme/x',
-        mcpServerVersion: '1.2.3',
-      }),
-      tools: [],
-      resources: [],
-      prompts: [],
-    });
-    const html = renderLandingPage(manifest, 'https://example.com');
-    expect(html).toMatch(
-      /<a class="badge-version" href="https:\/\/github\.com\/acme\/x\/releases\/tag\/v1\.2\.3"[^>]*>v1\.2\.3<\/a>/,
     );
+    const heading = document.querySelector('h1');
+    expect(heading?.textContent).toBe('@acme/weather-mcp-server');
+    expect([...(heading?.querySelectorAll('.dim') ?? [])].map(textOf)).toEqual([
+      '@acme/',
+      '-mcp-server',
+    ]);
   });
 
-  test('renders pre-release pill when version is pre-release', () => {
-    const manifest = buildServerManifest({
-      config: stubConfig({ mcpServerVersion: '1.0.0-beta.1' }),
-      tools: [],
-      resources: [],
-      prompts: [],
+  test('opens with a publisher bar only when a publisher is set', () => {
+    const barOf = (landing: Partial<ServerManifest['landing']>) =>
+      renderDocument(manifestWith({ landing })).querySelector('.masthead nav');
+    const publisher = {
+      name: 'Ada Lovelace',
+      href: 'https://ada.example.com',
+      serversHref: 'https://ada.example.com/servers',
+      github: 'ada',
+    };
+    const linksIn = (bar: ReturnType<typeof barOf>) =>
+      [...(bar?.querySelectorAll('a') ?? [])].map((a) => [textOf(a), a.getAttribute('href')]);
+
+    expect(barOf({})).toBeNull();
+    expect(linksIn(barOf({ publisher }))).toEqual([
+      ['Ada Lovelace', 'https://ada.example.com'],
+      ['@ada', 'https://github.com/ada'],
+      ['More MCP servers', 'https://ada.example.com/servers'],
+      ['mcp-ts-core', defaultServerManifest.framework.homepage],
+    ]);
+    expect(
+      linksIn(
+        barOf({ attribution: false, publisher: { name: 'Acme', href: 'https://acme.example' } }),
+      ),
+    ).toEqual([['Acme', 'https://acme.example']]);
+  });
+
+  test('prefers the landing tagline over the server description', () => {
+    const server = { ...defaultServerManifest.server, description: 'From the package.' };
+    expect(textOf(renderDocument(manifestWith({ server })).querySelector('.tagline'))).toBe(
+      'From the package.',
+    );
+    expect(
+      textOf(
+        renderDocument(
+          manifestWith({ server, landing: { tagline: 'From the config.' } }),
+        ).querySelector('.tagline'),
+      ),
+    ).toBe('From the config.');
+  });
+
+  test.each<[string, ManifestTool[], string]>([
+    ['no tools', [], 'No account needed.'],
+    [
+      'one read-only tool',
+      [makeTool('a', { annotations: { readOnlyHint: true } })],
+      'Its one tool is read-only. No account needed.',
+    ],
+    [
+      'every tool read-only, one of them off',
+      [
+        makeTool('a', { annotations: { readOnlyHint: true } }),
+        makeTool('b', { annotations: { readOnlyHint: true } }),
+        makeTool('c', { annotations: { destructiveHint: true }, disabled: { reason: 'Off.' } }),
+      ],
+      'All 2 tools are read-only. 1 more is turned off here. No account needed.',
+    ],
+    [
+      'mixed access',
+      [
+        makeTool('a', { annotations: { readOnlyHint: true } }),
+        makeTool('b', { annotations: { readOnlyHint: false } }),
+        makeTool('c', { annotations: { readOnlyHint: false, destructiveHint: true } }),
+        makeTool('d'),
+      ],
+      '4 tools: 1 read-only, 1 that writes, 1 that can delete or overwrite, 1 with no declared access. No account needed.',
+    ],
+    [
+      'only disabled tools',
+      [makeTool('a', { disabled: { reason: 'Off.' } })],
+      '1 tool is turned off here. No account needed.',
+    ],
+  ])('sums up %s', (_label, tools, expected) => {
+    expect(summaryOf(manifestWith({ definitions: { tools } }))).toBe(expected);
+  });
+
+  test('says how to sign in, linking the OAuth issuer', () => {
+    const oauth = manifestWith({
+      auth: { mode: 'oauth', oauthIssuer: 'https://auth.example.com/realms/main' },
     });
-    const html = renderLandingPage(manifest, 'https://example.com');
-    expect(html).toContain('<span class="badge-pre">beta</span>');
+    expect(summaryOf(oauth)).toBe('Your client will ask you to sign in at auth.example.com.');
+    expect(renderDocument(oauth).querySelector('.summary a')?.getAttribute('href')).toBe(
+      'https://auth.example.com/realms/main',
+    );
+    expect(summaryOf(manifestWith({ auth: { mode: 'jwt' } }))).toBe('You need a bearer token.');
   });
 
-  test('does not render pre-release pill for stable versions', () => {
-    const manifest = buildServerManifest({
-      config: stubConfig({ mcpServerVersion: '1.0.0' }),
-      tools: [],
-      resources: [],
-      prompts: [],
-    });
-    const html = renderLandingPage(manifest, 'https://example.com');
-    // Stylesheet declares `.badge-pre` regardless; assert the class isn't applied to a DOM node.
-    expect(markupOnly(html)).not.toContain('badge-pre');
+  test('links the version and repository when the repository is known', () => {
+    const config = stubConfig({ mcpServerVersion: '2.5.0' });
+    const inventory = { tools: [], resources: [], prompts: [] };
+    const known = renderDocument(
+      buildServerManifest({
+        config: { ...config, mcpServerHomepage: 'https://github.com/acme/x' },
+        ...inventory,
+      }),
+    );
+    expect(
+      [...known.querySelectorAll('.meta a, footer a')].map((a) => [
+        textOf(a),
+        a.getAttribute('href'),
+      ]),
+    ).toEqual(
+      expect.arrayContaining([
+        ['Version 2.5.0', 'https://github.com/acme/x/releases/tag/v2.5.0'],
+        ['Source on GitHub', 'https://github.com/acme/x'],
+        ['Changelog', 'https://github.com/acme/x/blob/main/CHANGELOG.md'],
+        ['Issues', 'https://github.com/acme/x/issues'],
+      ]),
+    );
+
+    const unknown = renderDocument(buildServerManifest({ config, ...inventory }));
+    expect(textOf(unknown.querySelector('.meta'))).toContain('Version 2.5.0');
+    expect(unknown.querySelectorAll('.meta a')).toHaveLength(0);
+  });
+});
+
+describe('renderLandingPage — footer', () => {
+  test('opens external links in a new tab and same-origin ones in place', () => {
+    const document = renderDocument(
+      manifestWith({
+        landing: {
+          links: [
+            { href: 'https://status.example.com', label: 'Status', external: true },
+            { href: '/docs', label: 'Docs', external: false },
+          ],
+        },
+      }),
+    );
+    const [status, docs] = [...document.querySelectorAll('footer .links a')];
+    expect(status?.getAttribute('target')).toBe('_blank');
+    expect(status?.getAttribute('rel')).toBe('noopener noreferrer');
+    expect(docs?.getAttribute('href')).toBe('/docs');
+    expect(docs?.hasAttribute('target')).toBe(false);
   });
 
-  test('includes npm registry link when scoped package name is provided', () => {
+  test('links the npm page of a scoped package', () => {
     const manifest = buildServerManifest({
       config: stubConfig({ mcpServerName: '@acme/demo' }),
       tools: [],
       resources: [],
       prompts: [],
     });
-    const html = renderLandingPage(manifest, 'https://example.com');
-    expect(html).toContain('npmjs.com/package/%40acme%2Fdemo');
+    expect(renderLandingPage(manifest, ORIGIN)).toContain('npmjs.com/package/%40acme%2Fdemo');
   });
 
-  test('renders shields-style framework badge in hero by default', () => {
-    const html = renderLandingPage(defaultServerManifest, 'https://example.com');
-    expect(html).toMatch(/<div class="hero-badges">/);
-    expect(html).toMatch(/<a class="badge-shield"/);
-    expect(html).toContain('Built on');
-    expect(html).toContain(defaultServerManifest.framework.name);
-    expect(html).toContain(
-      `npmjs.com/package/${encodeURIComponent(defaultServerManifest.framework.name)}`,
+  test('says what the framework is and how to start with it, unless attribution is off', () => {
+    const { framework } = defaultServerManifest;
+    const credited = renderDocument(defaultServerManifest).querySelector('.attribution');
+    expect(textOf(credited)).toContain(`This server runs on mcp-ts-core ${framework.version}`);
+    expect(credited?.querySelector('a')?.getAttribute('href')).toBe(framework.homepage);
+    expect(credited?.querySelector('pre')?.textContent).toBe('bunx @cyanheads/mcp-ts-core init');
+    expect(credited?.querySelector('[data-copy]')?.getAttribute('data-copy')).toBe(
+      credited?.querySelector('pre')?.id,
     );
+
+    const uncredited = renderDocument(manifestWith({ landing: { attribution: false } }));
+    expect(textOf(uncredited.body)).not.toContain('mcp-ts-core');
+    expect(uncredited.querySelector('.credits')).toBeNull();
   });
 
-  test('hides framework badge when attribution is disabled', () => {
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      landing: { ...defaultServerManifest.landing, attribution: false },
-    };
-    const html = renderLandingPage(manifest, 'https://example.com');
-    expect(html).not.toMatch(/<div class="hero-badges">/);
-    expect(html).not.toMatch(/<a class="badge-shield"/);
-  });
-
-  test('footer attribution links to both GitHub homepage and npm', () => {
-    const html = renderLandingPage(defaultServerManifest, 'https://example.com');
-    // Footer-scoped: the hero badge also links npm, and the stylesheet names `.footer-attrib`.
-    const attribution =
-      html.match(/<footer>[\s\S]*?<span class="footer-attrib">([\s\S]*?)<\/span>/)?.[1] ?? '';
-    expect(attribution).toContain(`href="${defaultServerManifest.framework.homepage}"`);
-    expect(attribution).toContain(
-      `npmjs.com/package/${encodeURIComponent(defaultServerManifest.framework.name)}`,
+  const creditsOf = (landing: Partial<ServerManifest['landing']>) =>
+    renderDocument(manifestWith({ landing: { attribution: false, ...landing } })).querySelector(
+      '.credits',
     );
+  const linksOf = (element: ReturnType<typeof creditsOf>) =>
+    [...(element?.querySelectorAll('a') ?? [])].map((a) => [textOf(a), a.getAttribute('href')]);
+  const related = [
+    { name: 'tides', href: 'https://tides.example.com/', description: 'Tide tables' },
+    { name: 'maps', href: 'https://maps.example.com/' },
+  ];
+  const publisher = {
+    name: 'Ada Lovelace',
+    href: 'https://ada.example.com',
+    serversHref: 'https://ada.example.com/servers',
+  };
+
+  test('lists the related servers, then who makes them', () => {
+    const credits = creditsOf({ related, publisher });
+    expect(textOf(credits?.querySelector('h2'))).toBe('Goes well with');
+    expect([...(credits?.querySelectorAll('li') ?? [])].map(textOf)).toEqual([
+      'tides Tide tables',
+      'maps',
+    ]);
+    expect(linksOf(credits)).toEqual([
+      ['tides', 'https://tides.example.com/'],
+      ['maps', 'https://maps.example.com/'],
+      ['All servers', 'https://ada.example.com/servers'],
+      ['Ada Lovelace', 'https://ada.example.com'],
+    ]);
   });
 
-  test('emits section count in headers', () => {
-    const tools = [makeTool('a_one'), makeTool('a_two'), makeTool('a_three')];
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      definitions: { ...defaultServerManifest.definitions, tools },
-    };
-    const html = renderLandingPage(manifest, 'https://example.com');
-    expect(html).toContain('Tools');
-    expect(html).toMatch(/<span class="section-count"[^>]*>3</);
+  test('names the publisher with no related servers, and related servers with no publisher', () => {
+    expect(textOf(creditsOf({ publisher })?.querySelector('p'))).toBe(
+      'Ada Lovelace makes this and other MCP servers.',
+    );
+    const { serversHref: _, ...soloPublisher } = publisher;
+    expect(textOf(creditsOf({ publisher: soloPublisher })?.querySelector('p'))).toBe(
+      'Ada Lovelace makes this server.',
+    );
+    expect(textOf(creditsOf({ related, publisher: soloPublisher })?.querySelector('p'))).toBe(
+      'Made by Ada Lovelace',
+    );
+    expect(creditsOf({ related })?.querySelector('p')).toBeNull();
   });
 
-  test('groups tools by mutability when multiple buckets are populated', () => {
-    const tools = [
-      makeTool('list_items', { annotations: { readOnlyHint: true } }),
-      makeTool('search_items', { annotations: { readOnlyHint: true } }),
-      // Deliberate `write` claim — `readOnlyHint: false` is required now that
-      // unannotated tools bucket as `unspecified` instead of falling back to
-      // `write`.
-      makeTool('create_item', { annotations: { readOnlyHint: false } }),
-      makeTool('delete_item', { annotations: { destructiveHint: true } }),
-    ];
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      definitions: { ...defaultServerManifest.definitions, tools },
-    };
-    const body = markupOnly(renderLandingPage(manifest, 'https://example.com'));
-    expect(body).toContain('data-group="read"');
-    expect(body).toContain('data-group="write"');
-    expect(body).toContain('data-group="destructive"');
-    // Cards carry their bucket as a data attribute for client-side filtering.
-    expect(body).toContain('data-mutability="read"');
-    expect(body).toContain('data-mutability="write"');
-    expect(body).toContain('data-mutability="destructive"');
+  test('puts the publisher handle after the name', () => {
+    const credits = creditsOf({ related, publisher: { ...publisher, github: 'ada' } });
+    expect(textOf(credits?.querySelector('p'))).toBe('All servers by Ada Lovelace (@ada)');
+    expect(linksOf(credits)).toContainEqual(['@ada', 'https://github.com/ada']);
   });
 
-  test('omits group headings when only one mutability bucket is populated', () => {
-    const tools = [makeTool('a'), makeTool('b'), makeTool('c')];
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      definitions: { ...defaultServerManifest.definitions, tools },
-    };
-    const body = markupOnly(renderLandingPage(manifest, 'https://example.com'));
-    expect(body).not.toMatch(/<h4 class="group-heading"/);
-    // Cards still carry data-mutability so filtering works in the rare case
-    // a server has 13 unspecified-bucket tools — but the heading is suppressed.
-    expect(body).toContain('data-mutability="unspecified"');
+  test('links sponsorship only for a server that declares funding', () => {
+    const footerLinks = (sponsorUrl?: string) =>
+      linksOf(
+        renderDocument(
+          manifestWith({ landing: { ...(sponsorUrl && { sponsorUrl }) } }),
+        ).querySelector('footer .links'),
+      );
+    expect(footerLinks('https://github.com/sponsors/acme')).toContainEqual([
+      'Sponsor',
+      'https://github.com/sponsors/acme',
+    ]);
+    expect(footerLinks().map(([label]) => label)).not.toContain('Sponsor');
+  });
+});
+
+describe('renderLandingPage — connect panel', () => {
+  const snippetOf = (document: ReturnType<typeof renderDocument>, id: string) =>
+    document.getElementById(`connect-snippet-${id}`)?.textContent ?? '';
+  const installOf = (document: ReturnType<typeof renderDocument>, id: string) =>
+    document.querySelector(`[data-client="${id}"] a.button`)?.getAttribute('href') ?? undefined;
+  const howOf = (document: ReturnType<typeof renderDocument>, id: string) =>
+    textOf(document.querySelector(`[data-client="${id}"] .how`));
+  const tabsOf = (document: ReturnType<typeof renderDocument>) =>
+    [...document.querySelectorAll('[name=client]')].map((tab) => tab.getAttribute('value'));
+
+  const published = manifestWith({
+    landing: {
+      envExample: [
+        { key: 'API_KEY', value: 'your-api-key' },
+        { key: 'ADMIN_EMAIL', value: 'you@example.com' },
+      ],
+      npmPackage: {
+        name: '@acme/my-server',
+        url: 'https://www.npmjs.com/package/@acme/my-server',
+      },
+    },
   });
 
-  test('renders the tool filter bar with a chip per populated bucket', () => {
-    const tools = [
-      makeTool('safe_one', { annotations: { readOnlyHint: true } }),
-      // Explicit `readOnlyHint: false` — unannotated tools now bucket as
-      // `unspecified`, so a deliberate `write` claim is required to populate
-      // the write filter chip.
-      makeTool('mut_one', { annotations: { readOnlyHint: false } }),
-      makeTool('boom', { annotations: { destructiveHint: true } }),
-    ];
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      definitions: { ...defaultServerManifest.definitions, tools },
-    };
-    const body = markupOnly(renderLandingPage(manifest, 'https://example.com'));
-    expect(body).toContain('class="tool-filter-bar"');
-    expect(body).toContain('data-filter-mutability="all"');
-    expect(body).toContain('data-filter-mutability="read"');
-    expect(body).toContain('data-filter-mutability="write"');
-    expect(body).toContain('data-filter-mutability="destructive"');
-    expect(body).toContain('data-tool-search');
-    expect(body).toContain('aria-pressed="true"');
+  test('pairs every tab with a panel, selects the first, and styles each pair', () => {
+    const html = renderLandingPage(defaultServerManifest, ORIGIN);
+    const { document } = parseHTML(html);
+    const tabs = tabsOf(document);
+    expect(tabs).toEqual([
+      'claude',
+      'claude-app',
+      'codex',
+      'vscode',
+      'antigravity',
+      'gemini-app',
+      'http',
+      'stdio',
+      'curl',
+    ]);
+    expect(
+      [...document.querySelectorAll('[data-client]')].map((panel) =>
+        panel.getAttribute('data-client'),
+      ),
+    ).toEqual(tabs);
+    expect(
+      [...document.querySelectorAll('[name=client][checked]')].map((tab) =>
+        tab.getAttribute('value'),
+      ),
+    ).toEqual(['claude']);
+    for (const id of tabs) {
+      expect(html).toContain(`.connect:has([value="${id}"]:checked) [data-client="${id}"]`);
+    }
   });
 
-  test('search target indexes name and description for client-side filtering', () => {
-    const tool = makeTool('FetchUser', { description: 'Look up a user by Email' });
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      definitions: { ...defaultServerManifest.definitions, tools: [tool] },
-    };
-    const html = renderLandingPage(manifest, 'https://example.com');
-    // Lower-cased, whitespace-collapsed search index — the filter script
-    // does an indexOf against this attribute, so casing must be normalized
-    // here at render time.
-    expect(html).toMatch(/data-search="fetchuser look up a user by email"/);
+  test('derives each client command and config from the endpoint', () => {
+    const document = renderDocument(published);
+    const url = 'https://example.com/mcp';
+    expect(snippetOf(document, 'claude')).toBe(
+      `claude mcp add --transport http test-mcp-server ${url}`,
+    );
+    expect(snippetOf(document, 'claude-app')).toBe(url);
+    expect(snippetOf(document, 'codex')).toBe(`codex mcp add test-mcp-server --url ${url}`);
+    expect(snippetOf(document, 'antigravity')).toBe(`agy mcp add test-mcp-server ${url}`);
+    expect(snippetOf(document, 'gemini-app')).toBe(url);
+    expect(JSON.parse(snippetOf(document, 'vscode'))).toEqual({
+      mcpServers: { 'test-mcp-server': { type: 'http', url, tools: ['*'] } },
+    });
+    expect(JSON.parse(snippetOf(document, 'http'))).toEqual({
+      mcpServers: { 'test-mcp-server': { type: 'http', url } },
+    });
   });
 
-  test('renders an unspecified bucket alongside the safety-coded buckets', () => {
-    const tools = [
-      makeTool('list_items', { annotations: { readOnlyHint: true } }),
-      // No annotations — should bucket as `unspecified`.
-      makeTool('connect'),
-      makeTool('mutate', { annotations: { readOnlyHint: false } }),
-      makeTool('delete_item', { annotations: { destructiveHint: true } }),
-    ];
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      definitions: { ...defaultServerManifest.definitions, tools },
-    };
-    const body = markupOnly(renderLandingPage(manifest, 'https://example.com'));
-
-    // Group heading + filter chip + card data attribute all render the new
-    // bucket consistently.
-    expect(body).toContain('data-group="unspecified"');
-    expect(body).toContain('data-filter-mutability="unspecified"');
-    expect(body).toContain('data-mutability="unspecified"');
-
-    // The unspecified card carries the muted pill variant.
-    expect(body).toContain('pill-unspecified');
+  test('runs the published package over stdio with its env, and bridges otherwise', () => {
+    expect(JSON.parse(snippetOf(renderDocument(published), 'stdio'))).toEqual({
+      mcpServers: {
+        'test-mcp-server': {
+          command: 'bunx',
+          args: ['@acme/my-server@latest'],
+          env: { API_KEY: 'your-api-key', ADMIN_EMAIL: 'you@example.com' },
+        },
+      },
+    });
+    expect(JSON.parse(snippetOf(renderDocument(defaultServerManifest), 'stdio'))).toEqual({
+      mcpServers: {
+        'test-mcp-server': { command: 'bunx', args: ['mcp-remote', 'https://example.com/mcp'] },
+      },
+    });
   });
 
-  test('renders a disabled bucket with the operator-facing reason and hint', () => {
-    const tools = [
-      makeTool('list_items', { annotations: { readOnlyHint: true } }),
-      makeTool('submit_observations', {
-        // Deliberate write claim — the "would be write" companion pill on
-        // disabled cards depends on the underlying classification being a
-        // declared bucket (not `unspecified`).
+  test('offers one-click install in the scheme VS Code registers', () => {
+    const document = renderDocument(defaultServerManifest);
+
+    const [scheme, query = ''] = (installOf(document, 'vscode') ?? '').split('?');
+    expect(scheme).toBe('vscode:mcp/install');
+    expect(JSON.parse(decodeURIComponent(query))).toEqual({
+      name: 'test-mcp-server',
+      type: 'http',
+      url: 'https://example.com/mcp',
+    });
+  });
+
+  test('leaves the Claude and Gemini apps out when their servers cannot reach the endpoint', () => {
+    const document = renderDocument(defaultServerManifest, { origin: 'http://localhost:3010' });
+    expect(tabsOf(document)).toEqual([
+      'claude',
+      'codex',
+      'vscode',
+      'antigravity',
+      'http',
+      'stdio',
+      'curl',
+    ]);
+  });
+
+  test.each([
+    { mode: 'none', shown: true },
+    { mode: 'oauth', shown: true },
+    { mode: 'jwt', shown: false },
+  ] as const)('offers the Gemini app on a $mode server: $shown', ({ mode, shown }) => {
+    const tabs = tabsOf(renderDocument(manifestWith({ auth: { mode } })));
+    expect(tabs.includes('gemini-app')).toBe(shown);
+    expect(tabs).toContain('claude-app');
+  });
+
+  test('carries a token placeholder on a bearer-token server, with no one-click install', () => {
+    const document = renderDocument(manifestWith({ auth: { mode: 'jwt' } }));
+    const url = 'https://example.com/mcp';
+    const header = '--header "Authorization: Bearer YOUR_TOKEN"';
+    expect(snippetOf(document, 'claude')).toBe(
+      `claude mcp add --transport http test-mcp-server ${url} ${header}`,
+    );
+    // The CLI rejects a flag placed after the name.
+    expect(snippetOf(document, 'antigravity')).toBe(`agy mcp add ${header} test-mcp-server ${url}`);
+    expect(snippetOf(document, 'codex')).toBe(
+      `codex mcp add test-mcp-server --url ${url} --bearer-token-env-var MCP_BEARER_TOKEN`,
+    );
+    expect(howOf(document, 'codex')).toContain('MCP_BEARER_TOKEN');
+    expect(howOf(document, 'claude-app')).toContain(
+      'Bearer YOUR_TOKEN as the authorization request header',
+    );
+    for (const id of ['vscode', 'http']) {
+      expect(JSON.parse(snippetOf(document, id)).mcpServers['test-mcp-server']).toMatchObject({
+        url,
+        headers: { Authorization: 'Bearer YOUR_TOKEN' },
+      });
+    }
+    expect(JSON.parse(snippetOf(document, 'stdio')).mcpServers['test-mcp-server'].args).toEqual([
+      'mcp-remote',
+      url,
+      '--header',
+      'Authorization: Bearer YOUR_TOKEN',
+    ]);
+    expect(snippetOf(document, 'curl')).toContain('-H "Authorization: Bearer YOUR_TOKEN"');
+    expect(document.querySelectorAll('.panel a.button')).toHaveLength(0);
+  });
+
+  test.each([
+    ['My Catalog', 'My-Catalog'],
+    ['@acme/io.acme.catalog', 'io-acme-catalog'],
+    [`Ada's "best" $(id)`, 'Ada-s-best-id'],
+  ])('lists a server named %s under letters, digits, hyphens, and underscores', (name, alias) => {
+    const document = renderDocument(
+      manifestWith({ server: { ...defaultServerManifest.server, name } }),
+    );
+    const url = 'https://example.com/mcp';
+    expect(snippetOf(document, 'claude')).toBe(`claude mcp add --transport http ${alias} ${url}`);
+    expect(snippetOf(document, 'codex')).toBe(`codex mcp add ${alias} --url ${url}`);
+    expect(Object.keys(JSON.parse(snippetOf(document, 'http')).mcpServers)).toEqual([alias]);
+  });
+
+  test('quotes an endpoint a shell would not read as one word', () => {
+    const document = parseHTML(
+      renderLandingPage(manifestWith({}), "http://[::1]:3010/it's$(id)"),
+    ).document;
+    const quoted = `'http://[::1]:3010/it'\\''s$(id)/mcp'`;
+    expect(snippetOf(document, 'claude')).toBe(
+      `claude mcp add --transport http test-mcp-server ${quoted}`,
+    );
+    expect(snippetOf(document, 'codex')).toBe(`codex mcp add test-mcp-server --url ${quoted}`);
+    expect(snippetOf(document, 'antigravity')).toBe(`agy mcp add test-mcp-server ${quoted}`);
+    expect(snippetOf(document, 'curl')).toContain(`curl -X POST ${quoted} `);
+  });
+
+  test('uses an operator override verbatim and drops that tab one-click install', () => {
+    const document = renderDocument(
+      manifestWith({
+        landing: { connectSnippets: { vscode: '{"custom":  "shape"}', curl: 'curl-custom' } },
+      }),
+    );
+    expect(snippetOf(document, 'vscode')).toBe('{"custom":  "shape"}');
+    expect(installOf(document, 'vscode')).toBeUndefined();
+    expect(snippetOf(document, 'curl')).toBe('curl-custom');
+    // An unset tab still derives its own.
+    expect(snippetOf(document, 'codex')).toContain('codex mcp add test-mcp-server');
+  });
+
+  test('curl sends a legacy initialize handshake, never the modern per-request revision', () => {
+    // What the real manifest advertises: the modern revision leads the ladder
+    // and is `latestVersion`, but `initialize` does not accept it.
+    const curl = snippetOf(
+      renderDocument(
+        manifestWith({
+          protocol: {
+            supportedVersions: [MODERN_PROTOCOL_REVISION, ...SUPPORTED_PROTOCOL_VERSIONS],
+            latestVersion: MODERN_PROTOCOL_REVISION,
+          },
+        }),
+      ),
+      'curl',
+    );
+    expect(curl).toContain('curl -X POST https://example.com/mcp');
+    expect(curl).toContain('-H "Accept: application/json, text/event-stream"');
+    expect(curl).toContain(`"protocolVersion":"${LATEST_PROTOCOL_VERSION}"`);
+    expect(SUPPORTED_PROTOCOL_VERSIONS).toContain(LATEST_PROTOCOL_VERSION);
+    expect(curl).not.toContain(MODERN_PROTOCOL_REVISION);
+    expect(curl).not.toContain('MCP-Protocol-Version');
+  });
+
+  test('keeps the whole body inside one Cloudflare email_off pair', () => {
+    const html = renderLandingPage(published, ORIGIN);
+    const start = html.indexOf('<!--email_off-->');
+    const end = html.indexOf('<!--/email_off-->');
+    expect(html.split('email_off-->')).toHaveLength(3);
+    expect(html.slice(start, end)).toContain('you@example.com');
+    expect(html.slice(start, end)).toContain('<footer>');
+  });
+
+  test('tabs do not advertise a partial ARIA tab pattern', () => {
+    expect(renderDocument(defaultServerManifest).querySelectorAll('[role^=tab]')).toHaveLength(0);
+  });
+});
+
+describe('renderLandingPage — tools', () => {
+  const rowOf = (tool: ManifestTool, siblings: ManifestTool[] = []) => {
+    const document = renderDocument(manifestWith({ definitions: { tools: [tool, ...siblings] } }));
+    const row = document.getElementById(`tool-${tool.name}`);
+    if (!row) throw new Error(`no row for ${tool.name}`);
+    return row;
+  };
+  const codeOf = (row: ReturnType<typeof rowOf>, id: string) =>
+    row.querySelector(`pre[id="${id}"]`)?.textContent ?? '';
+
+  test('writes each tool as a signature, in registration order', () => {
+    const input = (...names: string[]) => ({
+      type: 'object',
+      properties: Object.fromEntries(names.map((name) => [name, { type: 'string' }])),
+    });
+    const document = renderDocument(
+      manifestWith({
+        definitions: {
+          tools: [
+            makeTool('wx_zulu', {
+              inputSchema: input('lat', 'lon', 'days', 'units'),
+              requiredFields: ['lat', 'lon'],
+            }),
+            makeTool('wx_alpha', { inputSchema: input('query'), requiredFields: [] }),
+            makeTool('wx_ping', { inputSchema: input() }),
+          ],
+        },
+      }),
+    );
+    expect([...document.querySelectorAll('[data-tool] .signature')].map(textOf)).toEqual([
+      'wx_zulu(lat, lon, 2 optional)',
+      'wx_alpha(1 optional)',
+      'wx_ping()',
+    ]);
+    expect(
+      [...document.querySelectorAll('[data-tool] .name .dim')].map((dim) => dim.textContent),
+    ).toEqual(['wx_', 'wx_', 'wx_']);
+  });
+
+  test('shows the whole description when open, and only its first sentence when closed', () => {
+    const row = rowOf(makeTool('t', { description: 'Finds a thing. Takes `id` only. Slow.' }));
+    expect(textOf(row.querySelector('.brief'))).toContain('Finds a thing.');
+    expect(textOf(row.querySelector('.brief'))).not.toContain('Slow.');
+    expect([...row.querySelectorAll('.description p')].map(textOf)).toEqual([
+      'Finds a thing.',
+      'Takes id only.',
+      'Slow.',
+    ]);
+    expect(row.querySelector('.description code')?.textContent).toBe('id');
+  });
+
+  test.each<[string, ManifestTool['annotations'], string, string | undefined]>([
+    ['readOnlyHint', { readOnlyHint: true }, 'read', undefined],
+    ['readOnlyHint: false', { readOnlyHint: false }, 'write', 'Writes'],
+    [
+      'destructiveHint',
+      { readOnlyHint: false, destructiveHint: true },
+      'destructive',
+      'Destructive',
+    ],
+    // No claim either way: neither `write` nor the spec's destructive default.
+    ['no annotations', undefined, 'unspecified', 'Access not declared'],
+  ])(
+    'labels a closed row for %s only when it is not read-only',
+    (_l, annotations, access, label) => {
+      const row = rowOf(makeTool('t', annotations ? { annotations } : {}));
+      expect(row.getAttribute('data-access')).toBe(access);
+      expect(row.querySelector('.brief .access')?.textContent).toBe(label);
+      expect(textOf(row.querySelector('.facts'))).toBe(label ?? 'Read-only');
+    },
+  );
+
+  test('states the other facts a caller weighs', () => {
+    const row = rowOf(
+      makeTool('t', {
+        annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: true },
+        auth: ['tool:t:read', 'tool:t:write'],
+        isApp: true,
+      }),
+    );
+    expect([...row.querySelectorAll('.facts > span')].map(textOf)).toEqual([
+      'Writes',
+      'Safe to repeat',
+      'Reaches outside services',
+      'MCP App',
+      'Needs scope tool:t:read, tool:t:write',
+    ]);
+  });
+
+  test('explains a disabled tool and how to turn it on, without an example call', () => {
+    const row = rowOf(
+      makeTool('submit', {
         annotations: { readOnlyHint: false },
         disabled: {
           reason: 'Writes are turned off in this deployment.',
           hint: 'BRAPI_ENABLE_WRITES=true',
+          since: 'v2.1',
+        },
+        inputSchema: { type: 'object', properties: { id: { type: 'string' } } },
+      }),
+    );
+    expect(row.getAttribute('data-access')).toBe('disabled');
+    expect(textOf(row.querySelector('.brief .access'))).toBe('Turned off');
+    expect([...row.querySelectorAll('.facts > span')].map(textOf)).toEqual([
+      'Turned off',
+      'Writes when on',
+    ]);
+    expect([...row.querySelectorAll('.notice p')].map(textOf)).toEqual([
+      'Writes are turned off in this deployment. Since v2.1.',
+      'To turn it on: BRAPI_ENABLE_WRITES=true',
+    ]);
+    expect(row.querySelector('pre[id="call-submit"]')).toBeNull();
+    expect(row.querySelector('pre[id="schema-submit"]')).not.toBeNull();
+  });
+
+  test('offers the access filter only when callable tools differ', () => {
+    const read = makeTool('a', { annotations: { readOnlyHint: true } });
+    const write = makeTool('b', { annotations: { readOnlyHint: false } });
+    const off = makeTool('c', { disabled: { reason: 'Off.' } });
+    const filterOf = (...tools: ManifestTool[]) =>
+      [
+        ...renderDocument(manifestWith({ definitions: { tools } })).querySelectorAll(
+          '.filter label',
+        ),
+      ].map(textOf);
+    expect(filterOf(read, off)).toEqual([]);
+    expect(filterOf(read, write, off)).toEqual(['All', 'Read-only 1', 'Writes 1', 'Turned off 1']);
+  });
+
+  test('offers search once the list is long enough to need it', () => {
+    const tools = Array.from({ length: 6 }, (_, i) => makeTool(`t${i}`));
+    const hasSearch = (count: number) =>
+      renderDocument(manifestWith({ definitions: { tools: tools.slice(0, count) } })).querySelector(
+        '[data-search]',
+      ) !== null;
+    expect(hasSearch(5)).toBe(false);
+    expect(hasSearch(6)).toBe(true);
+  });
+
+  test('gives an example call with every required input', () => {
+    const row = rowOf(makeTool('my_action', { requiredFields: ['target', 'mode'] }));
+    expect(JSON.parse(codeOf(row, 'call-my_action'))).toEqual({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'my_action', arguments: { target: '<target>', mode: '<mode>' } },
+    });
+  });
+
+  // `requiredFields` for a discriminated union is the intersection across
+  // variants (the discriminator alone), a call no variant accepts.
+  test('shows each variant of a discriminated-union input, and the first as the example', () => {
+    const [entry] = buildServerManifest({
+      config: stubConfig(),
+      tools: [
+        {
+          name: 'record_lookup',
+          description: 'x',
+          input: z.discriminatedUnion('mode', [
+            z.object({ mode: z.literal('by_id'), id: z.string(), verbose: z.boolean().optional() }),
+            z.object({ mode: z.literal('by_name'), name: z.string() }),
+          ]),
+          output: z.object({ r: z.string() }),
+          handler: async () => ({ r: '' }),
+        },
+      ] as Parameters<typeof buildServerManifest>[0]['tools'],
+      resources: [],
+      prompts: [],
+    }).definitions.tools;
+    const row = rowOf(entry as ManifestTool);
+    expect(textOf(row.querySelector('.signature'))).toBe('record_lookup(mode, 2 variants)');
+    expect([...row.querySelectorAll('.inputs h5')].map(textOf)).toEqual([
+      'With mode "by_id", required',
+      'With mode "by_id", optional',
+      'With mode "by_name", required',
+    ]);
+    expect(JSON.parse(codeOf(row, 'call-record_lookup')).params.arguments).toEqual({
+      mode: 'by_id',
+      id: '<id>',
+    });
+  });
+
+  test('reads the variants of a union whose options are shared schemas', () => {
+    const [entry] = buildServerManifest({
+      config: stubConfig(),
+      tools: [
+        {
+          name: 'shared_lookup',
+          description: 'x',
+          input: z.discriminatedUnion('mode', [
+            z
+              .object({ mode: z.literal('by_id'), id: z.string() })
+              .meta({ id: 'LandingLookupById' }),
+            z
+              .object({ mode: z.literal('by_name'), name: z.string() })
+              .meta({ id: 'LandingLookupByName' }),
+          ]),
+          output: z.object({ r: z.string() }),
+          handler: async () => ({ r: '' }),
+        },
+      ] as Parameters<typeof buildServerManifest>[0]['tools'],
+      resources: [],
+      prompts: [],
+    }).definitions.tools;
+    const row = rowOf(entry as ManifestTool);
+    expect([...row.querySelectorAll('.inputs h5, .inputs .field-name')].map(textOf)).toEqual([
+      'With mode "by_id", required',
+      'mode',
+      'id',
+      'With mode "by_name", required',
+      'mode',
+      'name',
+    ]);
+    expect(JSON.parse(codeOf(row, 'call-shared_lookup')).params.arguments).toEqual({
+      mode: 'by_id',
+      id: '<id>',
+    });
+  });
+
+  test('carries the input schema whole, and lists the fields it returns', () => {
+    const inputSchema = { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] };
+    const row = rowOf(
+      makeTool('t', {
+        inputSchema,
+        requiredFields: ['q'],
+        outputSchema: {
+          type: 'object',
+          properties: { total: { type: 'number' }, items: { type: 'array' } },
         },
       }),
-    ];
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      definitions: { ...defaultServerManifest.definitions, tools },
-    };
-    const html = renderLandingPage(manifest, 'https://example.com');
-    const body = markupOnly(html);
-
-    // Bucket markers and chip
-    expect(body).toContain('data-mutability="disabled"');
-    expect(body).toContain('data-filter-mutability="disabled"');
-    expect(body).toContain('data-group="disabled"');
-
-    // Card variant + callout content
-    expect(body).toContain('tool-card--disabled');
-    expect(body).toContain('Writes are turned off in this deployment.');
-    expect(body).toContain('BRAPI_ENABLE_WRITES=true');
-
-    // Companion "would be write" pill surfaces the underlying mutability so
-    // operators understand what flavor of tool is gated. Suppressed when the
-    // underlying classification is `unspecified` (no signal worth surfacing).
-    expect(body).toContain('would be write');
-
-    // Disabled cards omit the invocation snippet but keep the schema preview
-    // available so operators see the contract the tool would expose.
-    const submitCardSlice = html.slice(
-      html.indexOf('data-name="submit_observations"'),
-      html.indexOf('</article>', html.indexOf('data-name="submit_observations"')),
     );
-    expect(submitCardSlice).not.toContain('<summary>invocation</summary>');
+    expect(JSON.parse(codeOf(row, 'schema-t'))).toEqual(inputSchema);
+    expect([...row.querySelectorAll('.more > summary')].map(textOf)).toEqual([
+      'Returns2 fields',
+      'Example callJSON-RPC',
+      'Input schemaJSON Schema',
+    ]);
   });
 
-  test('renders extensions section when extensions present', () => {
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      extensions: { 'vendor/widget': { mode: 'advanced' } },
-    };
-    const html = renderLandingPage(manifest, 'https://example.com');
-    expect(html).toContain('Extensions');
-    expect(html).toContain('vendor/widget');
-  });
-
-  test('omits extensions section when none present', () => {
-    const html = renderLandingPage(defaultServerManifest, 'https://example.com');
-    expect(html).not.toContain('section-extensions');
-  });
-
-  test('renders tool invocation snippet with required fields', () => {
-    const tool = makeTool('my_action', { requiredFields: ['target', 'mode'] });
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      definitions: { ...defaultServerManifest.definitions, tools: [tool] },
-    };
-    const html = renderLandingPage(manifest, 'https://example.com');
-    // JSON interpolated through html`` is HTML-escaped — `"` becomes `&quot;`.
-    expect(html).toContain('&quot;method&quot;: &quot;tools/call&quot;');
-    expect(html).toContain('&quot;name&quot;: &quot;my_action&quot;');
-    expect(html).toContain('&quot;target&quot;: &quot;&lt;target&gt;&quot;');
-    expect(html).toContain('&quot;mode&quot;: &quot;&lt;mode&gt;&quot;');
-  });
-
-  test('renders per-tool source link when sourceUrl set', () => {
-    const tool = makeTool('x', { sourceUrl: 'https://github.com/acme/x/blob/main/tool.ts' });
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      definitions: { ...defaultServerManifest.definitions, tools: [tool] },
-    };
-    const html = renderLandingPage(manifest, 'https://example.com');
-    expect(html).toContain('view source');
-    expect(html).toContain('https://github.com/acme/x/blob/main/tool.ts');
-  });
-
-  test('omits view-source link when sourceUrl absent', () => {
-    const tool = makeTool('x');
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      definitions: { ...defaultServerManifest.definitions, tools: [tool] },
-    };
-    const html = renderLandingPage(manifest, 'https://example.com');
-    expect(html).not.toContain('view source');
-  });
-
-  test('renders mutability badge + auxiliary pills (openWorld / app)', () => {
-    const tools = [
-      makeTool('read_tool', { annotations: { readOnlyHint: true } }),
-      makeTool('write_tool', { annotations: { readOnlyHint: false } }),
-      makeTool('destroy_tool', { annotations: { destructiveHint: true } }),
-      makeTool('search_tool', {
-        annotations: { readOnlyHint: true, openWorldHint: true },
-      }),
-      makeTool('ui_tool', { isApp: true }),
-    ];
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      definitions: { ...defaultServerManifest.definitions, tools },
-    };
-    const body = markupOnly(renderLandingPage(manifest, 'https://example.com'));
-    expect(body).toContain('class="pill pill-read"');
-    expect(body).toContain('class="pill pill-write"');
-    expect(body).toContain('class="pill pill-destructive"');
-    expect(body).toContain('class="pill pill-openworld"');
-    expect(body).toContain('class="pill pill-app"');
-  });
-
-  test('annotation-less tools bucket as unspecified rather than write or destructive', () => {
-    // The renderer surfaces only what the author actually declared. With no
-    // mutability annotations on the tool, the bucket is `unspecified` — not
-    // `write` (which would falsely claim mutation) and not `destructive`
-    // (which would invent the spec default).
-    const tools = [makeTool('ambiguous_tool')];
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      definitions: { ...defaultServerManifest.definitions, tools },
-    };
-    const body = markupOnly(renderLandingPage(manifest, 'https://example.com'));
-    expect(body).toContain('data-mutability="unspecified"');
-    expect(body).not.toContain('data-mutability="write"');
-    expect(body).not.toContain('data-mutability="destructive"');
-  });
-
-  test('classifies by declared annotation: readOnlyHint:false buckets as write, not unspecified', () => {
-    // `readOnlyHint: false` is a deliberate mutation claim — this is the
-    // signal that distinguishes a real write tool from one whose author
-    // simply hasn't declared mutability either way.
-    const tools = [makeTool('explicit_write', { annotations: { readOnlyHint: false } })];
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      definitions: { ...defaultServerManifest.definitions, tools },
-    };
-    const body = markupOnly(renderLandingPage(manifest, 'https://example.com'));
-    expect(body).toContain('data-mutability="write"');
-    expect(body).not.toContain('data-mutability="unspecified"');
-  });
-
-  test('scope chips render the access level only (not the full scope string)', () => {
-    const tool = makeTool('x', { auth: ['tool:x:read', 'tool:x:write'] });
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      definitions: { ...defaultServerManifest.definitions, tools: [tool] },
-    };
-    const html = renderLandingPage(manifest, 'https://example.com');
-    expect(html).toContain('class="scope-chip">read</code>');
-    expect(html).toContain('class="scope-chip">write</code>');
-    // The full scope string still surfaces via the title attribute (hover).
-    expect(html).toContain('title="tool:x:read, tool:x:write"');
+  test('links the source when it is known', () => {
+    const sourceUrl = 'https://github.com/acme/x/blob/main/tool.ts';
+    expect(rowOf(makeTool('x', { sourceUrl })).querySelector('.source')?.getAttribute('href')).toBe(
+      sourceUrl,
+    );
+    expect(rowOf(makeTool('x')).querySelector('.source')).toBeNull();
   });
 });
 
-describe('renderLandingPage — resources and prompts', () => {
-  test('omits resources and prompts sections when no definitions are present', () => {
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      definitions: {
-        ...defaultServerManifest.definitions,
-        resources: [],
-        prompts: [],
-      },
-    };
-    const html = renderLandingPage(manifest, 'https://example.com');
-    expect(html).not.toContain('<section aria-labelledby="section-resources">');
-    expect(html).not.toContain('<section aria-labelledby="section-prompts">');
+describe('renderLandingPage — resources, prompts, and extensions', () => {
+  test('leaves out the sections a server has nothing for', () => {
+    const document = renderDocument(defaultServerManifest);
+    expect(document.querySelectorAll('main > section')).toHaveLength(0);
   });
 
-  test('renders resource cards with URI, mime type, source link, and stable anchor', () => {
-    const resources = [
-      makeResource('inventory_items', {
-        description: 'Inventory item lookup.',
-        mimeType: 'application/json',
-        sourceUrl: 'https://github.com/acme/demo/blob/main/inventory.resource.ts',
-        uriTemplate: 'inventory://items/{itemId}/details',
+  test('lists a resource with its URI, name, media type, source, and stable anchor', () => {
+    const sourceUrl = 'https://github.com/acme/demo/blob/main/inventory.resource.ts';
+    const document = renderDocument(
+      manifestWith({
+        definitions: {
+          resources: [
+            makeResource('inventory_items', {
+              description: 'Inventory item lookup. Refreshed nightly.',
+              mimeType: 'application/json',
+              sourceUrl,
+              uriTemplate: 'inventory://items/{itemId}/details',
+            }),
+            makeResource('plain_resource', { uriTemplate: 'plain://{id}' }),
+          ],
+        },
       }),
-    ];
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      definitions: { ...defaultServerManifest.definitions, resources },
-    };
-    const html = renderLandingPage(manifest, 'https://example.com');
-    expect(html).toContain('section-resources');
-    expect(html).toMatch(/<span class="section-count"[^>]*>1</);
-    expect(html).toContain('id="resource-inventory-items-itemid-details"');
-    expect(html).toContain('inventory_items');
-    expect(html).toContain('Inventory item lookup.');
-    expect(html).toContain('inventory://items/{itemId}/details');
-    expect(html).toContain('application/json');
-    expect(html).toContain('https://github.com/acme/demo/blob/main/inventory.resource.ts');
-  });
-
-  test('renders resource cards without optional mime/source fields', () => {
-    const resources = [
-      makeResource('plain_resource', {
-        uriTemplate: 'plain://{id}',
-      }),
-    ];
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      definitions: { ...defaultServerManifest.definitions, resources },
-    };
-    const html = renderLandingPage(manifest, 'https://example.com');
-    const card = html.slice(
-      html.indexOf('id="resource-plain-id"'),
-      html.indexOf('</article>', html.indexOf('id="resource-plain-id"')),
     );
-    expect(card).toContain('plain_resource');
-    expect(card).toContain('plain://{id}');
-    expect(card).not.toContain('card-meta-label">mime');
-    expect(card).not.toContain('view source');
+    const row = document.getElementById('resource-inventory-items-itemid-details');
+    expect(textOf(row?.querySelector('.signature'))).toBe('inventory://items/{itemId}/details');
+    expect([...(row?.querySelectorAll('.facts > *') ?? [])].map(textOf)).toEqual([
+      'inventory_items',
+      'application/json',
+      'View source',
+    ]);
+    expect(row?.querySelector('.source')?.getAttribute('href')).toBe(sourceUrl);
+    expect(textOf(row)).toContain('Inventory item lookup. Refreshed nightly.');
+
+    const plain = document.getElementById('resource-plain-id');
+    expect([...(plain?.querySelectorAll('.facts > *') ?? [])].map(textOf)).toEqual([
+      'plain_resource',
+    ]);
   });
 
-  test('renders prompt cards with required and optional args', () => {
-    const prompts = [
-      makePrompt('code_review', {
-        description: 'Review a patch.',
-        sourceUrl: 'https://github.com/acme/demo/blob/main/code-review.prompt.ts',
-        args: [
-          { name: 'diff', required: true, description: 'Patch diff to review.' },
-          { name: 'language', required: false },
-        ],
+  test('lists a prompt with its required and optional arguments', () => {
+    const document = renderDocument(
+      manifestWith({
+        definitions: {
+          prompts: [
+            makePrompt('code_review', {
+              description: 'Review a patch.',
+              args: [
+                { name: 'language', required: false },
+                { name: 'diff', required: true, description: 'Patch diff to review.' },
+              ],
+            }),
+            makePrompt('summarize'),
+          ],
+        },
       }),
-    ];
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      definitions: { ...defaultServerManifest.definitions, prompts },
-    };
-    const html = renderLandingPage(manifest, 'https://example.com');
-    expect(html).toContain('section-prompts');
-    expect(html).toMatch(/<span class="section-count"[^>]*>1</);
-    expect(html).toContain('id="prompt-code_review"');
-    expect(html).toContain('code_review');
-    expect(html).toContain('Review a patch.');
-    expect(html).toContain('<code>diff</code><span class="args-required">required</span>');
-    expect(html).toContain('Patch diff to review.');
-    expect(html).toContain('<code>language</code>');
-    expect(html).toContain('https://github.com/acme/demo/blob/main/code-review.prompt.ts');
+    );
+    const row = document.getElementById('prompt-code_review');
+    expect([...(row?.querySelectorAll('h5, .field-name') ?? [])].map(textOf)).toEqual([
+      'Required',
+      'diff',
+      'Optional',
+      'language',
+    ]);
+    expect(textOf(row)).toContain('Patch diff to review.');
+    expect(document.getElementById('prompt-summarize')?.querySelector('.fields')).toBeNull();
   });
 
-  test('renders prompt cards without optional args/source markup', () => {
-    const prompts = [makePrompt('summarize')];
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      definitions: { ...defaultServerManifest.definitions, prompts },
-    };
-    const html = renderLandingPage(manifest, 'https://example.com');
-    const card = html.slice(
-      html.indexOf('id="prompt-summarize"'),
-      html.indexOf('</article>', html.indexOf('id="prompt-summarize"')),
+  test('shows each extension beside its configuration', () => {
+    const document = renderDocument(
+      manifestWith({ extensions: { 'vendor/widget': { mode: 'advanced' } } }),
     );
-    expect(card).toContain('summarize');
-    expect(card).not.toContain('args-list');
-    expect(card).not.toContain('view source');
+    const section = document.querySelector('[aria-labelledby=section-extensions]');
+    expect(textOf(section?.querySelector('h3'))).toBe('vendor/widget');
+    expect(JSON.parse(section?.querySelector('pre')?.textContent ?? '')).toEqual({
+      mode: 'advanced',
+    });
   });
 
   test('escapes adversarial resource and prompt fields', () => {
     const evil = '"><img src=x onerror=alert(1)>';
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      definitions: {
-        ...defaultServerManifest.definitions,
-        resources: [
-          makeResource(evil, {
-            description: evil,
-            uriTemplate: `evil://${evil}/{id}`,
-          }),
-        ],
-        prompts: [
-          makePrompt(evil || 'x', {
-            description: evil,
-            args: [{ name: evil, required: true, description: evil }],
-          }),
-        ],
-      },
-    };
-    const html = renderLandingPage(manifest, 'https://example.com');
-    const scrubbed = html
-      .replace(/<script type="application\/ld\+json">[\s\S]*?<\/script>/g, '')
-      .replace(/<script>[\s\S]*?<\/script>/g, '');
-
-    expect(scrubbed).not.toContain('<img');
-    expect(scrubbed).toContain('&lt;img');
-    expect(scrubbed).not.toContain('"><img src=x onerror=alert(1)>');
+    const document = renderDocument(
+      manifestWith({
+        definitions: {
+          resources: [
+            makeResource(evil, { description: evil, uriTemplate: `evil://${evil}/{id}` }),
+          ],
+          prompts: [
+            makePrompt(evil, {
+              description: evil,
+              args: [{ name: evil, required: true, description: evil }],
+            }),
+          ],
+        },
+      }),
+    );
+    expect(document.querySelectorAll('img')).toHaveLength(0);
+    expect(textOf(document.querySelector('.field-name'))).toBe(evil);
   });
 });
 
-describe('renderLandingPage — degraded mode', () => {
-  test('renders reduced body when degraded=true', () => {
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      definitions: {
-        tools: [makeTool('hidden_tool')],
-        resources: [],
-        prompts: [],
-      },
-    };
-    const html = renderLandingPage(manifest, 'https://example.com', true);
-    expect(html).not.toContain('hidden_tool');
-    expect(html).toContain('authenticated');
+describe('renderLandingPage — gated page', () => {
+  test('keeps the connect panel and leaves out the inventory and its counts', () => {
+    const document = renderDocument(
+      manifestWith({
+        auth: { mode: 'oauth', oauthIssuer: 'https://auth.example.com' },
+        definitions: {
+          tools: [makeTool('hidden_tool', { annotations: { readOnlyHint: true } })],
+          resources: [makeResource('hidden_resource')],
+          prompts: [makePrompt('hidden_prompt')],
+        },
+        extensions: { 'vendor/hidden': {} },
+      }),
+      { degraded: true },
+    );
+    expect(textOf(document.querySelector('.summary'))).toBe(
+      'Your client will ask you to sign in at auth.example.com.',
+    );
+    expect(document.getElementById('connect-snippet-claude')?.textContent).toContain(
+      'https://example.com/mcp',
+    );
+    expect(textOf(document.querySelector('main'))).toContain(
+      "The tools aren't listed here. Connect a client to see them.",
+    );
+    expect(document.toString()).not.toMatch(/hidden_(tool|resource|prompt)|vendor\/hidden/);
   });
 });
 
@@ -1034,7 +1185,7 @@ describe('createLandingPageHandler — HTTP behavior', () => {
     app.get('/', createLandingPageHandler(manifest));
     const response = await app.fetch(new Request('https://example.com/'));
     const body = await response.text();
-    // The tool's card anchor shouldn't render when degraded.
+    // The tool's row anchor shouldn't render when degraded.
     expect(body).not.toContain('tool-hidden_tool');
     expect(body).not.toContain('Description of hidden_tool');
   });
@@ -1098,7 +1249,7 @@ describe('renderLandingPage — safety', () => {
 
     /**
      * The framework emits exactly two script elements: the JSON-LD block in
-     * the head, then the copy helper at the end of the body. Any injected
+     * the head, then the page script at the end of the body. Any injected
      * `<script` adds to this list — scrubbing every `<script>…</script>`
      * block instead would erase the injection along with our own.
      */
@@ -1117,11 +1268,10 @@ describe('renderLandingPage — safety', () => {
     expect(html).toContain('</html>');
   });
 
-  test('sanitizes CSS-injection accent via renderTokens fallback', () => {
+  test('drops a CSS-injection accent for the default one', () => {
     // Direct ServerManifest construction bypasses buildServerManifest's
-    // validation, so renderTokens is the last line of defense. Expect the
-    // malicious payload to be fully dropped and the default indigo accent
-    // used instead.
+    // validation, so renderStyles is the last line of defense. Expect the
+    // malicious payload to be fully dropped and the default accent used instead.
     const manifest: ServerManifest = {
       ...defaultServerManifest,
       landing: {
@@ -1138,85 +1288,7 @@ describe('renderLandingPage — safety', () => {
     expect(styleBlock).not.toContain('red; } body');
     expect(styleBlock).not.toContain('/* attack */');
     expect(styleBlock).not.toContain('background: red');
-    // Fallback accent (indigo-500) is used instead.
-    expect(styleBlock).toContain('--accent: #6366f1;');
-  });
-});
-
-describe('renderLandingPage — tool schema preview and args', () => {
-  test('renders input schema in a collapsible details element', () => {
-    const tool = makeTool('t', {
-      inputSchema: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
-    });
-    const manifest: ServerManifest = {
-      ...defaultServerManifest,
-      definitions: { ...defaultServerManifest.definitions, tools: [tool] },
-    };
-    const html = renderLandingPage(manifest, 'https://example.com');
-    expect(html).toContain('<details class="card-detail">');
-    expect(html).toContain('<summary>schema</summary>');
-  });
-
-  test('preserves built schema data through Zod → JSON Schema path', () => {
-    const manifest = buildServerManifest({
-      config: stubConfig(),
-      tools: [
-        {
-          name: 'my_tool',
-          description: 'x',
-          input: z.object({
-            q: z.string().describe('query'),
-            limit: z.number().optional(),
-          }),
-          output: z.object({ r: z.string() }),
-          handler: async () => ({ r: '' }),
-        },
-      ] as Parameters<typeof buildServerManifest>[0]['tools'],
-      resources: [],
-      prompts: [],
-    });
-    const html = renderLandingPage(manifest, 'https://example.com');
-    // `"q"` → `&quot;q&quot;` after HTML-escaping through html``.
-    expect(html).toContain('&quot;q&quot;');
-    expect(html).toContain('&quot;limit&quot;');
-  });
-
-  // `requiredFields` for a discriminated union is the intersection across
-  // variants (the discriminator alone), which no branch accepts as a call. The
-  // snippet shows the first branch whole, discriminator literal in place.
-  test('builds the invocation snippet from the first branch of a discriminated-union input', () => {
-    const manifest = buildServerManifest({
-      config: stubConfig(),
-      tools: [
-        {
-          name: 'record_lookup',
-          description: 'x',
-          input: z.discriminatedUnion('mode', [
-            z.object({ mode: z.literal('by_id'), id: z.string(), verbose: z.boolean().optional() }),
-            z.object({ mode: z.literal('by_name'), name: z.string() }),
-          ]),
-          output: z.object({ r: z.string() }),
-          handler: async () => ({ r: '' }),
-        },
-      ] as Parameters<typeof buildServerManifest>[0]['tools'],
-      resources: [],
-      prompts: [],
-    });
-    const html = renderLandingPage(manifest, 'https://example.com');
-
-    const escaped = html.match(
-      /<pre id="snippet-tool-record_lookup"><code>([\s\S]*?)<\/code>/,
-    )?.[1];
-    expect(escaped).toBeDefined();
-    const snippet = JSON.parse(
-      (escaped ?? '')
-        .replaceAll('&quot;', '"')
-        .replaceAll('&lt;', '<')
-        .replaceAll('&gt;', '>')
-        .replaceAll('&amp;', '&'),
-    ) as { params: { arguments: Record<string, unknown> } };
-
-    expect(snippet.params.arguments).toEqual({ mode: 'by_id', id: '<id>' });
+    expect(styleBlock).toContain('--accent: oklch(from #0e7490 l c h / 1);');
   });
 });
 
@@ -1336,21 +1408,6 @@ describe('createLandingPageHandler — memoization when publicUrl is set', () =>
     const response = await app.fetch(new Request('https://mcp.example.com/'));
     const body = await response.text();
     expect(body).not.toContain('hidden_tool');
-    expect(body).toContain('authenticated');
-  });
-});
-
-describe('renderLandingPage — accessibility hygiene', () => {
-  test('status strip does not use role="status" (not a live region)', () => {
-    const html = renderLandingPage(defaultServerManifest, 'https://example.com');
-    expect(html).toContain('class="status-strip"');
-    expect(html).not.toMatch(/class="status-strip"[^>]*role="status"/);
-  });
-
-  test('connect tabs do not advertise a partial ARIA tab pattern', () => {
-    const html = renderLandingPage(defaultServerManifest, 'https://example.com');
-    expect(html).not.toContain('role="tablist"');
-    expect(html).not.toContain('role="tab"');
-    expect(html).not.toContain('role="tabpanel"');
+    expect(body).toContain('https://mcp.example.com/mcp');
   });
 });

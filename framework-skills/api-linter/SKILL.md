@@ -4,7 +4,7 @@ description: >
   MCP definition linter rules reference. Use when `bun run lint:mcp` or `bun run devcheck` reports a lint error or warning (`format-parity`, `schema-is-object`, `name-format`, `server-json-*`, etc.) and you need to understand the rule, its severity, and how to fix it. Every rule ID the linter emits has an entry in this doc.
 metadata:
   author: cyanheads
-  version: "1.29"
+  version: "1.30"
   audience: external
   type: reference
 ---
@@ -49,7 +49,7 @@ Grouped by family. Jump to any rule ID via its anchor.
 | Names | `name-required`, `name-format`, `name-unique` | [Name rules](#name-rules) |
 | Tools | `description-required`, `handler-required`, `auth-type`, `auth-scope-format`, `annotation-type`, `annotation-coherence`, `input-alias-conflict`, `meta-ui-type`, `meta-ui-resource-uri-required`, `meta-ui-resource-uri-scheme`, `app-tool-resource-pairing`, `canvas-consumer-missing` | [Tool rules](#tool-rules) |
 | Resources | `uri-template-required`, `uri-template-valid`, `resource-name-not-uri`, `template-params-align` | [Resource rules](#resource-rules) |
-| Landing | `landing-*` (23 rules — shape, tagline, logo, links, repo, envExample, connectSnippets, theme) | [Landing config rules](#landing-config-rules) |
+| Landing | `landing-*` (27 rules — shape, tagline, logo, links, related, publisher, repo, envExample, connectSnippets, theme) | [Landing config rules](#landing-config-rules) |
 | Prompts | `generate-required` | [Prompt rules](#prompt-rules) |
 | Handler body | `prefer-mcp-error-in-handler`, `prefer-error-factory`, `preserve-cause-on-rethrow`, `no-stringify-upstream-error` | [Handler body rules](#handler-body-rules) |
 | Error contract (structural) | `error-contract-type`, `error-contract-empty`, `error-contract-entry-type`, `error-contract-code-type`, `error-contract-code-unknown`, `error-contract-code-unknown-error`, `error-contract-reason-required`, `error-contract-reason-format`, `error-contract-reason-unique`, `error-contract-when-required`, `error-contract-retryable-type`, `error-contract-severity-unknown`, `error-contract-recovery-required`, `error-contract-recovery-empty`, `error-contract-recovery-min-words` | [Error contract rules](#error-contract-rules) |
@@ -681,6 +681,10 @@ Validate the `landing` config passed to `createApp()` (the config object that dr
 | `landing-link-shape` | error | A `links[]` entry is not a plain object |
 | `landing-link-href` | error | A link entry's `href` is missing or not a non-empty string |
 | `landing-link-label` | error | A link entry's `label` is missing or not a non-empty string |
+| `landing-related-type` | error | `related` is present but not an array |
+| `landing-related-count` | warning | `related` exceeds the max count — extras are dropped |
+| `landing-related-entry` | error | A `related[]` entry has no `name`, an `href` that is not an absolute `http(s)` URL, a non-string `description`, or an unknown key |
+| `landing-publisher` | error | `publisher` has no `name`, an `href` or `serversHref` that is not an absolute `http(s)` URL, a `github` that is not a bare username, or an unknown key |
 | `landing-repo-root-type` | error | `repoRoot` is present but not a string |
 | `landing-repo-root-shape` | error | `repoRoot` is not a recognized GitHub URL shape |
 | `landing-env-example-type` | error | `envExample` is present but not a plain object |

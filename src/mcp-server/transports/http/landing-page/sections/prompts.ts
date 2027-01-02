@@ -1,7 +1,6 @@
 /**
- * @fileoverview Prompts section — responsive card grid showing each prompt's
- * description, args list (with required markers + inline descriptions), and
- * optional source link.
+ * @fileoverview Prompts section: one row per prompt as a call signature beside
+ * its description, with its arguments listed underneath.
  *
  * @module src/mcp-server/transports/http/landing-page/sections/prompts
  */
@@ -9,50 +8,38 @@
 import type { ManifestPrompt } from '@/core/serverManifest.js';
 import { html, type SafeHtml } from '@/utils/formatting/html.js';
 
-import { renderSectionHeading } from '../primitives.js';
+import { renderSourceLink } from '../primitives.js';
+import { type JsonSchema, renderInputFields } from '../schema.js';
+import { renderIdentifier, renderProse } from '../text.js';
 
-export function renderPromptsSection(prompts: ManifestPrompt[]): SafeHtml {
+export function renderPromptsSection(prompts: readonly ManifestPrompt[]): SafeHtml {
   if (prompts.length === 0) return html``;
   return html`
     <section aria-labelledby="section-prompts">
-      ${renderSectionHeading('section-prompts', 'Prompts', prompts.length)}
-      <div class="card-grid">${prompts.map(renderPromptCard)}</div>
+      <h2 id="section-prompts">Prompts</h2>
+      ${prompts.map(renderPrompt)}
     </section>
   `;
 }
 
-function renderPromptCard(prompt: ManifestPrompt): SafeHtml {
-  const anchor = `prompt-${prompt.name}`;
-  const source = prompt.sourceUrl
-    ? html`<a class="source-link" href="${prompt.sourceUrl}" rel="noopener">view source ↗</a>`
-    : html``;
-
-  const argsList =
-    prompt.args.length > 0
-      ? html`
-        <ul class="args-list">
-          ${prompt.args.map(
-            (arg) => html`
-              <li>
-                <code>${arg.name}</code>${
-                  arg.required ? html`<span class="args-required">required</span>` : html``
-                }
-                ${arg.description ? html` — ${arg.description}` : html``}
-              </li>
-            `,
-          )}
-        </ul>
-      `
-      : html``;
-
+function renderPrompt({ args, description, name, sourceUrl }: ManifestPrompt): SafeHtml {
+  // Every prompt argument is a string on the wire.
+  const schema: JsonSchema = {
+    properties: Object.fromEntries(
+      args.map((arg) => [
+        arg.name,
+        { type: 'string', ...(arg.description && { description: arg.description }) },
+      ]),
+    ),
+    required: args.filter((arg) => arg.required).map((arg) => arg.name),
+  };
   return html`
-    <article class="card" id="${anchor}">
-      <div class="card-head">
-        <h3 class="card-title"><a href="#${anchor}">${prompt.name}</a></h3>
+    <article class="row plain" id="prompt-${name}">
+      <div>
+        <h3 class="signature"><span class="name">${renderIdentifier(name)}</span></h3>
+        ${sourceUrl ? html`<p class="facts">${renderSourceLink(name, sourceUrl)}</p>` : ''}
       </div>
-      <p class="card-desc">${prompt.description}</p>
-      ${argsList}
-      ${source ? html`<footer class="card-foot">${source}</footer>` : html``}
+      <div><p>${renderProse(description)}</p>${args.length > 0 ? renderInputFields(schema) : ''}</div>
     </article>
   `;
 }
