@@ -1,6 +1,6 @@
 # mcp-ts-core - Directory Structure
 
-Generated on: 2026-12-27 08:34:20
+Generated on: 2027-01-02 04:53:19
 
 ```text
 mcp-ts-core/
@@ -382,22 +382,25 @@ mcp-ts-core/
 │   │   │   ├── http/
 │   │   │   │   ├── landing-page/
 │   │   │   │   │   ├── assets/
-│   │   │   │   │   │   ├── copy-script.ts
+│   │   │   │   │   │   ├── script.ts
 │   │   │   │   │   │   └── styles.ts
 │   │   │   │   │   ├── sections/
 │   │   │   │   │   │   ├── connect.ts
 │   │   │   │   │   │   ├── extensions.ts
 │   │   │   │   │   │   ├── footer.ts
 │   │   │   │   │   │   ├── head.ts
-│   │   │   │   │   │   ├── hero.ts
+│   │   │   │   │   │   ├── header.ts
 │   │   │   │   │   │   ├── prompts.ts
 │   │   │   │   │   │   ├── resources.ts
-│   │   │   │   │   │   ├── status-strip.ts
 │   │   │   │   │   │   └── tools.ts
+│   │   │   │   │   ├── access.ts
+│   │   │   │   │   ├── clients.ts
 │   │   │   │   │   ├── handler.ts
 │   │   │   │   │   ├── index.ts
 │   │   │   │   │   ├── primitives.ts
-│   │   │   │   │   └── render.ts
+│   │   │   │   │   ├── render.ts
+│   │   │   │   │   ├── schema.ts
+│   │   │   │   │   └── text.ts
 │   │   │   │   ├── eventStore.ts
 │   │   │   │   ├── httpErrorHandler.ts
 │   │   │   │   ├── httpServer.ts
@@ -586,6 +589,7 @@ mcp-ts-core/
 │   │   ├── telemetry/
 │   │   │   ├── apiCopyCheck.ts
 │   │   │   ├── attributes.ts
+│   │   │   ├── histogramBounds.ts
 │   │   │   ├── instrumentation.ts
 │   │   │   ├── metrics.ts
 │   │   │   ├── sdkSpanProcessor.ts
@@ -957,6 +961,10 @@ mcp-ts-core/
 │   │   │   │   │   ├── authMiddleware.metrics.test.ts
 │   │   │   │   │   └── authMiddleware.test.ts
 │   │   │   │   ├── http/
+│   │   │   │   │   ├── landing-page/
+│   │   │   │   │   │   ├── schema.test.ts
+│   │   │   │   │   │   ├── script.test.ts
+│   │   │   │   │   │   └── text.test.ts
 │   │   │   │   │   ├── eventStore.test.ts
 │   │   │   │   │   ├── httpErrorHandler.test.ts
 │   │   │   │   │   ├── httpTransport.lifecycle.test.ts
@@ -1199,6 +1207,7 @@ mcp-ts-core/
 │   │       ├── telemetry/
 │   │       │   ├── apiCopyCheck.test.ts
 │   │       │   ├── attributes.test.ts
+│   │       │   ├── histogramBounds.test.ts
 │   │       │   ├── instrumentation.lifecycle.test.ts
 │   │       │   ├── metrics.test.ts
 │   │       │   ├── sdkSpanProcessor.test.ts
@@ -1214,6 +1223,7 @@ mcp-ts-core/
 │   │   ├── logger-shutdown.worker.test.ts
 │   │   ├── pdf-text.worker.test.ts
 │   │   ├── request-state.worker.test.ts
+│   │   ├── sanitization.worker.test.ts
 │   │   ├── storage-d1.worker.test.ts
 │   │   ├── storage-failures.worker.test.ts
 │   │   ├── storage-provider-compliance.worker.test.ts

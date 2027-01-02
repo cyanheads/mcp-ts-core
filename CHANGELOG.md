@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.13.30](changelog/0.13.x/0.13.30.md) — 2027-01-01 · ⚠️ Breaking
+
+A rebuilt landing page: connect first, then every tool as a signature, with links to the publisher and related servers. Histograms get buckets that fit their units, every entry point loads with require(), and a rejected argument names the fields or keys it takes.
+
 ## [0.13.29](changelog/0.13.x/0.13.29.md) — 2026-12-27
 
 Inferred canvas columns widen for later values, declared ones refuse a value they have no reading for, and spillover() can wait for an overflow before it opens a canvas. Adds BoundedCache, metrics for what a server holds in memory, three argument repairs, and Bun 1.5.0 images.
