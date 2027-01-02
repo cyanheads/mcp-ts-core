@@ -74,6 +74,19 @@ describe('type line', () => {
       z.tuple([z.string()], z.union([z.string(), z.number()])),
       '[string, ...(string | number)[]]',
     ],
+    [
+      'an intersection',
+      z.intersection(z.object({ a: z.string() }), z.record(z.string(), z.unknown())),
+      'object & Record<string, any>',
+    ],
+    [
+      'an intersection with a union',
+      z.intersection(
+        z.union([z.object({ a: z.string() }), z.record(z.string(), z.number())]),
+        z.object({ b: z.string() }),
+      ),
+      '(object | Record<string, number>) & object',
+    ],
     ['a map', z.record(z.string(), z.number()), 'Record<string, number>'],
     [
       'a map with a fixed set of keys',
@@ -209,19 +222,19 @@ describe('nested fields', () => {
     ]);
   });
 
-  test('stops a recursive schema after showing its shape once more', () => {
-    const Node = z.object({
-      name: z.string(),
-      get children() {
-        return z.array(Node);
-      },
-    });
-    const document = parse(
-      renderOutputFields(z.toJSONSchema(z.object({ tree: Node })) as JsonSchema),
-    );
-    const names = [...document.querySelectorAll('.field-name')].map(textOf);
-    expect(names[0]).toBe('tree');
-    expect(names.filter((name) => name === 'children').length).toBeLessThanOrEqual(2);
+  const Node = z.object({
+    name: z.string(),
+    get children() {
+      return z.array(Node);
+    },
+  });
+  test.each<[string, ZodType, string[]]>([
+    ['in a field', z.object({ tree: Node }), ['tree', 'name', 'children']],
+    // Zod refers to a recursive root as `#`, so its shape shows once more under the first field that holds it.
+    ['at the root', Node, ['name', 'children', 'name', 'children']],
+  ])('stops a recursive schema %s where it repeats', (_label, schema, names) => {
+    const document = parse(renderOutputFields(z.toJSONSchema(schema) as JsonSchema));
+    expect([...document.querySelectorAll('.field-name')].map(textOf)).toEqual(names);
     expect([...document.querySelectorAll('.type')].map(textOf).at(-1)).toBe('object[]');
   });
 });

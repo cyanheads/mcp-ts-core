@@ -117,13 +117,15 @@ function partsOf(schema: JsonSchema): JsonSchema[] {
 const literal = (value: unknown): SafeHtml =>
   html`<span class="lit">${JSON.stringify(value)}</span>`;
 
-/** A field's type in TypeScript-like notation. `compound` marks one that needs parentheses before `[]`. */
+/** A field's type in TypeScript-like notation. `compound` marks one that needs parentheses before `[]` or beside `&`. */
 function describeType(schema: JsonSchema, scope: Scope): { compound: boolean; text: SafeHtml } {
   const simple = (text: string | SafeHtml) => ({ compound: false, text: html`${text}` });
   const union = (parts: readonly SafeHtml[], separator = ' | ') => {
     const unique = [...new Map(parts.map((part) => [part.value, part])).values()];
     return { compound: unique.length > 1, text: joinWith(unique, separator) };
   };
+  const wrapped = ({ compound, text }: ReturnType<typeof describeType>) =>
+    compound ? html`(${text})` : text;
 
   const resolved = resolve(schema, scope);
   if (!resolved) return simple('object');
@@ -138,13 +140,11 @@ function describeType(schema: JsonSchema, scope: Scope): { compound: boolean; te
   // Beside a `type`, `allOf` holds a string's patterns, not the types of an intersection.
   if (schema.allOf && !schema.type)
     return union(
-      schema.allOf.map((part) => describeType(part, scope).text),
+      schema.allOf.map((part) => wrapped(describeType(part, scope))),
       ' & ',
     );
   if (Array.isArray(schema.type)) return union(schema.type.map((type) => html`${type}`));
   if (schema.type === 'array') {
-    const wrapped = ({ compound, text }: ReturnType<typeof describeType>) =>
-      compound ? html`(${text})` : text;
     if (schema.prefixItems) {
       const required = schema.minItems ?? 0;
       const members = schema.prefixItems.map((item, i) => {
