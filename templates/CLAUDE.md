@@ -6,6 +6,11 @@
 **Engines:** Bun ≥1.5.0, Node ≥24.0.0
 **MCP SDK:** `@modelcontextprotocol/server` {{MCP_SDK_VERSION}}
 **Zod:** {{ZOD_VERSION}}
+**Visibility:** private
+**GitHub Issues:** yes — run `gh issue list` before starting; file what you don't fix
+**Releases:** yes — version bump, dated changelog, annotated tag, GitHub Release
+**Gate:** `bun run devcheck`
+**Ships to:** nothing yet
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
 
@@ -240,7 +245,7 @@ async handler(input, ctx) {
 // Error factories — explicit code
 import { notFound, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 throw notFound('Item not found', { itemId });
-throw serviceUnavailable('API unavailable', { url }, { cause: err });
+throw serviceUnavailable('API unavailable', { status }, { cause: err });
 
 // Plain Error — framework auto-classifies from message patterns
 throw new Error('Item not found');           // → NotFound

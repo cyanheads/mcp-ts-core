@@ -64,6 +64,22 @@ Compare the commands table against `package.json` scripts. Add any custom script
 
 Review the checklist for completeness. Add server-specific items that are missing (e.g., required env vars, external service dependencies, custom naming conventions). Remove items that don't apply to this server.
 
+### 9. Check the Header
+
+Five lines under the version lines tell an agent what kind of project it is in. Add them if the file predates them, and check each against the repo:
+
+```markdown
+**Visibility:** public
+**GitHub Issues:** yes — run `gh issue list` before starting; file what you don't fix
+**Releases:** yes — version bump, dated changelog, annotated tag, GitHub Release
+**Gate:** `bun run devcheck`
+**Ships to:** npm, the MCP Registry, and GHCR, on release
+```
+
+- `Visibility` matches `gh repo view --json visibility`.
+- `GitHub Issues` and `Releases` start with `yes` or `no`. A `no` says what to do instead.
+- `Ships to` names only targets the server is really published or deployed to.
+
 ## What to Preserve
 
 These sections should remain intact unless you have a specific reason to change them:

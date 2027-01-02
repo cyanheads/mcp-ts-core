@@ -4,7 +4,7 @@ description: >
   Finalize documentation and project metadata for a ship-ready MCP server. Use after implementation is complete, tests pass, and devcheck is clean. Safe to run at any stage — each step checks current state and only acts on what still needs work.
 metadata:
   author: cyanheads
-  version: "2.31"
+  version: "2.32"
   audience: external
   type: workflow
 ---
@@ -69,6 +69,7 @@ Read `references/agent-protocol.md` for the full update checklist, then review t
 - If server-specific skills were added, update the skills table
 - Verify the structure diagram matches the actual directory layout
 - If custom scripts were added to `package.json`, update the commands table
+- Check the header's `Visibility`, `GitHub Issues`, `Releases`, `Gate`, and `Ships to` lines against the repo; add them if the file predates them
 
 ### 4. `.env.example`
 
