@@ -137,6 +137,18 @@ describe('isSensitiveKey', () => {
     'oauthTokens',
     'apiTokens',
     'authTokens',
+    // #987 — `ssn` beside an `i` of another word, and an `issn` beside a real secret.
+    'ssn',
+    'SSN',
+    'userSSN',
+    'taxiSSN',
+    'i_ssn',
+    'SSNs',
+    'issn_token',
+    // One word, so the `i` belongs to what comes before it.
+    'PIISSN',
+    'apissn',
+    'multissns',
   ])('treats %s as sensitive', (key) => {
     expect(isSensitiveKey(key)).toBe(true);
   });
@@ -203,8 +215,40 @@ describe('isSensitiveKey', () => {
     'TOKENS',
     'TOTALTOKENS',
     'secretariats',
+    // #987 — a journal's serial number ends in `ssn` too.
+    'issn',
+    'ISSN',
+    'issns',
+    'ISSNs',
+    'issnL',
+    'eissn',
+    'pISSN',
+    'EISSN',
+    'print_issn',
+    'printissn',
+    'peer_review_issn',
   ])('leaves %s unredacted', (key) => {
     expect(isSensitiveKey(key)).toBe(false);
+  });
+
+  it('logs ISSN values as written', () => {
+    const record = {
+      issn: '0028-0836',
+      issns: ['0028-0836'],
+      eissn: '1476-4687',
+      ssn: '000-00-0000',
+    };
+
+    expect(sanitization.sanitizeForLogging(record)).toEqual({ ...record, ssn: '[REDACTED]' });
+  });
+
+  it('matches issn once a server adds it as a name of its own', async () => {
+    const { sanitization, isSensitiveKey } = await freshRegistry();
+
+    sanitization.setSensitiveFields(['issn']);
+
+    expect(isSensitiveKey('print_issn')).toBe(true);
+    expect(isSensitiveKey('EISSNS')).toBe(true);
   });
 
   it('matches a name added through setSensitiveFields across words, after answering for it once', async () => {
