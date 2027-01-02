@@ -100,6 +100,13 @@ function load({
       location.hash = to;
       windowListeners.get('hashchange')?.();
     },
+    /** What a browser does to the filter on Back: checks the option left on, fires no `change`, shows the page. */
+    restoreFilter: (access: string) => {
+      for (const option of document.querySelectorAll('[name=access]')) {
+        option.toggleAttribute('checked', option.getAttribute('value') === access);
+      }
+      windowListeners.get('pageshow')?.();
+    },
     search: (query: string) => {
       const input = document.querySelector('[data-search]') as unknown as PageElement;
       input.value = query;
@@ -140,6 +147,15 @@ describe('search', () => {
     page.search('description');
     page.fire(page.document.querySelector('[name=access][value=destructive]'), 'change');
     expect(page.shown()).toEqual(['tool-wx_drop']);
+  });
+
+  test('applies the filter a browser puts back on Back', () => {
+    const page = load();
+    page.restoreFilter('write');
+    expect(page.shown()).toEqual(['tool-wx_save']);
+
+    page.restoreFilter('all');
+    expect(page.shown()).toHaveLength(TOOLS.length);
   });
 });
 

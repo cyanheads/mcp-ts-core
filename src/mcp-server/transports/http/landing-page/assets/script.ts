@@ -82,6 +82,12 @@ const SCRIPT = `
       apply();
     });
   }
+  // On Back, a browser puts the filter back with no change event.
+  addEventListener('pageshow', () => {
+    const chosen = document.querySelector('[name=access]:checked');
+    if (chosen) access = chosen.value;
+    apply();
+  });
 
   // ---------- Links to a tool ----------
   const openTarget = () => {
