@@ -15,9 +15,9 @@ import {
   type UsageRecorder,
   type UsageWindow,
 } from '@/core/usageReporting/usageRecorder.js';
-import { LATENCY_BOUNDS_MS } from '@/core/usageReporting/usageReport.js';
 import { JsonRpcErrorCode, McpError } from '@/types-global/errors.js';
 import { CANVAS_CAPACITY_EXHAUSTED_REASON } from '@/utils/internal/error-handler/mappings.js';
+import { LATENCY_BOUNDS_MS } from '@/utils/telemetry/histogramBounds.js';
 import { argumentRejectionFor, callOf, failedCall } from './usageFixtures.js';
 
 /** An application root no stack frame resolves into, so every row's `frame` is `null`. */
@@ -167,13 +167,19 @@ describe('createUsageRecorder — failure rows', () => {
     [404.5, null],
     ['503', null],
   ])(
-    'reads data.status %j as upstreamStatus %j, leaving the category to the code',
+    'reads data.status %j as upstreamStatus %j, and leaves the category to the code',
     (status, expected) => {
       const error = new McpError(JsonRpcErrorCode.NotFound, 'x', { status });
       const row = rowsOf(windowAfter([failedCall(error, -32001)]))[0];
       expect(row).toMatchObject({ upstreamStatus: expected, category: 'client' });
     },
   );
+
+  it.each([401, 402, 403])('counts an upstream %i as an upstream failure (#995)', (status) => {
+    const error = new McpError(JsonRpcErrorCode.Forbidden, 'x', { status });
+    const row = rowsOf(windowAfter([failedCall(error, -32005)]))[0];
+    expect(row).toMatchObject({ category: 'upstream', code: -32005, upstreamStatus: status });
+  });
 
   it('reads no status off a value that is not an McpError', () => {
     const error = Object.assign(new Error('x'), { status: 503, data: { status: 503 } });

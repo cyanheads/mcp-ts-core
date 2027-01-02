@@ -4,7 +4,7 @@ description: >
   API reference for all utilities exported from `@cyanheads/mcp-ts-core/utils`. Use when looking up utility method signatures, options, peer dependencies, or usage patterns.
 metadata:
   author: cyanheads
-  version: "2.28"
+  version: "2.29"
   audience: external
   type: reference
 ---
@@ -213,7 +213,7 @@ Helper API only. For the catalog of what the framework auto-emits (span names, m
 | `getMeter` | `(name?: string) -> Meter` | Returns an OTel `Meter`. Defaults to service name + version from config. Binds when called: a meter taken before the SDK starts (module scope, `setup()`) stays the API's no-op, so call it after `createApp()` has started telemetry. |
 | `createCounter` | `(name: string, description: string, unit?: string) -> Counter` | Monotonically increasing counter. `unit` defaults to `'1'`. Creating one reads no config and looks up no meter; each `add` resolves the instrument from the current global `MeterProvider`, re-created only when that provider changed, so one created at module scope or in `setup()` exports once the SDK starts (and again after a restart). `attributes` and `context` pass through unchanged. |
 | `createUpDownCounter` | `(name: string, description: string, unit?: string) -> UpDownCounter` | Bidirectional counter (active connections, queue depth, etc.). `unit` defaults to `'1'`. Binds on each `add`, like `createCounter`. |
-| `createHistogram` | `(name: string, description: string, unit?: string) -> Histogram` | Distribution recording (latency, sizes). `unit` optional. Binds on each `record`, like `createCounter`. |
+| `createHistogram` | `(name: string, description: string, unit?: string, boundaries?: readonly number[]) -> Histogram` | Distribution recording (latency, sizes). `unit` optional. `boundaries` are the bucket upper bounds, ascending, in `unit`; pass them for anything but milliseconds under ten seconds, since the SDK's defaults (0 to 10,000) put seconds and byte counts almost whole in one bucket. Binds on each `record`, like `createCounter`. |
 | `createObservableGauge` | `(name: string, description: string, callback: () => Promise<number> \| number, unit?: string) -> ObservableGauge` | Polled gauge. `callback` is registered via `addCallback`; invoked on each SDK collection cycle. `unit` optional. Binds when called, like `getMeter()`: create it after `createApp()` has started telemetry. For other observable instrument types, use `getMeter()` directly. |
 
 ### `telemetry/trace`

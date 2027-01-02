@@ -5,7 +5,8 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { LATENCY_BOUNDS_MS, UsageReport } from '@/core/usageReporting/usageReport.js';
+import { UsageReport } from '@/core/usageReporting/usageReport.js';
+import { LATENCY_BOUNDS_MS } from '@/utils/telemetry/histogramBounds.js';
 
 /** A report every field of which is within the schema. */
 function validReport() {

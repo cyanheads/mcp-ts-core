@@ -27,6 +27,7 @@ import { readBoundedResponseText } from '@/utils/network/responseBody.js';
 import { decodeBody, withManualDecoding } from '@/utils/network/responseDecoding.js';
 import { causeChainForLog } from '@/utils/network/retry.js';
 import { retryAfterField } from '@/utils/network/retryAfter.js';
+import { REQUEST_DURATION_BOUNDS_S } from '@/utils/telemetry/histogramBounds.js';
 import { createHistogram } from '@/utils/telemetry/metrics.js';
 
 /**
@@ -59,6 +60,7 @@ function getHttpClientMetrics() {
     'http.client.request.duration',
     'Duration of outbound HTTP requests',
     's',
+    REQUEST_DURATION_BOUNDS_S,
   );
   return { clientDurationHistogram };
 }

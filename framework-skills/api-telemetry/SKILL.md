@@ -4,7 +4,7 @@ description: >
   Catalog of OpenTelemetry instrumentation built into framework `@cyanheads/mcp-ts-core` — spans, metrics, completion logs, env config, runtime caveats, custom instrumentation patterns, and cardinality rules — plus the opt-in usage reports. Use when enabling OTel export, adding custom spans or metrics in services, debugging missing telemetry, looking up attribute names, deciding what's safe to put on a metric attribute vs. a span, or configuring or receiving usage reports.
 metadata:
   author: cyanheads
-  version: "1.31"
+  version: "1.32"
   audience: external
   type: reference
 ---
@@ -144,6 +144,8 @@ Trace context propagates across boundaries via W3C `traceparent` headers. See `a
 
 All custom metrics are namespaced `mcp.*` (or `process.*` / `http.client.*` where standard semconv applies). Counters and histograms are created on first use, and the SDK exports a series only once a value has been recorded on it: a path a server never takes (a rate-limit rejection, a heartbeat failure, an LLM call) has no series, not a zero one. The observable gauges (`process.*`, `mcp.sessions.active`, and the [canvas, storage, and cache ones](#open-canvases-in-memory-storage-caches)) report from the first export cycle.
 
+Histograms in `ms` bucket at 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, and 60000; those in `bytes` at 256, 1 Ki, 4 Ki, 16 Ki, 64 Ki, 256 Ki, 1 Mi, and 4 Mi; `http.client.request.duration` at the semantic conventions' list (0.005 to 10 s) plus 30 and 60. `mcp.session.duration` and `mcp.prompt.message_count` keep OpenTelemetry's defaults (0 to 10,000); `http.server.request.duration` and the SDK's own `*.operation.duration` set bounds of their own. Before 0.13.30 the `ms`, `bytes`, and `http.client.request.duration` histograms used the defaults too, so a percentile over a range that spans the upgrade mixes two layouts.
+
 ### Tools, resources, prompts
 
 | Metric | Type | Unit | Attributes |
@@ -245,9 +247,9 @@ What a Node or Bun server holds in its own memory. A server with no canvas servi
 
 ### Error category
 
-`mcp.tool.error_category`, `mcp.prompt.error_category`, and `mcp.error.category` on `mcp.errors.classified` bucket a failure as `upstream` (an external dependency refused or timed out), `server` (a bug or this process's own infrastructure), or `client` (the request itself). The bucket comes from the JSON-RPC code the caller receives — for a thrown value that is not an `McpError`, the code the auto-classifier assigns, so `Error('Request timed out')` is `upstream` and a handler-thrown `ZodError` is `client` on every counter, and all three agree per failure. The span's and completion log's error code for such a value stays `UNHANDLED_ERROR` / `UNKNOWN_ERROR`. The one refinement: `RateLimited` (`-32003`) legitimately carries two sources, so the canvas tenant-cap refusal — which names itself with `data.reason: 'canvas_capacity_exhausted'` — files under `server`, and every other `-32003` stays `upstream`. Retry semantics and the HTTP 429 mapping are the same for both, which is why the code is shared and the stable `reason` discriminator does the separating.
+`mcp.tool.error_category`, `mcp.prompt.error_category`, and `mcp.error.category` on `mcp.errors.classified` bucket a failure as `upstream` (an external dependency failed, refused this server, or timed out), `server` (a bug or this process's own infrastructure), or `client` (the request itself). The bucket comes from the JSON-RPC code the caller receives — for a thrown value that is not an `McpError`, the code the auto-classifier assigns, so `Error('Request timed out')` is `upstream` and a handler-thrown `ZodError` is `client` on every counter, and all three agree per failure. The span's and completion log's error code for such a value stays `UNHANDLED_ERROR` / `UNKNOWN_ERROR`. Two codes are refined by `data`. `RateLimited` (`-32003`) legitimately carries two sources, so the canvas tenant-cap refusal — which names itself with `data.reason: 'canvas_capacity_exhausted'` — files under `server`, and every other `-32003` stays `upstream`. Retry semantics and the HTTP 429 mapping are the same for both, which is why the code is shared and the stable `reason` discriminator does the separating. A failure carrying an upstream's own status 401, 402, or 403 in `data.status`, where the framework's HTTP helpers put it, files as `upstream` instead of `client`: the upstream refused this server's credentials, plan, or address, which its caller cannot fix. A handler's own `forbidden()`, a missing scope, and a missing auth context carry no status and stay `client`, as do an upstream 400, 404, and 422, and a refusal the server gives another code keeps that code's category: `ConfigurationError` stays `server`, and `NotFound` stays `client`.
 
-A dashboard reading `error_category` alone therefore no longer needs to special-case one server's capacity limit as an upstream outage, and one grouping `mcp.errors.classified` by origin reads `mcp.error.category` rather than decoding the code with its own copy of the table — the code cannot see `data.reason`. `reason` itself is not on the metric — it is unbounded across a fleet, so it lives on the span and in the log.
+A dashboard reading `error_category` alone therefore no longer needs to special-case one server's capacity limit as an upstream outage, and one grouping `mcp.errors.classified` by origin reads `mcp.error.category` rather than decoding the code with its own copy of the table — the code cannot see `data.reason`. `reason` itself is not on the metric — it is unbounded across a fleet, so it lives in the log.
 
 ### Declared error severity
 

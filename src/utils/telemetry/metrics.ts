@@ -11,6 +11,7 @@ import {
   type Histogram,
   type Meter,
   type MeterProvider,
+  type MetricOptions,
   metrics,
   type ObservableGauge,
   type UpDownCounter,
@@ -141,6 +142,9 @@ export function createUpDownCounter(name: string, description: string, unit = '1
  * @param name - Metric name (should use dot notation)
  * @param description - Human-readable description
  * @param unit - Optional unit (e.g., 'ms', 'bytes', 's')
+ * @param boundaries - Optional bucket upper bounds, ascending, in `unit`. Without
+ *   them the SDK's defaults (0 to 10,000) apply, which suit millisecond values
+ *   under ten seconds only. A `View` configured on the SDK overrides them.
  * @returns Histogram instance
  *
  * @example
@@ -159,8 +163,17 @@ export function createUpDownCounter(name: string, description: string, unit = '1
  * });
  * ```
  */
-export function createHistogram(name: string, description: string, unit?: string): Histogram {
-  const options = unit ? { description, unit } : { description };
+export function createHistogram(
+  name: string,
+  description: string,
+  unit?: string,
+  boundaries?: readonly number[],
+): Histogram {
+  const options: MetricOptions = {
+    description,
+    ...(unit && { unit }),
+    ...(boundaries && { advice: { explicitBucketBoundaries: [...boundaries] } }),
+  };
   const histogram = bindToGlobalProvider((meter) => meter.createHistogram(name, options));
   return { record: (...args) => histogram().record(...args) };
 }

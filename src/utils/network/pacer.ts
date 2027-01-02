@@ -19,6 +19,7 @@ import {
 import { isInstance, readErrorData, readField } from '@/utils/internal/error-handler/helpers.js';
 import { parseRetryAfterMs } from '@/utils/network/retryAfter.js';
 import { ATTR_MCP_PACER_NAME } from '@/utils/telemetry/attributes.js';
+import { LATENCY_BOUNDS_MS } from '@/utils/telemetry/histogramBounds.js';
 import { createCounter, createHistogram, createUpDownCounter } from '@/utils/telemetry/metrics.js';
 
 /**
@@ -199,7 +200,12 @@ function getPacerMetrics() {
       'Requests shed before dispatch: the wait queue was full, or no slot fit the wait budget',
       '{requests}',
     ),
-    wait: createHistogram('mcp.pacer.wait', 'Time a request spent waiting for a pacer slot', 'ms'),
+    wait: createHistogram(
+      'mcp.pacer.wait',
+      'Time a request spent waiting for a pacer slot',
+      'ms',
+      LATENCY_BOUNDS_MS,
+    ),
   };
   return instruments;
 }

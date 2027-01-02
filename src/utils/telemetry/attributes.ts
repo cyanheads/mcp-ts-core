@@ -360,7 +360,7 @@ export const ATTR_MCP_ERROR_CATEGORY = 'mcp.error.category';
  * `warning`. Set when a definition's `errors[]` entry declares one, and as
  * `notice` on the framework's `invalid_arguments` and
  * `client_capability_missing` refusals when none does; absent on every other
- * failure. The `reason` itself is unbounded across a fleet and stays on the
- * span and in the log.
+ * failure. The `reason` itself is unbounded across a fleet and stays in the
+ * log.
  */
 export const ATTR_MCP_ERROR_SEVERITY = 'mcp.error.severity';

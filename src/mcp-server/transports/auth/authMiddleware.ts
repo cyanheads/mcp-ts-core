@@ -29,6 +29,7 @@ import {
   ATTR_MCP_CLIENT_ID,
   ATTR_MCP_TENANT_ID,
 } from '@/utils/telemetry/attributes.js';
+import { LATENCY_BOUNDS_MS } from '@/utils/telemetry/histogramBounds.js';
 import { createCounter, createHistogram } from '@/utils/telemetry/metrics.js';
 
 let authAttemptCounter: ReturnType<typeof createCounter> | undefined;
@@ -44,6 +45,7 @@ function getAuthMetrics() {
     'mcp.auth.duration',
     'Authentication verification duration',
     'ms',
+    LATENCY_BOUNDS_MS,
   );
   return { authAttemptCounter, authDuration };
 }

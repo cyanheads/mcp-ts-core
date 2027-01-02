@@ -326,6 +326,9 @@ const SERVER_CODES: ReadonlySet<JsonRpcErrorCode> = new Set([
   JsonRpcErrorCode.SerializationError,
 ]);
 
+/** Statuses an upstream refuses the server itself with: its credentials, its plan, or its address. */
+const UPSTREAM_REFUSAL_STATUSES: ReadonlySet<unknown> = new Set([401, 402, 403]);
+
 /**
  * `data.reason` on the canvas tenant-cap refusal thrown by
  * `CanvasRegistry.enforceTenantCap`. Declared here because this module is what
@@ -336,16 +339,24 @@ export const CANVAS_CAPACITY_EXHAUSTED_REASON = 'canvas_capacity_exhausted';
 /**
  * Maps a classified JSON-RPC error code to a broad error category.
  *
- * - `upstream` — external API failures: service unavailable, rate-limited, timeout.
+ * - `upstream` — external API failures: service unavailable, rate-limited, timeout,
+ *   and an upstream that refused the server's own request (401, 402, 403).
  * - `server` — internal bugs or infrastructure issues.
  * - `client` — bad input, auth failures, not-found: problems with the request itself.
  *
- * `data` refines the one code that legitimately carries two sources: `-32003`
- * is upstream throttling everywhere except the canvas tenant cap, which is a
- * decision this process made about its own resources (#275). Retry semantics
- * and the HTTP 429 mapping are right for both, so the code stays put and the
- * stable `data.reason` discriminator separates the buckets. Called with the
- * code alone, resolution is exactly what it was.
+ * `data` refines the codes that legitimately carry two sources. Called with the
+ * code alone, resolution is the code's own.
+ *
+ * - `-32003` is upstream throttling everywhere except the canvas tenant cap,
+ *   which is a decision this process made about its own resources (#275). Retry
+ *   semantics and the HTTP 429 mapping are right for both, so the code stays put
+ *   and the stable `data.reason` discriminator separates the buckets.
+ * - `Unauthorized` and `Forbidden` are the caller's own unless `data.status` is
+ *   401, 402, or 403: then an upstream refused this server, which its caller
+ *   cannot fix (#995). The framework's HTTP helpers set that field from the
+ *   response; a handler's own `forbidden()`, a missing scope, and a missing auth
+ *   context have none. A refusal the server gives another code keeps that code's
+ *   category, since the server knows what it meant.
  */
 export function getErrorCategory(
   code: JsonRpcErrorCode,
@@ -358,5 +369,6 @@ export function getErrorCategory(
   }
   if (UPSTREAM_CODES.has(code)) return 'upstream';
   if (SERVER_CODES.has(code)) return 'server';
-  return 'client';
+  const refused = code === JsonRpcErrorCode.Unauthorized || code === JsonRpcErrorCode.Forbidden;
+  return refused && UPSTREAM_REFUSAL_STATUSES.has(data?.status) ? 'upstream' : 'client';
 }

@@ -19,7 +19,6 @@ import {
   ERROR_CONSTRUCTOR_PATTERN,
   type FailureRowPayload,
   ISSUE_CODE_PATTERN,
-  LATENCY_BOUNDS_MS,
   MAX_ERROR_CONSTRUCTOR_LENGTH,
   type ToolCountersPayload,
 } from '@/core/usageReporting/usageReport.js';
@@ -28,6 +27,7 @@ import { INVALID_ARGUMENTS_REASON } from '@/mcp-server/tools/utils/arguments/rej
 import { JsonRpcErrorCode } from '@/types-global/errors.js';
 import { readErrorData, readField } from '@/utils/internal/error-handler/helpers.js';
 import { getErrorCategory } from '@/utils/internal/error-handler/mappings.js';
+import { LATENCY_BOUNDS_MS } from '@/utils/telemetry/histogramBounds.js';
 
 /** What the recorder reads off a tool's definition. */
 interface ToolDeclarations {

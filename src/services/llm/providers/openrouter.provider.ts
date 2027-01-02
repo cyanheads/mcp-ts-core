@@ -41,6 +41,7 @@ import {
   ATTR_GEN_AI_USAGE_OUTPUT_TOKENS,
   ATTR_GEN_AI_USAGE_TOTAL_TOKENS,
 } from '@/utils/telemetry/attributes.js';
+import { LATENCY_BOUNDS_MS } from '@/utils/telemetry/histogramBounds.js';
 import { createCounter, createHistogram } from '@/utils/telemetry/metrics.js';
 import { withSpan } from '@/utils/telemetry/trace.js';
 
@@ -73,7 +74,12 @@ let llmTokenCounter: ReturnType<typeof createCounter> | undefined;
 
 function getLlmMetrics() {
   llmRequestCounter ??= createCounter('mcp.llm.requests', 'Total LLM API requests', '{requests}');
-  llmRequestDuration ??= createHistogram('mcp.llm.duration', 'LLM API request duration', 'ms');
+  llmRequestDuration ??= createHistogram(
+    'mcp.llm.duration',
+    'LLM API request duration',
+    'ms',
+    LATENCY_BOUNDS_MS,
+  );
   llmRequestErrors ??= createCounter('mcp.llm.errors', 'Total LLM API errors', '{errors}');
   llmTokenCounter ??= createCounter('mcp.llm.tokens', 'Total LLM tokens consumed', '{tokens}');
   return { llmRequestCounter, llmRequestDuration, llmRequestErrors, llmTokenCounter };

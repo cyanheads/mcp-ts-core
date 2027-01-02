@@ -64,6 +64,40 @@ describe('Error Handler Mappings', () => {
     });
   });
 
+  describe('getErrorCategory for an upstream that refused the server (#995)', () => {
+    it.each([
+      [401, JsonRpcErrorCode.Unauthorized],
+      [402, JsonRpcErrorCode.Forbidden],
+      [403, JsonRpcErrorCode.Forbidden],
+    ])('files an upstream %i under %i as upstream', (status, code) => {
+      expect(getErrorCategory(code, { status })).toBe('upstream');
+    });
+
+    it.each([
+      ['a refusal with no data', JsonRpcErrorCode.Forbidden, undefined],
+      ['a missing scope', JsonRpcErrorCode.Forbidden, { requiredScopes: ['tool:x:read'] }],
+      ['a missing auth context', JsonRpcErrorCode.Unauthorized, {}],
+      ['an upstream 400', JsonRpcErrorCode.InvalidParams, { status: 400 }],
+      ['an upstream 404', JsonRpcErrorCode.NotFound, { status: 404 }],
+      ['an upstream 422', JsonRpcErrorCode.ValidationError, { status: 422 }],
+      ['a status that is not a number', JsonRpcErrorCode.Forbidden, { status: '403' }],
+    ])('leaves %s as client', (_label, code, data) => {
+      expect(getErrorCategory(code, data)).toBe('client');
+    });
+
+    // An object store without list rights answers 403 for a key that doesn't exist.
+    it.each([
+      ['its own configuration fault', JsonRpcErrorCode.ConfigurationError, 401, 'server'],
+      ['a record that is not there', JsonRpcErrorCode.NotFound, 403, 'client'],
+      ['a bad argument', JsonRpcErrorCode.InvalidParams, 403, 'client'],
+    ])(
+      'leaves a refusal the server gave the code for %s with that code',
+      (_l, code, status, want) => {
+        expect(getErrorCategory(code, { status })).toBe(want);
+      },
+    );
+  });
+
   // ─── getCompiledPattern ──────────────────────────────────────────────────────
 
   describe('getCompiledPattern', () => {

@@ -1,21 +1,13 @@
 /**
  * @fileoverview The wire format of an opt-in usage report (schema version 1):
- * the strict Zod schema every report is parsed against before it is sent, and
- * the latency bucket bounds its counters use. A report that fails the parse is
- * dropped without a request, so a field the schema does not name can never
- * leave the process.
+ * the strict Zod schema every report is parsed against before it is sent. A
+ * report that fails the parse is dropped without a request, so a field the
+ * schema does not name can never leave the process.
  * @module src/core/usageReporting/usageReport
  */
 
 import { z } from 'zod';
-
-/**
- * Latency bucket upper bounds (ms, inclusive). Bucket i counts durations in
- * (B[i-1], B[i]]: bucket 0 is <= 10, bucket 12 is > 60000.
- */
-export const LATENCY_BOUNDS_MS = [
-  10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000,
-] as const;
+import { LATENCY_BOUNDS_MS } from '@/utils/telemetry/histogramBounds.js';
 
 /** `errorConstructor`: an identifier of at most 128 characters. */
 export const ERROR_CONSTRUCTOR_PATTERN = /^[A-Za-z_$][\w$]*$/;

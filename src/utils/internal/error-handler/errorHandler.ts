@@ -423,7 +423,7 @@ export class ErrorHandler {
      * missing-scope refusal (#585), and a resource read's `params` rejection or
      * not-found shape. The `reason` behind any of them never
      * becomes a metric attribute —
-     * unbounded across a fleet, so it belongs on the span and in the log.
+     * unbounded across a fleet, so it stays in the log.
      */
     getErrorMetrics().errorClassifiedCounter.add(1, {
       [ATTR_MCP_ERROR_CLASSIFIED_CODE]: String(loggedErrorCode),

@@ -33,6 +33,7 @@ import {
   ATTR_MCP_STORAGE_OPERATION,
   ATTR_MCP_STORAGE_SUCCESS,
 } from '@/utils/telemetry/attributes.js';
+import { LATENCY_BOUNDS_MS } from '@/utils/telemetry/histogramBounds.js';
 import { createCounter, createHistogram } from '@/utils/telemetry/metrics.js';
 import { withSpan } from '@/utils/telemetry/trace.js';
 
@@ -74,7 +75,12 @@ let storageOpErrors: ReturnType<typeof createCounter> | undefined;
 
 function getStorageMetrics() {
   storageOpCounter ??= createCounter('mcp.storage.operations', 'Total storage operations', '{ops}');
-  storageOpDuration ??= createHistogram('mcp.storage.duration', 'Storage operation duration', 'ms');
+  storageOpDuration ??= createHistogram(
+    'mcp.storage.duration',
+    'Storage operation duration',
+    'ms',
+    LATENCY_BOUNDS_MS,
+  );
   storageOpErrors ??= createCounter(
     'mcp.storage.errors',
     'Total storage operation errors',

@@ -13,6 +13,7 @@ import {
   ATTR_MCP_SPEECH_PROVIDER,
   ATTR_MCP_SPEECH_SUCCESS,
 } from '@/utils/telemetry/attributes.js';
+import { LATENCY_BOUNDS_MS } from '@/utils/telemetry/histogramBounds.js';
 import { createCounter, createHistogram } from '@/utils/telemetry/metrics.js';
 
 let speechOpCounter: ReturnType<typeof createCounter> | undefined;
@@ -21,7 +22,12 @@ let speechOpErrors: ReturnType<typeof createCounter> | undefined;
 
 export function getSpeechMetrics() {
   speechOpCounter ??= createCounter('mcp.speech.operations', 'Total speech operations', '{ops}');
-  speechOpDuration ??= createHistogram('mcp.speech.duration', 'Speech operation duration', 'ms');
+  speechOpDuration ??= createHistogram(
+    'mcp.speech.duration',
+    'Speech operation duration',
+    'ms',
+    LATENCY_BOUNDS_MS,
+  );
   speechOpErrors ??= createCounter(
     'mcp.speech.errors',
     'Total speech operation errors',
