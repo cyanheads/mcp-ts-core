@@ -366,6 +366,27 @@ console.log('PACKAGE_RUNTIME_OK=' + JSON.stringify(loaded));
 `;
 }
 
+/** A CommonJS consumer: `require()` refuses an entry point whose graph holds a top-level `await`. */
+function runtimeRequireSource(pkg: PackageJson, subpaths: PublicRuntimeSubpath[]): string {
+  const contracts = Object.fromEntries(
+    subpaths.map((subpath) => [publicSpecifier(pkg, subpath), PUBLIC_RUNTIME_EXPORTS[subpath]]),
+  );
+  return `
+const failures = [];
+for (const [specifier, expected] of Object.entries(${JSON.stringify(contracts)})) {
+  try {
+    const module = require(specifier);
+    const missing = expected.filter((name) => !(name in module));
+    if (missing.length > 0) failures.push(specifier + ' is missing ' + missing.join(', '));
+  } catch (error) {
+    failures.push(specifier + ': ' + (error.code ? error.code + ' ' : '') + error.message);
+  }
+}
+if (failures.length > 0) throw new Error('require() failed for:\\n' + failures.join('\\n'));
+console.log('PACKAGE_REQUIRE_OK');
+`;
+}
+
 function nodeTypeConsumerSource(pkg: PackageJson): string {
   const nodeSubpaths = runtimeSubpaths(pkg).filter(
     (specifier) => specifier !== `${pkg.name}/worker`,
@@ -536,6 +557,10 @@ async function verifyRuntimeImports(
   );
   const source = runtimeImportSource(pkg, directSubpaths);
   await writeFile(join(consumerDir, 'runtime-imports.mjs'), source);
+  await writeFile(
+    join(consumerDir, 'runtime-requires.cjs'),
+    runtimeRequireSource(pkg, directSubpaths),
+  );
 
   await writeFile(
     join(consumerDir, 'runtime-vitest.test.mjs'),
@@ -567,6 +592,12 @@ test('loads the published testing/vitest subpath in its required host context', 
     assertSuccess(result, `${runtime} package subpath imports`);
     if (!result.stdout.includes('PACKAGE_RUNTIME_OK=')) {
       throw new Error(`${runtime} package subpath imports produced no verification marker.`);
+    }
+
+    const required = await run(executable, ['runtime-requires.cjs'], consumerDir);
+    assertSuccess(required, `${runtime} package subpath require()`);
+    if (!required.stdout.includes('PACKAGE_REQUIRE_OK')) {
+      throw new Error(`${runtime} package subpath require() produced no verification marker.`);
     }
 
     const vitestResult = await run(

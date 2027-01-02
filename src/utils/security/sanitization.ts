@@ -8,7 +8,8 @@
  * a `McpError` with `JsonRpcErrorCode.ConfigurationError` when it is not installed; URL and
  * number validation are built in.
  *
- * Path sanitization (`sanitizePath`) is synchronous but only available in Node.js environments.
+ * Path sanitization (`sanitizePath`) is synchronous and needs `node:path`: Node.js, Bun, or a
+ * Worker with `nodejs_compat`.
  *
  * @module src/utils/security/sanitization
  */
@@ -99,16 +100,12 @@ const PATH_REJECTION_HINTS: Record<PathRejectionReason, string> = {
   absolute_path_disallowed: 'Provide a relative path instead of an absolute one.',
 };
 
-// Dynamically import 'path' only in Node.js environments.
-// Top-level await ensures the module is loaded before any sanitizePath call.
-let pathModule: typeof import('node:path') | undefined;
-if (runtimeCaps.isNode) {
-  try {
-    pathModule = (await import('node:path')).default;
-  } catch {
-    // May fail in some bundlers; sanitizePath guards against undefined pathModule.
-  }
-}
+/**
+ * `node:path`, where the runtime has it. Read synchronously: a top-level
+ * `await` here would stop `require()`, and any tool that compiles ES modules to
+ * CommonJS, from loading every entry point that reaches this module (#1002).
+ */
+const pathModule = runtimeCaps.isNode ? process.getBuiltinModule('node:path') : undefined;
 
 /**
  * Options controlling how `sanitizePath` processes and validates file paths.
