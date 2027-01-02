@@ -284,6 +284,25 @@ export function sqliteMirrorStore(spec: SqliteMirrorStoreSpec): MirrorStore {
   };
 
   const store: MirrorStore = {
+    async truncateWal(): Promise<boolean> {
+      const { handle } = await open();
+      const { timeout } = handle.prepare('PRAGMA busy_timeout').get() as { timeout: number };
+      /**
+       * TRUNCATE waits on other connections through the busy handler, and the
+       * driver is synchronous: one open read elsewhere would hold this
+       * process's event loop for the whole `busy_timeout`.
+       */
+      handle.exec('PRAGMA busy_timeout = 0');
+      try {
+        const [checkpoint] = handle
+          .prepare<{ busy: number }>('PRAGMA wal_checkpoint(TRUNCATE)')
+          .all();
+        return checkpoint?.busy === 0;
+      } finally {
+        handle.exec(`PRAGMA busy_timeout = ${timeout}`);
+      }
+    },
+
     async applyBatch(records: MirrorRow[], tombstones: string[]): Promise<void> {
       if (records.length === 0 && tombstones.length === 0) return;
       const { handle } = await open();
