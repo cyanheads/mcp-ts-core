@@ -110,7 +110,8 @@ export interface LandingConfig {
    * drops the tab's one-click install link, which would install the derived
    * shape; unset tabs fall back to the derived default. Use to express client
    * shapes the derivation doesn't produce (custom `env` merging, Docker /
-   * in-process launchers, alternate commands).
+   * in-process launchers, alternate commands). Shown to unauthenticated
+   * callers too, so keep private values out.
    *
    * @example
    * ```ts
@@ -132,9 +133,11 @@ export interface LandingConfig {
   enabled?: boolean;
   /**
    * Example env vars to surface in the `stdio` connect snippet, the one tab
-   * whose client starts the server process. Values are placeholders shown to
-   * the user; never put real secrets here — the config renders verbatim in the
-   * page HTML, for unauthenticated callers too. Max 12 entries.
+   * whose client starts the server process. Left out on a server with no npm
+   * link, where that tab bridges to this instance instead. Values are
+   * placeholders shown to the user; never put real secrets here — the config
+   * renders verbatim in the page HTML, for unauthenticated callers too. Max 12
+   * entries.
    *
    * @example
    * ```ts

@@ -20,8 +20,8 @@ import { renderLandingPage } from './render.js';
 /**
  * Content-Security-Policy for the landing page. The page is fully
  * self-contained: one inline `<style>` block, one inline `<script>`, and a
- * JSON-LD structured data block. Images (logo, favicon) are always a data URI
- * or an `https://` URL. Nothing else is fetched, framed, or
+ * JSON-LD structured data block. Images (logo, favicon) are a data URI, a
+ * same-origin path, or an `https://` URL. Nothing else is fetched, framed, or
  * submitted — the policy reflects that reality.
  */
 const CONTENT_SECURITY_POLICY = [
