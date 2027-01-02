@@ -392,7 +392,7 @@ Rows are returned via DuckDB's `getRowObjectsJson()` for JSON-safe serialization
 | `UNION` | `{ tag, value }` |
 | `NULL` | `null` |
 
-The coarse `type` tag `describe()` reports does not predict this form: a `BIGINT` column's values are strings, and a `UINTEGER` column, tagged `BIGINT`, returns numbers. Read a column's `engineType` against this table. Note also that DuckDB 2's `BIGNUM` (`VARINT`) is exact for comparisons, ordering, `+`, `-`, and `SUM`, but silently coerces to `DOUBLE` on `*`, `/`, `//`, and `%` (losing precision past 2^53); steer callers needing exact multiplication, division, or modulo on up to 38-digit integers to `TRY_CAST(... AS HUGEINT)`.
+The coarse `type` tag `describe()` reports does not predict this form: a `BIGINT` column's values are strings, and a `UINTEGER` column, tagged `BIGINT`, returns numbers. Read a column's `engineType` against this table. Note also that DuckDB 2's `BIGNUM` (`VARINT`) is exact for comparisons, ordering, `+`, `-`, and `SUM`, but silently coerces to `DOUBLE` on `*`, `/`, `//`, and `%` (losing precision past 2^53); steer callers needing an exact `*`, `//`, or `%` on up to 38-digit integers to `TRY_CAST(... AS HUGEINT)`, where only `/` still returns a `DOUBLE`.
 
 If your tool surfaces row data via `structuredContent`, the JSON-safe shape flows through unchanged.
 
