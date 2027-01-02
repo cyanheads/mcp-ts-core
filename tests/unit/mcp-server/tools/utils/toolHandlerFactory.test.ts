@@ -1047,13 +1047,15 @@ describe('createToolHandler', () => {
       it('names the arguments themselves when the root is not an object', async () => {
         const result = await reject(point, 'lat=1' as unknown as Record<string, unknown>);
 
-        expect(hint(result)).toBe('Send the arguments as an object, not a string.');
+        expect(hint(result)).toBe(
+          'Send the arguments as an object, not a string. This tool accepts: lat, lon.',
+        );
       });
 
       it('asks for the arguments when the call carries none', async () => {
         const result = await reject(point, undefined as unknown as Record<string, unknown>);
 
-        expect(hint(result)).toBe('Send the arguments as an object.');
+        expect(hint(result)).toBe('Send the arguments as an object. This tool accepts: lat, lon.');
       });
 
       it('asks for every missing field in one sentence', async () => {
@@ -2073,6 +2075,251 @@ describe('createToolHandler', () => {
           'Unknown key opts.b. opts accepts: a. Unknown key salt. This tool accepts: query, ' +
             'opts, items, labels, oneOrMany, filter, tree, empty, pair.',
         );
+      });
+    });
+
+    // ---------------------------------------------------------------------
+    // #985 — a value of another type where an object belongs
+    // ---------------------------------------------------------------------
+
+    describe('the fields of an object sent as another type (#985)', () => {
+      const Place = z.object({
+        city: z.string().optional().describe('City.'),
+        country: z.string().describe('Country.'),
+        radiusKm: z.number().default(50).describe('Radius.'),
+        near: z.string().nullish().describe('Near.'),
+        // Zod's parser flags a preprocess optional, yet leaving the field out fails.
+        zip: z.preprocess((value) => value, z.string()).describe('ZIP.'),
+      });
+
+      const nearby = tool('objects_by_type', {
+        description: 'Takes objects at several depths.',
+        input: z.object({
+          location: Place.optional().describe('Location.'),
+          records: z
+            .array(z.object({ id: z.string().describe('ID.') }))
+            .optional()
+            .describe('Records.'),
+          labels: z.record(z.string(), z.string()).optional().describe('Labels.'),
+          open: z.object({}).loose().optional().describe('Any keys.'),
+          count: z.int().optional().describe('Count.'),
+          pair: z
+            .intersection(
+              z.object({ a: z.string().describe('A.') }),
+              z.object({ b: z.string().describe('B.') }),
+            )
+            .optional()
+            .describe('Two objects at once.'),
+        }),
+        output: ok,
+        handler: pass,
+      });
+
+      const PLACE =
+        'location accepts: country, zip, city (optional), radiusKm (optional), near (optional).';
+
+      it('names the fields, required ones first and the rest marked optional', async () => {
+        const result = await reject(nearby, { location: 'Chicago, IL' });
+
+        expect(detail(result, 'objects_by_type')).toBe(
+          'location: Invalid input: expected object, received string',
+        );
+        expect(hint(result)).toBe(`Send location as an object, not a string. ${PLACE}`);
+      });
+
+      it.each([
+        ['an array', ['Chicago'], 'an array'],
+        ['a number', 7, 'a number'],
+      ])('names them for %s too', async (_label, location, arrived) => {
+        const result = await reject(nearby, { location });
+
+        expect(hint(result)).toBe(`Send location as an object, not ${arrived}. ${PLACE}`);
+      });
+
+      it('names a list element’s own fields', async () => {
+        const result = await reject(nearby, { records: ['abc'] });
+
+        expect(hint(result)).toBe(
+          'Send records.0 as an object, not a string. records.0 accepts: id.',
+        );
+      });
+
+      it.each([
+        ['a record', { labels: 'x' }, 'Send labels as a record, not a string.'],
+        [
+          'an object that declares no fields',
+          { open: 'x' },
+          'Send open as an object, not a string.',
+        ],
+        ['another expected type', { count: 'x' }, 'Send count as a number, not a string.'],
+      ])('keeps the sentence alone for %s', async (_label, args, expected) => {
+        const result = await reject(nearby, args);
+
+        expect(hint(result)).toBe(expected);
+      });
+
+      it('names no fields where the path lands on no single object', async () => {
+        const result = await reject(nearby, { pair: 'x' });
+
+        expect(hint(result)).toBe('Send pair as an object, not a string.');
+      });
+
+      it.each([
+        ['.nullable()', z.preprocess((value) => value, z.string()).nullable()],
+        ['.readonly()', z.preprocess((value) => value, z.string()).readonly()],
+        ['.transform()', z.preprocess((value) => value, z.string()).transform((value) => value)],
+        ['z.lazy()', z.lazy(() => z.preprocess((value) => value, z.string()))],
+      ])(
+        'marks no field a call is refused without: a preprocess behind %s',
+        async (_label, when) => {
+          const scheduled = tool('objects_scheduled', {
+            description: 'Takes an object.',
+            input: z.object({
+              slot: z
+                .object({
+                  when: when.describe('When.'),
+                  note: z.string().catch('').nullable().describe('Note.'),
+                })
+                .describe('Slot.'),
+            }),
+            output: ok,
+            handler: pass,
+          });
+
+          expect(hint(await reject(scheduled, { slot: 'x' }))).toBe(
+            'Send slot as an object, not a string. slot accepts: when, note (optional).',
+          );
+          expect(hint(await reject(scheduled, { slot: {} }))).toBe('Provide slot.when.');
+        },
+      );
+
+      it('cuts the sentence at its first 1,024 characters', async () => {
+        const wide = tool('objects_wide', {
+          description: 'Takes an object with many fields.',
+          input: z.object({
+            wide: z
+              .object(
+                Object.fromEntries(
+                  Array.from({ length: 200 }, (_, i) => [
+                    `field_number_${i}`,
+                    z.string().describe('Field.'),
+                  ]),
+                ),
+              )
+              .describe('Wide.'),
+          }),
+          output: ok,
+          handler: pass,
+        });
+
+        const result = await reject(wide, { wide: 'x' });
+
+        expect(hint(result)).toHaveLength(1_025);
+        expect(hint(result)).toMatch(
+          /^Send wide as an object, not a string\. wide accepts: field_number_0, .*…$/,
+        );
+      });
+    });
+
+    // ---------------------------------------------------------------------
+    // #993 — an unknown key inside an enum-keyed record
+    // ---------------------------------------------------------------------
+
+    describe('the keys of a record that takes a closed set (#993)', () => {
+      const Key = z.enum(['year', 'type-name']);
+      const keyed = tool('closed_records', {
+        description: 'Takes records keyed by closed and open sets.',
+        input: z.object({
+          partial: z.partialRecord(Key, z.number()).optional().describe('Some keys.'),
+          full: z.record(Key, z.number()).optional().describe('Every key.'),
+          literals: z
+            .partialRecord(z.union([z.literal('a'), z.literal(['b', 2])]), z.number())
+            .optional()
+            .describe('Literal keys.'),
+          rows: z.array(z.partialRecord(Key, z.number())).optional().describe('Rows.'),
+          loose: z.looseRecord(Key, z.number()).optional().describe('Open to other keys.'),
+          pattern: z
+            .record(z.string().regex(/^[a-z]+$/), z.number())
+            .optional()
+            .describe('Keys by pattern.'),
+          either: z
+            .union([z.string(), z.partialRecord(Key, z.number())])
+            .optional()
+            .describe('Text or a record.'),
+        }),
+        output: ok,
+        handler: pass,
+      });
+
+      it.each([
+        [
+          'a partial record',
+          { partial: { type: 1 } },
+          'Unknown key partial.type. partial accepts: year, type-name.',
+        ],
+        [
+          'an exhaustive record',
+          { full: { year: 1, 'type-name': 2, type: 1 } },
+          'Unknown key full.type. full accepts: year, type-name.',
+        ],
+        [
+          'a union of literals, a number among them',
+          { literals: { c: 1, d: 1 } },
+          'Unknown keys literals.c, literals.d. literals accepts: a, b, 2.',
+        ],
+        [
+          'a record inside a list',
+          { rows: [{ year: 1 }, { type: 1 }] },
+          'Unknown key rows.1.type. rows.1 accepts: year, type-name.',
+        ],
+        [
+          'the one record option of a union',
+          { either: { type: 1 } },
+          'Unknown key either.type. either accepts: year, type-name.',
+        ],
+      ])('names them for %s', async (_label, args, expected) => {
+        const result = await reject(keyed, args);
+
+        expect(hint(result)).toBe(expected);
+      });
+
+      it('leaves the message and the issues as Zod raised them', async () => {
+        const result = await reject(keyed, { partial: { type: 1 } });
+
+        expect(detail(result, 'closed_records')).toBe('partial: Unrecognized key: "type"');
+        expect(envelope(result).data?.issues).toMatchObject([
+          { code: 'unrecognized_keys', keys: ['type'], path: ['partial'] },
+        ]);
+      });
+
+      it('names no set for a record keyed by a pattern', async () => {
+        const result = await reject(keyed, { pattern: { UP: 1 } });
+
+        expect(hint(result)).not.toContain('accepts:');
+      });
+
+      it('names no set for a closed key schema a rule narrows', async () => {
+        const narrowed = tool('narrowed_records', {
+          description: 'Takes a record.',
+          input: z.object({
+            sums: z
+              .partialRecord(
+                Key.refine((key) => key !== 'year'),
+                z.number(),
+              )
+              .describe('Sums.'),
+          }),
+          output: ok,
+          handler: pass,
+        });
+
+        expect(hint(await reject(narrowed, { sums: { year: 1 } }))).toBe('Unknown key sums.year.');
+      });
+
+      it('takes any key in a loose record', async () => {
+        const result = await reject(keyed, { loose: { year: 1, type: 'x', 'type-name': 2 } });
+
+        expect(result).not.toHaveProperty('isError', true);
       });
     });
 

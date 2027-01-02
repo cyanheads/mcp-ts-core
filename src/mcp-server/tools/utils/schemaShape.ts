@@ -33,6 +33,8 @@ export interface ZodDef {
   entries?: Record<string, unknown>;
   innerType?: unknown;
   items?: unknown[];
+  keyType?: unknown;
+  mode?: unknown;
   options?: unknown[];
   shape?: Record<string, unknown>;
   type?: string;
@@ -198,6 +200,76 @@ export function objectSchemaAt(
   return walkTo(schema, path, 0, value, transforms, (node) =>
     isZodObjectSchema(node) ? node : undefined,
   );
+}
+
+/**
+ * The keys the record at an argument path takes, in declared order, when its
+ * key schema is a closed set: an enum, literals, or a union of them (#993).
+ * Read from the set Zod itself checks a record's keys against, so a path ends
+ * here exactly where an unknown key can be reported. Descends as
+ * {@link objectSchemaAt} does. `undefined` for a record keyed by an open
+ * string or a pattern, and for a `z.looseRecord()`, which takes any key.
+ */
+export function recordKeysAt(
+  schema: unknown,
+  path: readonly PropertyKey[],
+  value: unknown,
+  transforms: TransformCache = new Map(),
+): readonly string[] | undefined {
+  return walkTo(schema, path, 0, value, transforms, closedRecordKeys);
+}
+
+/**
+ * A record's closed key set ({@link recordKeysAt}), a numeric key as the string
+ * an object holds it under. `undefined` when a rule on the key schema may
+ * refuse some of the set.
+ */
+function closedRecordKeys(node: unknown): readonly string[] | undefined {
+  const def = zodDef(node);
+  if (def?.type !== 'record' || def.mode === 'loose') return undefined;
+  if (zodDef(def.keyType)?.checks?.length) return undefined;
+  const keys = (def.keyType as { _zod?: { values?: ReadonlySet<unknown> } } | undefined)?._zod
+    ?.values;
+  return (
+    keys &&
+    [...keys].filter((key) => typeof key === 'string' || typeof key === 'number').map(String)
+  );
+}
+
+/**
+ * Whether an object's caller may leave `field` out, as `tools/list` advertises
+ * it. Zod marks a `z.preprocess()` or `.catch()` field optional for its parser
+ * alone, so the schema behind either one answers instead: the rule Zod's own
+ * JSON Schema follows for `required`.
+ */
+export function isOptionalField(field: unknown): boolean {
+  const def = zodDef(field) as WalkedDef | undefined;
+  if (def?.type === 'pipe' && zodDef(def.in)?.type === 'transform') return isOptionalField(def.out);
+  if (def?.type === 'catch') return isOptionalField(def.innerType);
+  return (field as { _zod?: { optin?: unknown } })._zod?.optin !== undefined;
+}
+
+/**
+ * Whether a parse gets past `field` left out, which {@link isOptionalField}
+ * does not say of a `z.preprocess()` behind a wrapper: `.nullable()` and the
+ * rest pass on the mark Zod gives it for its parser alone, and `tools/list`
+ * advertises the field as optional whatever the schema it feeds takes.
+ */
+export function takesAbsence(field: unknown): boolean {
+  const def = zodDef(field) as WalkedDef | undefined;
+  switch (def?.type) {
+    case 'pipe':
+      return takesAbsence(zodDef(def.in)?.type === 'transform' ? def.out : def.in);
+    case 'lazy':
+      return takesAbsence(lazyInner(field));
+    case 'nullable':
+    case 'readonly':
+      return takesAbsence(def.innerType);
+    case 'union':
+      return (def.options ?? []).some(takesAbsence);
+    default:
+      return (field as { _zod?: { optin?: unknown } })._zod?.optin !== undefined;
+  }
 }
 
 /**

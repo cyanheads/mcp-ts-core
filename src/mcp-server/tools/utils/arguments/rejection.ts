@@ -18,9 +18,12 @@ import {
 import { capForObservability, cutLine } from '@/utils/internal/observabilityCap.js';
 import {
   type ArgumentAt,
+  isOptionalField,
   isZodObjectSchema,
   objectSchemaAt,
+  recordKeysAt,
   type TransformCache,
+  takesAbsence,
 } from '../schemaShape.js';
 import type { AnyToolDefinition } from '../toolDefinition.js';
 import { moreLines, RENDERED_LENGTH, readable } from './bounds.js';
@@ -242,36 +245,44 @@ function rootPropertyNames(input: AnyToolDefinition['input']): readonly string[]
 }
 
 /**
+ * `sentence`, then the keys the value at `path` accepts — `location accepts:
+ * country, city.` — or `sentence` alone when there are none to name.
+ */
+function withAccepted(
+  sentence: string,
+  path: readonly PropertyKey[],
+  accepted: readonly string[],
+): string {
+  if (accepted.length === 0) return sentence;
+  const where = path.length > 0 ? dottedPath(path) : 'This tool';
+  return `${sentence} ${where} accepts: ${accepted.join(', ')}.`;
+}
+
+/**
  * The unknown-key sentence for one `unrecognized_keys` issue.
  *
  * A root key names the root properties the tool advertises (#445). A key inside
  * a nested strict object is named by its full path, beside the keys that object
  * accepts (#566) — the root list there would send the caller to move the key to
- * the root or rename it after a root field. Neither list is given when there is
- * none to give: a discriminated-union root, a nested object declaring no keys,
- * or a path {@link objectSchemaAt} cannot resolve. A nested path is resolved
- * through a transforming pipe's output (#599), so an item a `z.preprocess()`
- * wrapped in a list names its own keys.
+ * the root or rename it after a root field. So is a key inside a record keyed
+ * by a closed set, beside that set (#993). No list is given when there is none
+ * to give: a discriminated-union root, a nested object declaring no keys, or a
+ * path neither {@link objectSchemaAt} nor {@link recordKeysAt} resolves. A
+ * nested path is resolved through a transforming pipe's output (#599), so an
+ * item a `z.preprocess()` wrapped in a list names its own keys.
  */
 function unknownKeySentence(
-  rejected: RejectedArguments,
+  { args, input, transforms }: RejectedArguments,
   keys: readonly string[],
   path: readonly PropertyKey[],
 ): string {
   const label = keys.length === 1 ? 'Unknown key' : 'Unknown keys';
-  if (path.length === 0) {
-    const accepted = rootPropertyNames(rejected.input);
-    return accepted.length > 0
-      ? `${label} ${keys.join(', ')}. This tool accepts: ${accepted.join(', ')}.`
-      : `${label} ${keys.join(', ')}.`;
-  }
-  const where = dottedPath(path);
-  const named = keys.map((key) => `${where}.${key}`).join(', ');
-  const { args, input, transforms } = rejected;
-  const accepted = Object.keys(objectSchemaAt(input, path, args, transforms)?.shape ?? {});
-  return accepted.length > 0
-    ? `${label} ${named}. ${where} accepts: ${accepted.join(', ')}.`
-    : `${label} ${named}.`;
+  const named = keys.map((key) => dottedPath([...path, key])).join(', ');
+  const sentence = `${label} ${named}.`;
+  if (path.length === 0) return withAccepted(sentence, path, rootPropertyNames(input));
+  const shape = objectSchemaAt(input, path, args, transforms)?.shape;
+  const accepted = shape ? Object.keys(shape) : (recordKeysAt(input, path, args, transforms) ?? []);
+  return withAccepted(sentence, path, accepted);
 }
 
 /**
@@ -296,15 +307,45 @@ function collisionSentence({ keys, target }: AliasCollision): string {
  * safe-integer violations arrive as `too_big` / `too_small` — so a number
  * arriving there has a fractional part, and the sentence names that fix
  * rather than the type names `int` and `number`, which the value already
- * satisfies (#499).
+ * satisfies (#499). Where an object belongs, its fields follow
+ * ({@link objectFieldNames}).
  */
-function wrongTypeSentence(subject: string, expected: string, at: ArgumentAt): string {
-  if (isAbsent(at)) return `Send ${subject} as ${withArticle(expected)}.`;
+function wrongTypeSentence(
+  rejected: RejectedArguments,
+  expected: string,
+  at: ArgumentAt,
+  path: readonly PropertyKey[],
+): string {
+  const subject = path.length > 0 ? dottedPath(path) : 'the arguments';
   const arrived = at.received;
   if (expected === 'int' && typeof arrived === 'number') {
     return `Send ${subject} as an integer, not a fractional number.`;
   }
-  return `Send ${subject} as ${withArticle(expected)}, not ${arrivedTypeText(arrived)}.`;
+  const sentence = `Send ${subject} as ${withArticle(expected)}${isAbsent(at) ? '' : `, not ${arrivedTypeText(arrived)}`}.`;
+  return expected === 'object'
+    ? withAccepted(sentence, path, objectFieldNames(rejected, path))
+    : sentence;
+}
+
+/**
+ * The fields of the object a path expects (#985), required ones first and each
+ * one the caller may leave out marked — `country, city (optional)` — so a
+ * caller who sent another type can write the object without rereading the
+ * schema. Empty when the path lands on no single object, or on one that
+ * declares no fields.
+ */
+function objectFieldNames(
+  { args, input, transforms }: RejectedArguments,
+  path: readonly PropertyKey[],
+): string[] {
+  const required: string[] = [];
+  const optional: string[] = [];
+  const shape = objectSchemaAt(input, path, args, transforms)?.shape ?? {};
+  for (const [name, field] of Object.entries(shape)) {
+    if (isOptionalField(field) && takesAbsence(field)) optional.push(`${name} (optional)`);
+    else required.push(name);
+  }
+  return [...required, ...optional];
 }
 
 /**
@@ -415,9 +456,7 @@ function buildArgumentRecoveryHint(
     // A value a transform made undefined of what the caller sent names no type to send instead.
     const typed = absent || at.received !== undefined;
     if (issue.code === 'invalid_type' && at.known && !at.transformed && typed) {
-      sentences.push(
-        cutLine(wrongTypeSentence(path.length > 0 ? path : 'the arguments', issue.expected, at)),
-      );
+      sentences.push(cutLine(wrongTypeSentence(rejected, issue.expected, at, entry.path)));
       continue;
     }
 

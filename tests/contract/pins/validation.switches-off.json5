@@ -868,7 +868,7 @@
     "rejected": {
       "content": [
         {
-          "text": "Error: Input validation error: Invalid arguments for tool contract_probe: filter: Invalid input: expected object, received null\n\nRecovery: Send filter as an object, not null.\n\n(reason invalid_arguments · request <requestId>)",
+          "text": "Error: Input validation error: Invalid arguments for tool contract_probe: filter: Invalid input: expected object, received null\n\nRecovery: Send filter as an object, not null. filter accepts: field, op.\n\n(reason invalid_arguments · request <requestId>)",
           "type": "text"
         }
       ],
@@ -887,7 +887,7 @@
             ],
             "reason": "invalid_arguments",
             "recovery": {
-              "hint": "Send filter as an object, not null."
+              "hint": "Send filter as an object, not null. filter accepts: field, op."
             },
             "requestId": "<requestId>"
           },
@@ -1029,7 +1029,7 @@
     "rejected": {
       "content": [
         {
-          "text": "Error: Input validation error: Invalid arguments for tool contract_probe: filter: Invalid input: expected object, received string\n\nRecovery: Send filter as an object, not a string.\n\n(reason invalid_arguments · request <requestId>)",
+          "text": "Error: Input validation error: Invalid arguments for tool contract_probe: filter: Invalid input: expected object, received string\n\nRecovery: Send filter as an object, not a string. filter accepts: field, op.\n\n(reason invalid_arguments · request <requestId>)",
           "type": "text"
         }
       ],
@@ -1048,7 +1048,7 @@
             ],
             "reason": "invalid_arguments",
             "recovery": {
-              "hint": "Send filter as an object, not a string."
+              "hint": "Send filter as an object, not a string. filter accepts: field, op."
             },
             "requestId": "<requestId>"
           },
