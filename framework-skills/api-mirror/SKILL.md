@@ -4,7 +4,7 @@ description: >
   Stand up a persistent, self-refreshing local mirror of a bulk upstream dataset with the MirrorService (@cyanheads/mcp-ts-core/mirror). Use when a server wraps a large or slow API and should query a synced local index (embedded SQLite + FTS5) instead of paginating the live API per request.
 metadata:
   author: cyanheads
-  version: "1.13"
+  version: "1.14"
   audience: external
   type: reference
 ---
@@ -107,6 +107,18 @@ Declaring `fts` on a table that already holds rows (a deploy that adds it to an 
 
 So a server that adds `fts` runs a sync right after deploying: a `refresh`, or an `init`, builds the index in its first commit. A store an earlier framework version gave the index while it held rows, and that has indexed nothing since (its refreshes failing with `database disk image is malformed`), opens pending too and is built the same way.
 
+## The write-ahead log, and replacing the store's file
+
+SQLite keeps recent commits in `<path>-wal`, with an index of them in `<path>-shm`, until a checkpoint copies them into the main file. After each completed `runSync()` the SQLite store runs `PRAGMA wal_checkpoint(TRUNCATE)`, which leaves `<path>-wal` at 0 bytes, so a refresh in a child process leaves no frames behind for the serving process to carry. It never waits: when another connection has a read or write open, the log stays as it is, the run logs `Mirror WAL left in place: another connection is using the store` at `info`, and a later run empties it. A checkpoint that fails logs `Mirror WAL checkpoint failed` at `warning`. Neither fails the run.
+
+To replace the file with one built elsewhere (a downloaded snapshot, a rebuild at another path):
+
+1. Stop every process that has the store open, the serving process included. A connection opened before the swap keeps reading the old file.
+2. Delete `<path>-wal` and `<path>-shm`. SQLite replays a log it finds beside a database into that database, without checking that the two belong together, so frames left from the old file corrupt the new one.
+3. `rename()` the new file to `<path>`. Build it with its own log emptied, by a completed `runSync()` or by closing its last connection, and move the one file.
+
+Deleting the two files while a connection is open loses the commits they hold, so step 1 comes first.
+
 ## Checking the store — `integrityCheck()`
 
 `mirror.store.integrityCheck()` resolves `{ ok, results }`. It runs `PRAGMA integrity_check`, one `integrity_check: <row>` result per row it returns. On a store with `fts` whose file that pragma reports `ok`, it then runs FTS5's content check, `INSERT INTO papers_fts(papers_fts, rank) VALUES ('integrity-check', 1)`, which compares the index with the table's rows, and adds one `papers_fts integrity-check: ok` result, or one carrying SQLite's message when FTS5 raises `SQLITE_CORRUPT_VTAB` for an index that has drifted from its rows or is damaged. An index still awaiting its first build gets the pending-rebuild result above instead, not ok, since the content check fails it by construction. `ok` is true only when every check passed; any other error rejects as itself. `PRAGMA integrity_check` alone never compares an external-content index with its table, so it passes a drifted index while `match` keeps answering from it.
@@ -177,6 +189,7 @@ RUN echo '{"compilerOptions":{"baseUrl":".","paths":{"@/*":["./dist/*"]}}}' > ts
 - [ ] `sqliteMirrorStore` spec declares `primaryKey`, `columns`, and (if searching) `fts`
 - [ ] `sync` yields `{ records, tombstones?, cursor?, checkpoint? }` per page; checkpoint is lexicographically monotonic
 - [ ] Every auxiliary table has an index led by the column its writes match on (`EXPLAIN QUERY PLAN` shows no `SCAN`)
+- [ ] Anything that replaces the store's file stops its readers and deletes `-wal` and `-shm` first
 - [ ] Raw writes to an FTS store's primary table use an upsert, never `INSERT OR REPLACE`
 - [ ] A deploy that adds `fts` to a mirror holding rows runs a sync right after it; search tools handle `fts_rebuild_pending` until that sync's first commit
 - [ ] Read path gated on `await mirror.ready()` with a live fallback when not ready

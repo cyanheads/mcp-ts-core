@@ -4,7 +4,7 @@ description: >
   Post-init orientation for an MCP server built on @cyanheads/mcp-ts-core. Use after running `@cyanheads/mcp-ts-core init` to understand the project structure, conventions, and skill sync model. Also use when onboarding to an existing project for the first time.
 metadata:
   author: cyanheads
-  version: "1.18"
+  version: "1.19"
   audience: external
   type: workflow
 ---
@@ -16,6 +16,16 @@ This skill assumes `bunx @cyanheads/mcp-ts-core init [name]` has already run. Th
 ## Agent Protocol File
 
 The init CLI generates both `CLAUDE.md` and `AGENTS.md` with identical content — `CLAUDE.md` is read by Claude Code, `AGENTS.md` by Codex and other agents. **Keep both.** Shipping both keeps the project agent-agnostic, and they're cheap to hold in sync: edit one, then `cp CLAUDE.md AGENTS.md` (the framework keeps its own pair byte-identical the same way, enforced by `check-docs-sync`). Only delete one if you're certain the project will never be opened by the other family of agents.
+
+The header at the top of both files tells an agent what kind of project it is in. `init` can't know these five values, so it writes the usual ones for a new server; set each to what is true:
+
+| Line | Scaffolded value | Change it when |
+|:--|:--|:--|
+| `Visibility` | `private` | The GitHub repo is, or becomes, public |
+| `GitHub Issues` | `yes` | Nobody works this repo's issues: `no — <where findings go instead>` |
+| `Releases` | `yes` | The project doesn't tag and release: `no — <why>` |
+| `Gate` | `bun run devcheck` | Another command is the gate |
+| `Ships to` | `nothing yet` | The server is published or deployed: name each target and what triggers it |
 
 For the full framework docs, read `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` (or its identical twin `AGENTS.md`) once per session. It contains the exports catalog, tool/resource/prompt contracts, error codes, context API, and common import patterns.
 
@@ -171,6 +181,7 @@ Skip or reorder as the project calls for it. The agent protocol's "What's Next?"
 ## Checklist
 
 - [ ] Agent protocol files kept — both `CLAUDE.md` and `AGENTS.md` present and in sync (or the unused one deliberately deleted)
+- [ ] Agent protocol header (`Visibility`, `GitHub Issues`, `Releases`, `Gate`, `Ships to`) true of this project
 - [ ] `bun install` run
 - [ ] Dependencies updated (`bun update --latest`)
 - [ ] Git repo initialized and initial commit made (`chore: scaffold from @cyanheads/mcp-ts-core`)

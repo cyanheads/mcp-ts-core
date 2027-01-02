@@ -108,6 +108,25 @@ describe('served package identity', () => {
     expect(parsed.openTelemetry.serviceName).toBe('served-server');
   });
 
+  it.each([
+    ['a URL', 'https://acme.example.com/fund', 'https://acme.example.com/fund'],
+    [
+      'an object',
+      { type: 'github', url: 'https://github.com/sponsors/acme' },
+      'https://github.com/sponsors/acme',
+    ],
+    [
+      'the first web URL in a list',
+      ['mailto:a@b.example', { url: 'https://a.example' }, 'https://b.example'],
+      'https://a.example',
+    ],
+    ['nothing usable', { type: 'github' }, undefined],
+    ['no funding', undefined, undefined],
+  ])('reads the served package funding from %s', (_form, funding, expected) => {
+    makeServer('funded-server', { name: 'funded-server', version: '1.0.0', funding });
+    expect(parseConfig(CLEAN_ENV).mcpServerFundingUrl).toBe(expected);
+  });
+
   it('falls back to the framework identity when the launching directory has no manifest either', () => {
     process.argv[1] = join(tempRoot, 'loose', 'index.js');
     mkdirSync(join(tempRoot, 'loose'), { recursive: true });
@@ -117,6 +136,8 @@ describe('served package identity', () => {
     const parsed = parseConfig(CLEAN_ENV);
 
     expect(parsed.pkg.name).toBe('@cyanheads/mcp-ts-core');
+    // The framework declares funding of its own, which is never another server's.
+    expect(parsed.mcpServerFundingUrl).toBeUndefined();
   });
 
   it.each([

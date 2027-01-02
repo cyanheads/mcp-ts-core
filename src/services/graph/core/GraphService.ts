@@ -14,6 +14,7 @@ import {
   ATTR_MCP_GRAPH_OPERATION,
   ATTR_MCP_GRAPH_SUCCESS,
 } from '@/utils/telemetry/attributes.js';
+import { LATENCY_BOUNDS_MS } from '@/utils/telemetry/histogramBounds.js';
 import { createCounter, createHistogram } from '@/utils/telemetry/metrics.js';
 import { withSpan } from '@/utils/telemetry/trace.js';
 import type { GraphStats } from '../types.js';
@@ -33,7 +34,12 @@ let _graphOpErrors: ReturnType<typeof createCounter> | undefined;
 
 function getGraphMetrics() {
   _graphOpCounter ??= createCounter('mcp.graph.operations', 'Total graph operations', '{ops}');
-  _graphOpDuration ??= createHistogram('mcp.graph.duration', 'Graph operation duration', 'ms');
+  _graphOpDuration ??= createHistogram(
+    'mcp.graph.duration',
+    'Graph operation duration',
+    'ms',
+    LATENCY_BOUNDS_MS,
+  );
   _graphOpErrors ??= createCounter('mcp.graph.errors', 'Total graph operation errors', '{errors}');
   return {
     graphOpCounter: _graphOpCounter,

@@ -99,11 +99,20 @@ export function setSensitiveNames(fields: readonly string[]): void {
 setSensitiveNames(DEFAULT_SENSITIVE_FIELDS);
 
 /**
+ * A journal's serial number, alone or in one word with the edition it names.
+ * Any other word ending in `issn` may hold a social security number (`piissn`).
+ */
+const ISSN_WORD = /^(?:e|p|print|online|electronic|journal)?issns?$/;
+
+/**
  * Whether `word` ends with a sensitive name, or ends in `key` with a sensitive
- * name anywhere before that `key` (`awssecretaccesskey`).
+ * name anywhere before that `key` (`awssecretaccesskey`). The `ssn` in an
+ * {@link ISSN_WORD} is no match.
  */
 function isSensitiveWord(word: string): boolean {
+  const namesIssn = ISSN_WORD.test(word);
   for (const name of sensitiveNames) {
+    if (namesIssn && (name === 'ssn' || name === 'ssns')) continue;
     if (word.endsWith(name)) return true;
   }
   if (!word.endsWith('key')) return false;
@@ -158,7 +167,8 @@ function hasSensitiveName(key: string): boolean {
  *   `cvv2` holds `cvv`.
  * - Some single word ends with a sensitive name (`DBPASSWORD`, `accesstoken`,
  *   `XAPIKEY`), or ends in `key` with a sensitive name before that `key`
- *   (`AWSSECRETACCESSKEY`, `SECRETKEY`).
+ *   (`AWSSECRETACCESSKEY`, `SECRETKEY`). A journal's `issn` or `issns`, alone or
+ *   after its edition (`eissn`, `print_issns`), does not match `ssn`.
  *
  * A word that starts with a name, or holds one in the middle, is not a match,
  * whatever its case: `max_tokens`, `MAXTOKENS`, `tokenizer`, `PASSWORDLESS`.

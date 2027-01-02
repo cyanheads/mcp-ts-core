@@ -7,7 +7,6 @@ import { z } from 'zod';
 import { type AppConfig, FRAMEWORK_NAME, FRAMEWORK_VERSION } from '@/config/index.js';
 import {
   buildServerManifest,
-  classifyPreRelease,
   deriveSourceUrl,
   detectGitHubRepo,
   GITHUB_REPO_ROOT_PATTERN,
@@ -75,23 +74,6 @@ describe('detectGitHubRepo', () => {
   test('validates the public regex', () => {
     expect(GITHUB_REPO_ROOT_PATTERN.test('https://github.com/a/b')).toBe(true);
     expect(GITHUB_REPO_ROOT_PATTERN.test('http://github.com/a/b')).toBe(false);
-  });
-});
-
-describe('classifyPreRelease', () => {
-  test.each([
-    ['1.0.0', false, undefined],
-    ['1.2.3', false, undefined],
-    ['0.1.0', true, 'pre-1.0'],
-    ['0.5.4', true, 'pre-1.0'],
-    ['1.0.0-alpha', true, 'alpha'],
-    ['1.0.0-beta.1', true, 'beta'],
-    ['1.0.0-rc.2', true, 'rc'],
-    ['2.0.0-alpha.5', true, 'alpha'],
-  ])('%s → pre=%s label=%s', (version, expectedPre, expectedLabel) => {
-    const result = classifyPreRelease(version);
-    expect(result.isPreRelease).toBe(expectedPre);
-    expect(result.label).toBe(expectedLabel);
   });
 });
 
@@ -422,7 +404,7 @@ describe('buildServerManifest — landing auto-derivation', () => {
     expect(manifest.landing.enabled).toBe(true);
     expect(manifest.landing.attribution).toBe(true);
     expect(manifest.landing.requireAuth).toBe(false);
-    expect(manifest.landing.theme.accent).toBe('#6366f1');
+    expect(manifest.landing.theme.accent).toBe('#0e7490');
   });
 
   test('explicit landing.enabled=false is honored', () => {
@@ -489,17 +471,6 @@ describe('buildServerManifest — landing auto-derivation', () => {
       prompts: [],
     });
     expect(manifest.landing.npmPackage).toBeUndefined();
-  });
-
-  test('classifies pre-release from version', () => {
-    const manifest = buildServerManifest({
-      config: stubConfig({ mcpServerVersion: '1.0.0-beta.3' }),
-      tools: [],
-      resources: [],
-      prompts: [],
-    });
-    expect(manifest.landing.preRelease.isPreRelease).toBe(true);
-    expect(manifest.landing.preRelease.label).toBe('beta');
   });
 
   test('normalizes env examples by dropping non-strings and truncating at the cap', () => {
@@ -893,6 +864,52 @@ describe('buildServerManifest — schema conversion edge cases', () => {
     });
   });
 
+  test('leaves a defaulted input out of required, as tools/list advertises it', () => {
+    const manifest = buildServerManifest({
+      config: stubConfig(),
+      tools: [
+        tool('defaulted', {
+          description: 'x',
+          input: z.object({
+            q: z.string().describe('query'),
+            limit: z.int().default(10).describe('page size'),
+          }),
+          output: z.object({}),
+          handler: async () => ({}),
+        }),
+      ],
+      resources: [],
+      prompts: [],
+    });
+    const entry = manifest.definitions.tools[0];
+    expect(entry?.inputSchema).toHaveProperty('required', ['q']);
+    expect(entry?.requiredFields).toEqual(['q']);
+  });
+
+  test('reports enrichment fields beside the output fields', () => {
+    const manifest = buildServerManifest({
+      config: stubConfig(),
+      tools: [
+        tool('enriched', {
+          description: 'x',
+          input: z.object({}),
+          output: z.object({ r: z.string().describe('result') }),
+          enrichment: { notice: z.string().optional().describe('Why the result is empty') },
+          handler: async () => ({ r: '' }),
+        }),
+      ],
+      resources: [],
+      prompts: [],
+    });
+    expect(manifest.definitions.tools[0]?.outputSchema).toMatchObject({
+      properties: {
+        r: { type: 'string', description: 'result' },
+        notice: { type: 'string', description: 'Why the result is empty' },
+      },
+      required: ['r'],
+    });
+  });
+
   test('omits inputSchema/outputSchema and reports no required fields when the schema is not a real Zod object', () => {
     const fakeTool = {
       name: 'not_really_zod',
@@ -911,6 +928,32 @@ describe('buildServerManifest — schema conversion edge cases', () => {
     expect(entry).not.toHaveProperty('inputSchema');
     expect(entry).not.toHaveProperty('outputSchema');
     expect(entry?.requiredFields).toEqual([]);
+  });
+
+  test('requires the fields the advertised input schema does', () => {
+    const wrapped = tool('wrapped_inputs', {
+      description: 'x',
+      input: z.object({
+        plain: z.string().describe('p'),
+        caught: z.string().catch('x').describe('c'),
+        preprocessed: z.preprocess((value) => value, z.string()).describe('q'),
+        nullablePreprocessed: z
+          .preprocess((value) => value, z.string())
+          .nullable()
+          .describe('n'),
+        defaulted: z.string().default('d').describe('d'),
+      }),
+      output: z.object({}),
+      handler: async () => ({}),
+    });
+    const entry = buildServerManifest({
+      config: stubConfig(),
+      tools: [wrapped],
+      resources: [],
+      prompts: [],
+    }).definitions.tools[0];
+    expect(entry?.requiredFields).toEqual(['plain', 'caught', 'preprocessed']);
+    expect(entry?.inputSchema).toMatchObject({ required: ['plain', 'caught', 'preprocessed'] });
   });
 
   test('reports an empty requiredFields array when every input field is optional', () => {
@@ -1006,6 +1049,33 @@ describe('buildServerManifest — landing.links edge cases', () => {
       },
     });
     expect(manifest.landing.links[0]?.external).toBe(false);
+  });
+});
+
+describe('buildServerManifest — landing publisher, related servers, and sponsorship', () => {
+  const inventory = { tools: [], resources: [], prompts: [] };
+
+  test('names no one and lists nothing when the server sets nothing', () => {
+    const { landing } = buildServerManifest({ config: stubConfig(), ...inventory });
+    expect(landing.related).toEqual([]);
+    expect(landing).not.toHaveProperty('publisher');
+    expect(landing).not.toHaveProperty('sponsorUrl');
+  });
+
+  test('carries the publisher and funding, and keeps the first four related servers', () => {
+    const publisher = { name: 'Acme', href: 'https://acme.example.com' };
+    const related = ['a', 'b', 'c', 'd', 'e'].map((name) => ({
+      name,
+      href: `https://${name}.example.com`,
+    }));
+    const { landing } = buildServerManifest({
+      config: stubConfig({ mcpServerFundingUrl: 'https://github.com/sponsors/acme' }),
+      ...inventory,
+      landing: { publisher, related },
+    });
+    expect(landing.publisher).toEqual(publisher);
+    expect(landing.related.map(({ name }) => name)).toEqual(['a', 'b', 'c', 'd']);
+    expect(landing.sponsorUrl).toBe('https://github.com/sponsors/acme');
   });
 });
 

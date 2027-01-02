@@ -1,13 +1,18 @@
 # Developer Protocol
 
 **Package:** `@cyanheads/mcp-ts-core`
-**Version:** 0.13.29
+**Version:** 0.13.30
 **Engines:** Bun ≥1.5.0, Node ≥24.0.0
 **MCP SDK:** `@modelcontextprotocol/server` ^2.6.0 (protocol revisions 2026-07-28 and 2025-*)
 **Zod:** ^4.6.7
 **GitHub:** [cyanheads/mcp-ts-core](https://github.com/cyanheads/mcp-ts-core)
 **npm:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core)
 **Docker:** [ghcr.io/cyanheads/mcp-ts-core](https://ghcr.io/cyanheads/mcp-ts-core)
+**Visibility:** public
+**GitHub Issues:** yes — run `gh issue list` before starting; file what you don't fix
+**Releases:** yes — version bump, dated changelog, annotated tag, GitHub Release
+**Gate:** `bun run devcheck`, plus the release gates in [Publishing](#publishing)
+**Ships to:** npm and the MCP Registry, on release
 
 > **Developer note:** Never assume. Read related files and docs before making changes. Read full file content for context. Never try to edit a file before reading it.
 
@@ -129,7 +134,7 @@ await createApp({
 
 **`usageReporting`** — `{ endpoint }`: opts the server in to usage reports, a summary of its tool calls POSTed to a receiver the author runs. The user decides whether anything is sent: nothing is unless `MCP_USAGE_REPORTING` reads true under `z.stringbool()`, `DO_NOT_TRACK` set to anything but `0`/`false`/`no`/`off` turns reporting off regardless, and `MCP_USAGE_REPORTING_ENDPOINT` redirects it. The three are read only on a server that sets the option. `endpoint` must be `https:` (`http:` only on `localhost`, `127.0.0.1`, or `[::1]`) with no username or password, or startup fails with a `ConfigurationError` (`data.reason: 'invalid_usage_reporting_endpoint'`) whether or not the user opted in; an invalid user value never fails startup, it turns reporting off with one stderr warning. While reporting is on, one stderr line at startup names the endpoint's origin and path. A report carries per-tool `ok` / `failed` / `cancelled` counts, failed calls by declared reason, latency buckets, and up to 50 failure rows (code, category, reason, error constructor, the first stack frame inside the server's own package, upstream status). It is parsed against a strict schema before it is sent. A window with no tool calls sends nothing. Sends go out on an unref'd 24 h timer (bounded at 5 s) and in a `usage-report` shutdown step right after `transport` and before `teardown` (bounded at 1.5 s). Argument values, outputs, error messages, upstream hosts, env values, and hostnames are never sent, and the install ID leaves only as an HMAC over the receiver's origin. The reported identity is the `createApp` `name` / `version`, else the application root's `package.json`, never `MCP_SERVER_*`; with no application root, or no name and version, reporting stays off with a stderr line. Node/Bun only; `createWorkerHandler` does not accept it. See `api-telemetry` § Usage reports.
 
-**Also available** — `landing` (`LandingConfig`, HTTP transport only: landing-page config, all fields optional), `context: { exposeStatelessSessionId }` (populate `ctx.sessionId` from the SDK's per-request token in stateless HTTP mode; default `false`), `input` (`InputHandlingOptions` — the tool-argument pre-validation switches `ignoreKeys` / `caseStyleAliases` / `blankAsUnset` / `coerce`; every stage on when unset, see Adding a Tool), `eventBus` (the `ServerEventBus` backing `subscriptions/listen`; defaults to an in-process bus — supply one for a multi-isolate or multi-process runtime, Workers most of all), `decodeResourceParams` (percent-decode resource URI template variables once before `params` validation; default `false`, see Adding a Resource), and `cacheHints` (2026-07-28 `ttlMs`/`cacheScope` per cacheable operation — see Adding a Resource for the per-resource override).
+**Also available** — `landing` (`LandingConfig`, HTTP transport only: landing-page config, all fields optional; the page also links the first URL in the server's own `package.json` `funding` as Sponsor), `context: { exposeStatelessSessionId }` (populate `ctx.sessionId` from the SDK's per-request token in stateless HTTP mode; default `false`), `input` (`InputHandlingOptions` — the tool-argument pre-validation switches `ignoreKeys` / `caseStyleAliases` / `blankAsUnset` / `coerce`; every stage on when unset, see Adding a Tool), `eventBus` (the `ServerEventBus` backing `subscriptions/listen`; defaults to an in-process bus — supply one for a multi-isolate or multi-process runtime, Workers most of all), `decodeResourceParams` (percent-decode resource URI template variables once before `params` validation; default `false`, see Adding a Resource), and `cacheHints` (2026-07-28 `ttlMs`/`cacheScope` per cacheable operation — see Adding a Resource for the per-resource override).
 
 **Node.js floor** — on real Node.js, `createApp()` first compares `process.versions.node` with the framework's own `engines.node` (`package.json`) and, below it, fails through the startup `ConfigurationError` banner (stderr, exit 1) naming the running version and `process.execPath`, before any service, `setup()`, or transport. A prerelease is judged by its `X.Y.Z`, and a version string with no leading `X.Y.Z` is not checked. Bun, Deno, and Workers are never checked (each reports a `process.versions.node` of its own); `createWorkerHandler` does not run it. Bun is checked only where it guards data: `openSqliteHandle` (every mirror-store open) refuses a Bun below 1.4.4, a floor of its own that does not follow `engines.bun`, with `ConfigurationError` (`data.reason: 'unsupported_bun_version'`) naming both versions, before it creates or opens anything; `createApp()` runs no Bun check.
 

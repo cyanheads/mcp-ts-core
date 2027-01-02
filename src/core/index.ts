@@ -23,7 +23,12 @@ export { createApp } from '@/core/app.js';
 // Landing page configuration
 // ---------------------------------------------------------------------------
 
-export type { LandingConfig, LandingLink } from '@/core/serverManifest.js';
+export type {
+  LandingConfig,
+  LandingLink,
+  LandingPublisher,
+  LandingRelatedServer,
+} from '@/core/serverManifest.js';
 
 // ---------------------------------------------------------------------------
 // Cache hints (MCP 2026-07-28)

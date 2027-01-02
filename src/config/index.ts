@@ -202,6 +202,7 @@ const ConfigSchema = z
     mcpServerDescription: z.string().optional(), // Will be derived from pkg.description
     mcpServerKeywords: z.array(z.string()).optional(), // Will be derived from pkg.keywords
     mcpServerHomepage: z.string().optional(), // Will be derived from pkg.homepage
+    mcpServerFundingUrl: z.string().optional(), // Derived from the application's package.json `funding`
     logLevel: z
       .preprocess(
         (val) => {
@@ -828,6 +829,8 @@ const parseConfig = (envOverrides?: Record<string, string | undefined>) => {
     mcpServerDescription: env.MCP_SERVER_DESCRIPTION ?? parsedPkg.description,
     mcpServerKeywords: parsedPkg.keywords,
     mcpServerHomepage: env.MCP_SERVER_HOMEPAGE, // Intentionally no pkg fallback — opt-in only
+    // No framework fallback: a server with no funding of its own links none.
+    mcpServerFundingUrl: consumerPkg.fundingUrl,
     openTelemetry: {
       ...rawConfig.openTelemetry,
       serviceName: env.OTEL_SERVICE_NAME ?? parsedPkg.name,

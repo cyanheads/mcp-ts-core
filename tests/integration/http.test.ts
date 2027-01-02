@@ -115,10 +115,11 @@ describe('HTTP transport integration', () => {
       const page = await fetch(`http://localhost:${handle.port}/`);
       expect(page.status).toBe(200);
       const match = (await page.text()).match(
-        /<pre id="connect-snippet-curl"><code><!--email_off-->([\s\S]*?)<!--\/email_off--><\/code><\/pre>/,
+        /<pre id="connect-snippet-curl"><code>([\s\S]*?)<\/code><\/pre>/,
       );
       expect(match).not.toBeNull();
-      const snippet = unescapeHtml(match?.[1] ?? '');
+      // Copy takes the element's text, so the markup around each word goes first.
+      const snippet = unescapeHtml((match?.[1] ?? '').replace(/<\/?span>/g, ''));
       expect(snippet.startsWith('curl -X POST ')).toBe(true);
 
       const run = spawnSync('sh', ['-c', `${snippet} -sS -w '\\n%{http_code}'`], {

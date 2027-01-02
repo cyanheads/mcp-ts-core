@@ -6,12 +6,13 @@
  * @module tests/unit/services/mirror/runner
  */
 
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, rename, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineMirror, type Mirror } from '@/services/mirror/core/defineMirror.js';
 import { runSync } from '@/services/mirror/core/runner.js';
+import { openSqliteHandle } from '@/services/mirror/sqlite/handle.js';
 import { sqliteMirrorStore } from '@/services/mirror/sqlite/sqliteMirrorStore.js';
 import type {
   MirrorLogger,
@@ -746,6 +747,136 @@ describe('mirror runner / defineMirror', () => {
       expect(state).toMatchObject({ status: 'complete', checkpoint: '2026-06-04' });
       expect(state.cursor).toBeUndefined();
     });
+  });
+});
+
+describe('mirror runner — the write-ahead log after a run (#1005)', () => {
+  let dir: string;
+  let dbPath: string;
+  const open = new Set<{ close(): Promise<void> | void }>();
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'mirror-wal-test-'));
+    dbPath = join(dir, 'mirror.db');
+  });
+  afterEach(async () => {
+    try {
+      for (const handle of open) await handle.close();
+    } finally {
+      open.clear();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  const storeAt = (path: string): MirrorStore =>
+    sqliteMirrorStore({
+      path,
+      table: 'docs',
+      primaryKey: 'id',
+      columns: { id: 'TEXT', title: 'TEXT', stamp: 'TEXT' },
+      busyTimeoutMs: 30_000,
+    });
+  const mirrorWith = (store: MirrorStore, src: Partial<FakeSource> = {}) => {
+    const { lines, log } = recordingLogger();
+    const sync = makeSync({ pageSize: 4, received: [], records: corpusOf(8), ...src });
+    const mirror = defineMirror({ logger: log, name: 'wal', store, sync });
+    open.add(mirror);
+    return { lines, mirror };
+  };
+  const walBytes = async (path = dbPath) => (await stat(`${path}-wal`)).size;
+
+  it('is empty once a run completes, with another connection open and idle', async () => {
+    const reader = await openSqliteHandle(dbPath);
+    open.add(reader);
+    const { lines, mirror } = mirrorWith(storeAt(dbPath));
+
+    await mirror.runSync({ mode: 'init' });
+
+    expect(await walBytes()).toBe(0);
+    expect(reader.prepare('SELECT COUNT(*) AS n FROM docs').get()).toEqual({ n: 8 });
+    expect(lines.map(([, message]) => message)).toEqual(['Mirror sync complete']);
+  });
+
+  it('is empty after a refresh that found nothing new', async () => {
+    const { mirror } = mirrorWith(storeAt(dbPath));
+    await mirror.runSync({ mode: 'init' });
+
+    await mirror.runSync({ mode: 'refresh' });
+
+    expect(await walBytes()).toBe(0);
+  });
+
+  it('stays in place, without a wait, while another connection holds a read open', async () => {
+    const { lines, mirror } = mirrorWith(storeAt(dbPath));
+    await mirror.runSync({ mode: 'init' });
+    const reader = await openSqliteHandle(dbPath);
+    open.add(reader);
+    reader.exec('BEGIN');
+    reader.prepare('SELECT COUNT(*) AS n FROM docs').get();
+
+    // Waiting would hold this thread for the store's 30 s busy_timeout, past the test's own limit.
+    const result = await mirror.runSync({ mode: 'init' });
+
+    expect(result.total).toBe(8);
+    expect((await mirror.status()).status).toBe('complete');
+    expect(await walBytes()).toBeGreaterThan(0);
+    expect(lines.at(-1)).toEqual([
+      'info',
+      'Mirror WAL left in place: another connection is using the store',
+      { mode: 'init' },
+    ]);
+    const handle = await mirror.raw();
+    expect(handle.prepare('PRAGMA busy_timeout').get()).toEqual({ timeout: 30_000 });
+    reader.exec('COMMIT');
+  });
+
+  it('leaves the run completed when the checkpoint itself fails', async () => {
+    const store = storeAt(dbPath);
+    const { lines, mirror } = mirrorWith({
+      ...store,
+      truncateWal: async () => {
+        throw new Error('disk I/O error');
+      },
+    });
+
+    await expect(mirror.runSync({ mode: 'init' })).resolves.toMatchObject({ total: 8 });
+
+    expect(lines.at(-1)).toEqual([
+      'warning',
+      'Mirror WAL checkpoint failed',
+      { error: 'disk I/O error', mode: 'init' },
+    ]);
+  });
+
+  it('runs on a store that has none, and not at all after a failed run', async () => {
+    const { truncateWal, ...bare } = storeAt(dbPath);
+    const { lines, mirror } = mirrorWith(bare);
+    await mirror.runSync({ mode: 'init' });
+    expect(lines.map(([, message]) => message)).toEqual(['Mirror sync complete']);
+
+    const calls = vi.fn(async () => true);
+    const failing = mirrorWith({ ...storeAt(dbPath), truncateWal: calls }, { throwAtPage: 1 });
+    await expect(failing.mirror.runSync({ mode: 'init' })).rejects.toThrow('simulated upstream');
+
+    expect(calls).not.toHaveBeenCalled();
+    expect(truncateWal).toBeTypeOf('function');
+  });
+
+  it('lets the file be replaced with a new copy once it is empty', async () => {
+    const next = join(dir, 'next.db');
+    const replacement = mirrorWith(storeAt(next), { records: corpusOf(3) });
+    await replacement.mirror.runSync({ mode: 'init' });
+    await copyFile(next, `${next}.copy`);
+    const { mirror } = mirrorWith(storeAt(dbPath));
+    await mirror.runSync({ mode: 'init' });
+    await mirror.close();
+
+    await rename(`${next}.copy`, dbPath);
+    const reopened = storeAt(dbPath);
+    open.add(reopened);
+
+    expect(await reopened.count()).toBe(3);
+    expect((await reopened.integrityCheck()).ok).toBe(true);
   });
 });
 

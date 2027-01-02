@@ -61,6 +61,7 @@ import {
   ATTR_MCP_TOOL_PARTIAL_SUCCESS,
   ATTR_MCP_TOOL_SUCCESS,
 } from '@/utils/telemetry/attributes.js';
+import { LATENCY_BOUNDS_MS, PAYLOAD_BOUNDS_BYTES } from '@/utils/telemetry/histogramBounds.js';
 import { createCounter, createHistogram, createUpDownCounter } from '@/utils/telemetry/metrics.js';
 
 // OTel metric instruments for tool execution (lazy-initialized on first use)
@@ -75,15 +76,30 @@ let activeRequests: ReturnType<typeof createUpDownCounter> | undefined;
 
 function getToolMetrics() {
   toolCallCounter ??= createCounter('mcp.tool.calls', 'Total MCP tool invocations', '{calls}');
-  toolCallDuration ??= createHistogram('mcp.tool.duration', 'MCP tool execution duration', 'ms');
+  toolCallDuration ??= createHistogram(
+    'mcp.tool.duration',
+    'MCP tool execution duration',
+    'ms',
+    LATENCY_BOUNDS_MS,
+  );
   toolCallErrors ??= createCounter('mcp.tool.errors', 'Total MCP tool errors', '{errors}');
   toolRejections ??= createCounter(
     'mcp.tool.rejections',
     'MCP tool calls rejected before the handler ran',
     '{calls}',
   );
-  toolInputBytes ??= createHistogram('mcp.tool.input_bytes', 'Tool input payload size', 'bytes');
-  toolOutputBytes ??= createHistogram('mcp.tool.output_bytes', 'Tool output payload size', 'bytes');
+  toolInputBytes ??= createHistogram(
+    'mcp.tool.input_bytes',
+    'Tool input payload size',
+    'bytes',
+    PAYLOAD_BOUNDS_BYTES,
+  );
+  toolOutputBytes ??= createHistogram(
+    'mcp.tool.output_bytes',
+    'Tool output payload size',
+    'bytes',
+    PAYLOAD_BOUNDS_BYTES,
+  );
   toolParamUsage ??= createCounter(
     'mcp.tool.param.usage',
     'Per-parameter usage count for tool calls',
@@ -627,6 +643,7 @@ function getResourceMetrics() {
     'mcp.resource.duration',
     'MCP resource read execution duration',
     'ms',
+    LATENCY_BOUNDS_MS,
   );
   resourceReadErrors ??= createCounter(
     'mcp.resource.errors',
@@ -637,6 +654,7 @@ function getResourceMetrics() {
     'mcp.resource.output_bytes',
     'Resource output payload size',
     'bytes',
+    PAYLOAD_BOUNDS_BYTES,
   );
   return { resourceReadCounter, resourceReadDuration, resourceReadErrors, resourceOutputBytes };
 }
@@ -746,17 +764,20 @@ function getPromptMetrics() {
     'mcp.prompt.duration',
     'MCP prompt generation duration',
     'ms',
+    LATENCY_BOUNDS_MS,
   );
   promptGenErrors ??= createCounter('mcp.prompt.errors', 'Total MCP prompt errors', '{errors}');
   promptInputBytes ??= createHistogram(
     'mcp.prompt.input_bytes',
     'Prompt argument payload size',
     'bytes',
+    PAYLOAD_BOUNDS_BYTES,
   );
   promptOutputBytes ??= createHistogram(
     'mcp.prompt.output_bytes',
     'Prompt generated messages payload size',
     'bytes',
+    PAYLOAD_BOUNDS_BYTES,
   );
   promptMessageCount ??= createHistogram(
     'mcp.prompt.message_count',

@@ -39,21 +39,20 @@ import type { AnyToolDef } from '@/mcp-server/tools/tool-registration.js';
  */
 export interface DisabledMetadata {
   /**
-   * Free-form hint about how to enable the tool. Plain text or a fragment of
-   * markdown — the renderer treats it as a code-styled block when present.
+   * How to enable the tool. Plain text, rendered as code after "To turn it on:".
    * Use this for env vars (`BRAPI_ENABLE_WRITES=true`), config keys, or a
    * reference to a setup doc — whatever makes sense for the gate.
    */
   hint?: string;
   /**
-   * One-sentence operator-facing reason. Rendered on the landing card in
-   * place of the invocation snippet. Keep it specific enough that the reader
+   * One-sentence operator-facing reason. Rendered in the tool's landing page
+   * detail. Keep it specific enough that the reader
    * understands the gate without leaving the page.
    */
   reason: string;
   /**
    * Optional version string indicating when the tool was disabled or first
-   * gated. Surfaces on the card as a small annotation; useful when phasing a
+   * gated. Rendered after the reason as "Since <value>."; useful when phasing a
    * tool out behind a flag before removal.
    */
   since?: string;

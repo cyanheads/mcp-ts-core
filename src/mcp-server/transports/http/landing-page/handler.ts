@@ -19,10 +19,9 @@ import { renderLandingPage } from './render.js';
 
 /**
  * Content-Security-Policy for the landing page. The page is fully
- * self-contained: a single inlined `<style>` block, a single inlined
- * copy-to-clipboard `<script>`, and a JSON-LD structured data block. Logos
- * are the only element with a variable source and are always either a
- * data URI or an `https://` URL. Nothing else is fetched, framed, or
+ * self-contained: one inline `<style>` block, one inline `<script>`, and a
+ * JSON-LD structured data block. Images (logo, favicon) are a data URI, a
+ * same-origin path, or an `https://` URL. Nothing else is fetched, framed, or
  * submitted — the policy reflects that reality.
  */
 const CONTENT_SECURITY_POLICY = [
@@ -43,7 +42,7 @@ const CONTENT_SECURITY_POLICY = [
  * | `requireAuth` | Authenticated | Unauthenticated |
  * |:---|:---|:---|
  * | `false` (default) | full page · `Cache-Control: public, max-age=60` | full page · same |
- * | `true` | full page · `Cache-Control: private, max-age=60` · `Vary: Authorization` | reduced hero-only page · same cache headers |
+ * | `true` | full page · `Cache-Control: private, max-age=60` · `Vary: Authorization` | header and connect panel, no inventory · same cache headers |
  *
  * When `requireAuth` is `true` the handler validates the bearer token via the
  * provided {@link AuthStrategy} (the same strategy the MCP endpoint uses). A

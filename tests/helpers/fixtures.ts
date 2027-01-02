@@ -49,12 +49,12 @@ export const defaultServerManifest: ServerManifest = {
   landing: {
     enabled: true,
     links: [],
+    related: [],
     envExample: [],
     connectSnippets: {},
-    theme: { accent: '#6366f1' },
+    theme: { accent: '#0e7490' },
     requireAuth: false,
     attribution: true,
-    preRelease: { isPreRelease: false },
   },
   builtAt: new Date(0).toISOString(),
 };

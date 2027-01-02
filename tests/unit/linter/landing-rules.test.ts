@@ -86,6 +86,67 @@ describe('lintLandingConfig', () => {
     expect(rules).toContain('landing-link-href');
   });
 
+  const server = { name: 'tides', href: 'https://tides.example.com/', description: 'Tide tables' };
+
+  test('accepts related servers and a publisher', () => {
+    expect(
+      lintLandingConfig({
+        related: [server, { name: 'maps', href: 'https://maps.example.com' }],
+        publisher: {
+          name: 'Acme',
+          href: 'https://acme.example.com',
+          serversHref: 'https://acme.example.com/servers',
+          github: 'acme',
+        },
+      }),
+    ).toEqual([]);
+  });
+
+  test('errors when related is not an array, and warns when it is too long', () => {
+    expect(lintLandingConfig({ related: server })).toEqual([
+      expect.objectContaining({ rule: 'landing-related-type', severity: 'error' }),
+    ]);
+    expect(lintLandingConfig({ related: Array.from({ length: 5 }, () => server) })).toEqual([
+      expect.objectContaining({ rule: 'landing-related-count', severity: 'warning' }),
+    ]);
+  });
+
+  test.each([
+    ['tides', 'landing.related[0]: Invalid input: expected object, received string.'],
+    [{ ...server, name: '' }, 'landing.related[0].name: must be a non-empty string.'],
+    [{ ...server, href: '/tides' }, 'landing.related[0].href: must be an absolute http(s) URL.'],
+    [
+      { ...server, href: 'javascript:alert(1)' },
+      'landing.related[0].href: must be an absolute http(s) URL.',
+    ],
+    [
+      { ...server, description: 4 },
+      'landing.related[0].description: Invalid input: expected string, received number.',
+    ],
+    [{ ...server, url: 'https://x.example' }, 'landing.related[0]: Unrecognized key: "url".'],
+  ])('errors on the related entry %j', (entry, message) => {
+    expect(lintLandingConfig({ related: [entry] })).toEqual([
+      expect.objectContaining({ rule: 'landing-related-entry', severity: 'error', message }),
+    ]);
+  });
+
+  test('errors on each malformed publisher field', () => {
+    expect(
+      lintLandingConfig({
+        publisher: { name: '', href: 'acme.com', serversHref: '/all', github: '@acme' },
+      }),
+    ).toEqual(
+      [
+        'landing.publisher.name: must be a non-empty string.',
+        'landing.publisher.href: must be an absolute http(s) URL.',
+        'landing.publisher.serversHref: must be an absolute http(s) URL.',
+        'landing.publisher.github: must be a GitHub username, without the @.',
+      ].map((message) =>
+        expect.objectContaining({ rule: 'landing-publisher', severity: 'error', message }),
+      ),
+    );
+  });
+
   test('errors when repoRoot has trailing path', () => {
     const diagnostics = lintLandingConfig({
       repoRoot: 'https://github.com/acme/demo/tree/main',
@@ -159,13 +220,15 @@ describe('lintLandingConfig', () => {
     expect(diagnostics).toEqual([]);
   });
 
-  test('accepts overrides for codex, cursor, gemini tabs', () => {
+  test('accepts an override for every named client', () => {
     const diagnostics = lintLandingConfig({
       connectSnippets: {
         claude: 'claude mcp add --transport http my-server https://example.com/mcp',
         codex: 'codex mcp add my-server --url https://example.com/mcp',
-        cursor: '{"mcpServers":{"my-server":{"url":"https://example.com/mcp"}}}',
-        gemini: 'gemini mcp add --transport http my-server https://example.com/mcp',
+        'claude-app': 'https://example.com/mcp',
+        vscode: '{"mcpServers":{"my-server":{"type":"http","url":"https://example.com/mcp"}}}',
+        antigravity: 'agy mcp add my-server https://example.com/mcp',
+        'gemini-app': 'https://example.com/mcp',
       },
     });
     expect(diagnostics).toEqual([]);
@@ -189,6 +252,16 @@ describe('lintLandingConfig', () => {
   test('warns on unknown connectSnippets tab id', () => {
     expect(lintLandingConfig({ connectSnippets: { bogus: 'x' } })).toEqual([
       expect.objectContaining({ rule: 'landing-connect-snippets-key', severity: 'warning' }),
+    ]);
+  });
+
+  test.each(['gemini', 'cursor'])('names the allowed tabs for a leftover %s key', (key) => {
+    expect(lintLandingConfig({ connectSnippets: { [key]: 'x' } })).toEqual([
+      expect.objectContaining({
+        rule: 'landing-connect-snippets-key',
+        severity: 'warning',
+        message: expect.stringContaining('antigravity'),
+      }),
     ]);
   });
 

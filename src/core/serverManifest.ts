@@ -29,8 +29,9 @@ import {
   getDisabledMetadata,
 } from '@/mcp-server/tools/utils/disabled-tool.js';
 import { scanHeaderDesignations } from '@/mcp-server/tools/utils/headerParam.js';
-import { inputVariants } from '@/mcp-server/tools/utils/schemaShape.js';
+import { inputVariants, isOptionalField } from '@/mcp-server/tools/utils/schemaShape.js';
 import type { AnyToolDefinition } from '@/mcp-server/tools/utils/toolDefinition.js';
+import { effectiveOutputSchema } from '@/mcp-server/tools/utils/toolOutputSchema.js';
 import {
   MODERN_PROTOCOL_REVISION,
   type ResolvedSessionMode,
@@ -52,27 +53,51 @@ export interface LandingLink {
   label: string;
 }
 
+/** Entry in `landing.related`: another server a visitor could pair with this one. */
+export interface LandingRelatedServer {
+  /** What it covers, in a few words. */
+  description?: string;
+  /** Absolute `http(s)` URL. */
+  href: string;
+  name: string;
+}
+
+/** Who makes the server, for `landing.publisher`. */
+export interface LandingPublisher {
+  /** GitHub username, without the `@`. Shown after the name and linked. */
+  github?: string;
+  /** The publisher's own site, an absolute `http(s)` URL. */
+  href: string;
+  name: string;
+  /** A page that lists the publisher's servers, an absolute `http(s)` URL. */
+  serversHref?: string;
+}
+
 /**
- * Tab IDs for the connect card; each may have a derived snippet or operator
- * override. Order here is the render order on the landing page: Claude leads
- * because it's the most common conversion path for MCP visitors; named
- * clients follow alphabetically, then transport/protocol fallbacks. Default
- * selected tab is `claude` (wired in the connect-card renderer, not by index).
+ * Tab IDs for the landing page's connect panel; each has a derived snippet an
+ * operator can override. Order here is the render order, and the first tab is
+ * the one selected on load: named clients, then the shapes any other client
+ * takes (`http`, `stdio`), then `curl`.
  */
 export const CONNECT_SNIPPET_TABS = [
   'claude',
+  'claude-app',
   'codex',
-  'cursor',
-  'gemini',
-  'stdio',
+  'vscode',
+  'antigravity',
+  'gemini-app',
   'http',
+  'stdio',
   'curl',
 ] as const;
 export type ConnectSnippetTab = (typeof CONNECT_SNIPPET_TABS)[number];
 
 /** Consumer-supplied landing page configuration. */
 export interface LandingConfig {
-  /** When true (default), footer shows "Built on @cyanheads/mcp-ts-core". */
+  /**
+   * When true (default), the footer says what the framework is and how to start
+   * a server with it, and a `generator` meta tag names it.
+   */
   attribution?: boolean;
   /**
    * Full URL to the changelog. Defaults to `${repoRoot}/blob/main/CHANGELOG.md`
@@ -80,11 +105,13 @@ export interface LandingConfig {
    */
   changelogUrl?: string;
   /**
-   * Per-tab override for the connect card's snippets. When a tab's value is
-   * set, the renderer uses it verbatim and skips derivation for that tab;
-   * unset tabs fall back to the derived default. Use to express client
+   * Per-tab override for the connect panel's snippets. When a tab's value is
+   * set, the renderer uses it verbatim, skips derivation for that tab, and
+   * drops the tab's one-click install link, which would install the derived
+   * shape; unset tabs fall back to the derived default. Use to express client
    * shapes the derivation doesn't produce (custom `env` merging, Docker /
-   * in-process launchers, alternate commands).
+   * in-process launchers, alternate commands). Shown to unauthenticated
+   * callers too, so keep private values out.
    *
    * @example
    * ```ts
@@ -105,10 +132,12 @@ export interface LandingConfig {
   /** Default: true when HTTP transport is active. */
   enabled?: boolean;
   /**
-   * Example env vars to surface in the connect snippets (STDIO JSON config +
-   * Claude CLI `--env` flags). Values are placeholders shown to the user;
-   * never put real secrets here — the config renders verbatim in the page
-   * HTML. Max 12 entries.
+   * Example env vars to surface in the `stdio` connect snippet, the one tab
+   * whose client starts the server process. Left out on a server with no npm
+   * link, where that tab bridges to this instance instead. Values are
+   * placeholders shown to the user; never put real secrets here — the config
+   * renders verbatim in the page HTML, for unauthenticated callers too. Max 12
+   * entries.
    *
    * @example
    * ```ts
@@ -124,16 +153,25 @@ export interface LandingConfig {
   /** Data URI (`data:image/...`) or same-origin path. ≤24KB when data URI. */
   logo?: string;
   /**
+   * Who makes the server: a bar across the top of the page and a line in the
+   * footer. Unset, the page names no one and has no bar.
+   */
+  publisher?: LandingPublisher;
+  /** Servers listed in the footer as going well with this one. Max 4 entries. */
+  related?: LandingRelatedServer[];
+  /**
    * Canonical GitHub repository root, e.g. `https://github.com/owner/repo`.
-   * Unlocks per-definition "view source" links, release linking on the
-   * version badge, and the GitHub footer cluster (changelog, issues, source).
+   * Unlocks per-definition "View source" links, the version's release link, the
+   * repository, changelog, and issues links, and GitHub's card for the repository
+   * as the image a shared link previews with.
    * Auto-derived from `mcpServerHomepage` when that URL matches the pattern.
    */
   repoRoot?: string;
   /**
-   * Gate the landing page inventory (tool/resource/prompt listings, scope
-   * chips, invocation snippets) behind authentication. When true,
-   * unauthenticated callers receive a reduced landing body.
+   * Gate the landing page inventory (every tool, resource, prompt, and
+   * extension, and any count of them) behind authentication. When true,
+   * unauthenticated callers see what the server is and how to connect, with
+   * the inventory left out.
    *
    * Defaults to `true` when `MCP_AUTH_MODE` is `jwt` or `oauth`, and `false`
    * when auth is `none` — an auth-gated server shouldn't disclose more through
@@ -145,7 +183,10 @@ export interface LandingConfig {
   requireAuth?: boolean;
   /** One-line tagline under the server name. ≤120 chars. */
   tagline?: string;
-  /** Brand accent color (any CSS color); hover/active pairs derived via `color-mix()`. */
+  /**
+   * Brand accent, any CSS color. Its hue and chroma tint the whole page in light
+   * and dark; each tone sets its own lightness, so text stays readable on any accent.
+   */
   theme?: { accent?: string };
 }
 
@@ -153,16 +194,20 @@ export interface LandingConfig {
 // Content limits (enforced by the linter)
 // ---------------------------------------------------------------------------
 
-/** Max tagline length. Longer strings break the hero layout. */
+/** Max tagline length. Longer strings crowd the page header. */
 export const LANDING_MAX_TAGLINE_LENGTH = 120;
 /** Max logo size when supplied as a data URI (bytes). */
 export const LANDING_MAX_LOGO_BYTES = 24 * 1024;
 /** Max footer link count. Beyond this the cluster wraps unreadably. */
 export const LANDING_MAX_LINKS = 6;
-/** Max `envExample` entries. Beyond this the connect card grows awkwardly tall. */
+/** Max `related` entries. Beyond this the list outgrows the column beside it. */
+export const LANDING_MAX_RELATED = 4;
+/** Max `envExample` entries. Beyond this the connect panel grows awkwardly tall. */
 export const LANDING_MAX_ENV_EXAMPLE = 12;
 /** `repoRoot` must match `https://github.com/{owner}/{repo}` with no trailing path. */
 export const GITHUB_REPO_ROOT_PATTERN = /^https:\/\/github\.com\/([^/\s]+)\/([^/\s?#]+?)\/?$/;
+/** `landing.theme.accent` when the server sets none. */
+export const DEFAULT_LANDING_ACCENT = '#0e7490';
 /** Max length for `landing.theme.accent`. Anything longer is almost certainly an injection attempt. */
 export const LANDING_ACCENT_MAX_LENGTH = 128;
 
@@ -257,13 +302,6 @@ export interface GitHubRepo {
   url: string;
 }
 
-/** Pre-release classification derived from semver. */
-export interface PreReleaseInfo {
-  isPreRelease: boolean;
-  /** `beta`, `rc`, `alpha`, `pre-1.0`, or undefined when stable. */
-  label?: 'alpha' | 'beta' | 'rc' | 'pre-1.0';
-}
-
 export interface DefinitionCounts {
   prompts: number;
   resources: number;
@@ -277,10 +315,9 @@ export interface ManifestTool {
   description: string;
   /**
    * Present when the definition was wrapped with `disabledTool()` — the tool
-   * is in the manifest but skipped during MCP server registration. Renderers
-   * surface a muted card with the operator-facing reason and optional hint;
-   * discovery agents reading the Server Card should treat the tool as
-   * present-but-uncallable.
+   * is in the manifest but skipped during MCP server registration. The landing
+   * page marks it as turned off, with the operator-facing reason and optional
+   * hint.
    */
   disabled?: DisabledMetadata;
   /**
@@ -289,15 +326,22 @@ export interface ManifestTool {
    * transport's CORS preflight allows these headers.
    */
   headerParams?: string[];
-  /** JSON Schema for the input (when Zod → JSON Schema succeeds). */
+  /**
+   * JSON Schema for the input as a caller writes it, so a `.default()` field is
+   * not in `required` (when Zod → JSON Schema succeeds).
+   */
   inputSchema?: unknown;
   /** True when `_meta.ui.resourceUri` is set (MCP Apps). */
   isApp: boolean;
   name: string;
-  /** JSON Schema for the output (when Zod → JSON Schema succeeds). */
+  /**
+   * JSON Schema for a successful result: `output` plus the `enrichment` block
+   * (when Zod → JSON Schema succeeds).
+   */
   outputSchema?: unknown;
   /**
-   * Required field names from the input schema — used for invocation snippets.
+   * Required field names from the input schema — used for tool signatures and
+   * example calls.
    * For a multi-mode tool this is the intersection across variants; the
    * per-variant lists are in `inputSchema.oneOf[i].required`.
    */
@@ -340,16 +384,18 @@ export interface ManifestLanding {
   /** Operator-supplied per-tab connect snippet overrides; empty object when unset. */
   connectSnippets: Partial<Record<ConnectSnippetTab, string>>;
   enabled: boolean;
-  /** Ordered key/value pairs for the STDIO env block and Claude CLI `--env` flags. */
+  /** Ordered key/value pairs for the `stdio` snippet's env block. */
   envExample: Array<{ key: string; value: string }>;
   links: Array<Required<Pick<LandingLink, 'href' | 'label' | 'external'>>>;
   logo?: string;
   /** Registry / scoped npm package auto-link, when derivable. */
   npmPackage?: { name: string; url: string };
-  /** Pre-release classification for version badge. */
-  preRelease: PreReleaseInfo;
+  publisher?: LandingPublisher;
+  related: LandingRelatedServer[];
   repoRoot?: GitHubRepo;
   requireAuth: boolean;
+  /** First URL in the server's own `package.json` `funding`. */
+  sponsorUrl?: string;
   tagline?: string;
   theme: { accent: string };
 }
@@ -378,22 +424,6 @@ export interface ServerManifest {
 // Helpers
 // ---------------------------------------------------------------------------
 
-const PRE_RELEASE_PATTERNS: Array<[RegExp, NonNullable<PreReleaseInfo['label']>]> = [
-  [/-alpha/i, 'alpha'],
-  [/-beta/i, 'beta'],
-  [/-rc/i, 'rc'],
-];
-
-/** Classifies a semver string — anything pre-1.0 or with a `-tag` is a pre-release. */
-export function classifyPreRelease(version: string): PreReleaseInfo {
-  for (const [pattern, label] of PRE_RELEASE_PATTERNS) {
-    if (pattern.test(version)) return { isPreRelease: true, label };
-  }
-  // `0.x.y` signals unstable per semver convention
-  if (/^0\./.test(version)) return { isPreRelease: true, label: 'pre-1.0' };
-  return { isPreRelease: false };
-}
-
 /** Parses `https://github.com/{owner}/{repo}` into structured form. */
 export function detectGitHubRepo(url: string | undefined): GitHubRepo | undefined {
   if (!url) return;
@@ -409,11 +439,15 @@ export function snakeToKebab(name: string): string {
   return name.replace(/_/g, '-').toLowerCase();
 }
 
-/** Safe Zod → JSON Schema. Returns undefined if the schema isn't serializable. */
-function safeToJsonSchema(schema: unknown): unknown {
+/**
+ * Safe Zod → JSON Schema, on the side `tools/list` converts: `input` for what a
+ * caller sends, `output` for what comes back. Returns undefined if the schema
+ * isn't serializable.
+ */
+function safeToJsonSchema(schema: unknown, io: 'input' | 'output'): unknown {
   if (!schema || typeof schema !== 'object') return;
   try {
-    return toJSONSchema(schema as ZodObject<ZodRawShape>);
+    return toJSONSchema(schema as ZodObject<ZodRawShape>, { io });
   } catch {
     return;
   }
@@ -441,17 +475,9 @@ function extractRequiredFields(schema: unknown): string[] {
   }
 }
 
-/** Non-optional top-level field names of a single ZodObject. */
-function requiredShapeKeys(schema: unknown): string[] {
-  const asObj = schema as { shape?: Record<string, { isOptional?: () => boolean }> };
-  if (!asObj.shape || typeof asObj.shape !== 'object') return [];
-  const fields: string[] = [];
-  for (const [key, field] of Object.entries(asObj.shape)) {
-    if (typeof field?.isOptional === 'function' && !field.isOptional()) {
-      fields.push(key);
-    }
-  }
-  return fields;
+/** Top-level field names of a single ZodObject that its advertised `required` lists. */
+function requiredShapeKeys({ shape }: ZodObject<ZodRawShape>): string[] {
+  return Object.keys(shape).filter((key) => !isOptionalField(shape[key]));
 }
 
 /** Detect whether a tool's `_meta.ui.resourceUri` flags it as an MCP App tool. */
@@ -584,10 +610,10 @@ export function buildServerManifest(input: BuildServerManifestInput): ServerMani
   // Auto-derive repoRoot from homepage when the consumer didn't set it explicitly.
   const repoRoot = detectGitHubRepo(landing.repoRoot ?? config.mcpServerHomepage);
 
-  const accent = landing.theme?.accent ?? '#6366f1'; // indigo-500 — used by tokens when unset
+  const accent = landing.theme?.accent ?? DEFAULT_LANDING_ACCENT;
   if (!isSafeCssColor(accent)) {
     throw configurationError(
-      `landing.theme.accent "${accent}" contains characters that are unsafe to interpolate into CSS. Use a hex color (e.g. "#6366f1"), a named color (e.g. "indigo"), or a functional notation like "rgb(99 102 241)" or "oklch(0.7 0.2 280)".`,
+      `landing.theme.accent "${accent}" contains characters that are unsafe to interpolate into CSS. Use a hex color (e.g. "#0e7490"), a named color (e.g. "teal"), or a functional notation like "rgb(14 116 144)" or "oklch(0.52 0.09 223)".`,
       { field: 'landing.theme.accent', value: accent },
     );
   }
@@ -601,8 +627,8 @@ export function buildServerManifest(input: BuildServerManifestInput): ServerMani
   const toolList: ManifestTool[] = tools.map((def) => {
     const d = def as AnyToolDefinition;
     const name = d.name ?? '';
-    const inputSchema = safeToJsonSchema(d.input);
-    const outputSchema = safeToJsonSchema(d.output);
+    const inputSchema = safeToJsonSchema(d.input, 'input');
+    const outputSchema = safeToJsonSchema(d.output && effectiveOutputSchema(d), 'output');
     const requiredFields = extractRequiredFields(d.input);
     const sourceUrl = d.sourceUrl ?? deriveSourceUrl(repoRoot, 'tools', name);
     const disabled = getDisabledMetadata(def);
@@ -714,7 +740,7 @@ export function buildServerManifest(input: BuildServerManifestInput): ServerMani
       // mcpServerName is derived from the consumer's package.json > MCP_SERVER_NAME > options.name.
       // detectNpmPackage filters to scoped/slashed names, so unscoped server names yield no link.
       packageName: config.mcpServerName,
-      version: config.mcpServerVersion,
+      sponsorUrl: config.mcpServerFundingUrl,
     }),
     builtAt: new Date().toISOString(),
   };
@@ -728,9 +754,9 @@ function buildManifestLanding(input: {
   requireAuth: boolean;
   attribution: boolean;
   packageName: string | undefined;
-  version: string;
+  sponsorUrl: string | undefined;
 }): ManifestLanding {
-  const { landing, accent, repoRoot, requireAuth, attribution, packageName, version } = input;
+  const { landing, accent, repoRoot, requireAuth, attribution, packageName, sponsorUrl } = input;
   const npmPackage = detectNpmPackage(packageName);
   const changelogUrl =
     landing.changelogUrl ?? (repoRoot ? `${repoRoot.url}/blob/main/CHANGELOG.md` : undefined);
@@ -740,6 +766,9 @@ function buildManifestLanding(input: {
     ...(landing.tagline && { tagline: landing.tagline }),
     ...(landing.logo && { logo: landing.logo }),
     links: normalizeLinks(landing.links),
+    related: (landing.related ?? []).slice(0, LANDING_MAX_RELATED),
+    ...(landing.publisher && { publisher: landing.publisher }),
+    ...(sponsorUrl && { sponsorUrl }),
     envExample: normalizeEnvExample(landing.envExample),
     connectSnippets: normalizeConnectSnippets(landing.connectSnippets),
     theme: { accent },
@@ -748,7 +777,6 @@ function buildManifestLanding(input: {
     requireAuth,
     attribution,
     ...(npmPackage && { npmPackage }),
-    preRelease: classifyPreRelease(version),
   };
 }
 

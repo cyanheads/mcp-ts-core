@@ -38,7 +38,7 @@ async function loadCron(): Promise<typeof import('node-cron')> {
     cronModulePromise = import('node-cron').catch((err: unknown) => {
       cronModulePromise = null;
       throw configurationError(
-        'SchedulerService requires the "node-cron" peer dependency — add it to your server\'s dependencies (^4.2.1).',
+        'SchedulerService needs the optional peer dependency "node-cron", which is not installed. Add it to the server\'s dependencies.',
         undefined,
         { cause: err instanceof Error ? err : undefined },
       );

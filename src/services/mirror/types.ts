@@ -321,6 +321,14 @@ export interface MirrorStore extends AsyncDisposable {
    */
   syncLease?: SyncLeaseStore;
   /**
+   * Copy the store's write-ahead log into its main file and empty the log, when
+   * no other connection is reading or writing. Never waits for one that is:
+   * resolves `false` with the log left in place. `runSync` calls it after each
+   * completed run, so the log does not outlive the run that wrote it. Optional:
+   * a store without a write-ahead log omits it.
+   */
+  truncateWal?(): Promise<boolean>;
+  /**
    * Write the persisted sync state. Durable fields (`completedAt`/`total`) are
    * preserved when omitted. Builds an FTS index awaiting its first build in the
    * same transaction, as `syncLease.commit` does (see {@link MirrorStore.query}).

@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { logger } from '@/utils/internal/logger.js';
 import { fetchWithTimeout } from '@/utils/network/fetchWithTimeout.js';
+import { REQUEST_DURATION_BOUNDS_S } from '@/utils/telemetry/histogramBounds.js';
 
 const { createHistogramMock, mockRecord } = vi.hoisted(() => ({
   createHistogramMock: vi.fn(),
@@ -59,6 +60,7 @@ describe('fetchWithTimeout – http.client.request.duration histogram', () => {
       'http.client.request.duration',
       'Duration of outbound HTTP requests',
       's',
+      REQUEST_DURATION_BOUNDS_S,
     );
   });
 

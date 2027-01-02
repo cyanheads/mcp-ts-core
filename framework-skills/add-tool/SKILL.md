@@ -4,7 +4,7 @@ description: >
   Scaffold a new MCP tool definition. Use when the user asks to add a tool, create a new tool, or implement a new capability for the server.
 metadata:
   author: cyanheads
-  version: "2.43"
+  version: "2.44"
   audience: external
   type: reference
 ---
@@ -196,7 +196,7 @@ If the repo already uses `src/mcp-server/tools/definitions/index.ts`, update tha
 
 When a tool is gated behind config (e.g., `BRAPI_ENABLE_WRITES`, `FOO_PRO_FEATURES`), the gate has two failure modes when wired naively. **Excluding the tool from the array** hides it from MCP registration *and* from the HTTP landing page — operators see a smaller catalog than the README documents and have no in-page hint that the tool exists at all. **Always registering it** lets clients call the tool and forces handler-side `forbidden` throws, which keeps the dangerous surface in the LLM's reach.
 
-`disabledTool()` resolves this: the wrapped tool is **present in the manifest and rendered on the landing page** (muted card, with a reason and an optional hint for how to enable it), but **skipped during MCP server registration** so clients cannot call it.
+`disabledTool()` resolves this: the wrapped tool is **present in the manifest and rendered on the landing page** (marked as turned off, with a reason and an optional hint for how to enable it), but **skipped during MCP server registration** so clients cannot call it.
 
 ```typescript
 import { disabledTool, tool, z } from '@cyanheads/mcp-ts-core';
@@ -218,7 +218,7 @@ export const submitObservations = getServerConfig().enableWrites
     });
 ```
 
-`DisabledMetadata` shape: `{ reason: string; hint?: string; since?: string }`. The `reason` renders as a sentence on the disabled card; `hint` (when present) renders as a code-styled block — use whatever the gate is (env var line, config key, doc reference). `since` annotates the card with a small "since vX" tag — useful when phasing a tool out behind a flag before removal.
+`DisabledMetadata` shape: `{ reason: string; hint?: string; since?: string }`. The `reason` renders as a sentence in the tool's detail; `hint` (when present) follows "To turn it on:" as code — use whatever the gate is (env var line, config key, doc reference). `since` adds "Since vX." after the reason — useful when phasing a tool out behind a flag before removal.
 
 **The module-scope gate parses all server config at import.** `getServerConfig()` in the gate runs while the definitions file loads, before `createApp()` opens its startup error boundary. It sees `.env` (see `api-config` § When `.env` loads), but it validates every server variable, not only the flag, so an invalid value in any of them stops the process on the raw `ConfigurationError` stack (variable named, exit 1) instead of the `Configuration error — server failed to start` banner. Where the banner matters, gate on a one-field accessor whose schema `.catch()`es to the safe value, and keep the full `getServerConfig()` in `setup()`:
 
@@ -250,7 +250,7 @@ The fallback never serves a request: the full parse in `setup()` fails on the sa
 |:---|:---|
 | `tools/list` (MCP protocol — what clients call) | **No** — disabled tools are skipped at registration |
 | `/.well-known/mcp.json` (Server Card) | **No** — the card carries no per-tool entries at all, so a discovery agent reading it cannot see a disabled tool |
-| `/` (HTML landing page) | **Yes**, in a 4th muted bucket after `read \| write \| destructive` — the only surface where a disabled tool is visible |
+| `/` (HTML landing page) | **Yes**, labelled "Turned off" in its registered position — the only surface where a disabled tool is visible |
 
 The wrapper preserves all original definition fields (handler, schemas, auth scopes, error contracts) — when re-enabled, the tool already conforms to every lint rule.
 
@@ -754,7 +754,7 @@ export const fetchArticles = tool('fetch_articles', {
 
 **Baseline codes** (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`) bubble freely and don't need declaring. Wire-level behavior is identical when the contract is omitted, but you lose the type-checked `ctx.fail`, the `tools/list` advertisement, and conformance lint coverage — declare a contract whenever the tool has a domain-specific failure mode.
 
-`ctx.fail` accepts an optional 4th `options` argument, the error factories' own: `cause` for ES2022 chaining (`throw ctx.fail('upstream_error', 'Upstream returned 500', { url }, { cause: e })`) and `literals` (above).
+`ctx.fail` accepts an optional 4th `options` argument, the error factories' own: `cause` for ES2022 chaining (`throw ctx.fail('upstream_error', 'Upstream returned 500', { status: 500 }, { cause: e })`) and `literals` (above).
 
 #### Service-layer throws
 

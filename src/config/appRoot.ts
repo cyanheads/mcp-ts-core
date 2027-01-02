@@ -21,6 +21,8 @@ export type PackageManifest = {
   version?: string;
   description?: string;
   keywords?: string[];
+  /** The first web URL in the npm `funding` field. */
+  fundingUrl?: string;
 };
 
 /** A resolved application root: the manifest and the directory holding it. */
@@ -54,7 +56,19 @@ function readManifest(dir: string): PackageManifest | undefined {
   if (Array.isArray(parsed.keywords)) {
     manifest.keywords = parsed.keywords.filter((k): k is string => typeof k === 'string');
   }
+  const fundingUrl = firstFundingUrl(parsed.funding);
+  if (fundingUrl) manifest.fundingUrl = fundingUrl;
   return manifest;
+}
+
+/** npm's `funding` is a URL, an object with a `url`, or an array of either. */
+function firstFundingUrl(funding: unknown): string | undefined {
+  const entries: unknown[] = Array.isArray(funding) ? funding : [funding];
+  return entries
+    .map((entry) =>
+      typeof entry === 'object' && entry !== null && 'url' in entry ? entry.url : entry,
+    )
+    .find((url): url is string => typeof url === 'string' && /^https?:\/\//i.test(url));
 }
 
 /** Walks up from `startDir` and returns the first directory holding a readable `package.json`. */

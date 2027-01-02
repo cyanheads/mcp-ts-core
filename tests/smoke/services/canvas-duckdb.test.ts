@@ -4286,12 +4286,17 @@ describe('canvas · export of wide rows', () => {
     });
     wideCanvas = new DataCanvas(
       wideProvider,
-      new CanvasRegistry(wideProvider, {
-        ttlMs: 60_000,
-        absoluteCapMs: 600_000,
-        maxCanvasesPerTenant: 10,
-        sweeperIntervalMs: 0,
-      }),
+      new CanvasRegistry(
+        wideProvider,
+        {
+          ttlMs: 60_000,
+          absoluteCapMs: 600_000,
+          maxCanvasesPerTenant: 10,
+          sweeperIntervalMs: 0,
+        },
+        // Stopped, so staging a large table on a busy machine can't expire its canvas.
+        () => 0,
+      ),
     );
     wide = await wideCanvas.acquire(undefined, ctx);
     for (const { table, rows, width } of Object.values(FIXTURES)) {

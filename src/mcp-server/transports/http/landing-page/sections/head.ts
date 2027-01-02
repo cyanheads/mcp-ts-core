@@ -1,14 +1,17 @@
 /**
  * @fileoverview `<head>` metadata renderer — title, description, Open Graph
- * tags, theme color, JSON-LD structured data, favicon (when a data URI logo
- * is available), canonical link, framework generator meta (when attribution
- * is on), and the `mcp-endpoint` / server-card alternate links.
+ * tags and preview image, theme color, JSON-LD structured data, favicon (a data
+ * URI logo, else the server's initial on its accent color), canonical link,
+ * framework generator meta (when attribution is on), and the `mcp-endpoint` /
+ * server-card alternate links.
  *
  * @module src/mcp-server/transports/http/landing-page/sections/head
  */
 
 import type { ServerManifest } from '@/core/serverManifest.js';
 import { html, type SafeHtml, unsafeRaw } from '@/utils/formatting/html.js';
+
+import { unscopedName } from '../text.js';
 
 /**
  * Open Graph locale tag. The landing page body is English-only (the surrounding
@@ -21,17 +24,14 @@ export function renderHead(manifest: ServerManifest, pageUrl: string): SafeHtml 
   const { server, landing, framework } = manifest;
   const title = `${server.name} · MCP server`;
   const description = landing.tagline ?? server.description ?? `MCP server: ${server.name}`;
-  const ogImage = landing.logo?.startsWith('http')
-    ? html`<meta property="og:image" content="${landing.logo}" />`
-    : html``;
-  const favicon =
-    landing.logo && isImageDataUri(landing.logo)
-      ? html`<link rel="icon" href="${landing.logo}" />`
-      : html``;
+  const previewImage = renderPreviewImage(manifest);
+  const icon = isImageDataUri(landing.logo)
+    ? landing.logo
+    : monogramIcon(server.name, landing.theme.accent);
   const themeColor = html`<meta name="theme-color" content="${landing.theme.accent}" />`;
   // Framework footprint marker (mirrors WordPress/Hugo/Jekyll/Gatsby's
   // generator convention). Gated on landing.attribution so operators who
-  // opt out of the visible "Built on …" badge also opt out of the
+  // opt out of the visible footer credit also opt out of the
   // machine-readable footprint.
   const generator = landing.attribution
     ? html`<meta name="generator" content="${framework.name} ${framework.version}" />`
@@ -61,15 +61,41 @@ export function renderHead(manifest: ServerManifest, pageUrl: string): SafeHtml 
     <meta property="og:site_name" content="${server.name}" />
     <meta property="og:locale" content="${OG_LOCALE}" />
     <meta property="og:url" content="${pageUrl}" />
-    ${ogImage}
-    <meta name="twitter:card" content="summary" />
+    ${previewImage}
     <meta name="twitter:title" content="${title}" />
     <meta name="twitter:description" content="${description}" />
-    ${favicon}
+    <link rel="icon" href="${icon}" />
     <link rel="mcp-endpoint" href="${manifest.transport.endpointPath}" />
     <link rel="alternate" type="application/json" href="/.well-known/mcp.json" title="MCP Server Card" />
     <script type="application/ld+json">${unsafeRaw(escapeLdJson(jsonLd))}</script>
   `;
+}
+
+/**
+ * The image a shared link previews with: a remote logo, else the card GitHub
+ * draws for the repository. Only the apps that build previews fetch it, never
+ * the page. Previews are cached by URL, and GitHub takes any value in the first
+ * path segment, so the version there refreshes the card with each release.
+ */
+function renderPreviewImage({ landing, server }: ServerManifest): SafeHtml {
+  if (landing.logo?.startsWith('http')) {
+    return html`<meta property="og:image" content="${landing.logo}" />
+    <meta name="twitter:card" content="summary" />`;
+  }
+  if (!landing.repoRoot) return html`<meta name="twitter:card" content="summary" />`;
+  const { owner, repo } = landing.repoRoot;
+  return html`<meta property="og:image" content="https://opengraph.githubassets.com/${encodeURIComponent(server.version)}/${owner}/${repo}" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="600" />
+    <meta property="og:image:alt" content="${owner}/${repo} on GitHub" />
+    <meta name="twitter:card" content="summary_large_image" />`;
+}
+
+/** An SVG data URI of the server's initial on its accent color, so its browser tab is recognizable. */
+function monogramIcon(serverName: string, accent: string): string {
+  const initial = /[a-z0-9]/i.exec(unscopedName(serverName))?.[0]?.toUpperCase() ?? '';
+  const svg = html`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="${accent}"/><text x="16" y="23" font-family="system-ui,sans-serif" font-size="20" font-weight="700" text-anchor="middle" fill="#fff">${initial}</text></svg>`;
+  return `data:image/svg+xml,${encodeURIComponent(svg.value)}`;
 }
 
 function isImageDataUri(value: string | undefined): boolean {

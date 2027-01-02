@@ -14,6 +14,7 @@ import type {
   MirrorStore,
   RunSyncOptions,
   SyncGenerator,
+  SyncMode,
   SyncResult,
   SyncState,
 } from '../types.js';
@@ -78,8 +79,36 @@ interface RunWrites {
  * timer renews it between pages. A run whose lease was taken over aborts its
  * generator, writes nothing more, and rejects `Conflict`
  * (`data.reason: 'sync_lease_lost'`). The lease is released when the run settles.
+ *
+ * With a store that provides `truncateWal`, a completed run then empties the
+ * write-ahead log (#1005), after the lease release, which writes to it too. A
+ * connection still using the store, or a checkpoint that fails, is logged and
+ * leaves the run completed.
  */
 export async function runSync(
+  store: MirrorStore,
+  sync: SyncGenerator,
+  ctx: RunnerContext,
+  options: RunSyncOptions,
+): Promise<SyncResult> {
+  const result = await runLeased(store, sync, ctx, options);
+  await emptyWal(store, ctx.log, options.mode);
+  return result;
+}
+
+/** Empties the store's write-ahead log where it has one; the run has completed whatever comes of it. */
+async function emptyWal(store: MirrorStore, log: MirrorLogger, mode: SyncMode): Promise<void> {
+  try {
+    if ((await store.truncateWal?.()) === false) {
+      log.info?.('Mirror WAL left in place: another connection is using the store', { mode });
+    }
+  } catch (err) {
+    log.warning?.('Mirror WAL checkpoint failed', { mode, error: messageOf(err) });
+  }
+}
+
+/** One run, under the store's sync lease where it provides one. */
+async function runLeased(
   store: MirrorStore,
   sync: SyncGenerator,
   ctx: RunnerContext,

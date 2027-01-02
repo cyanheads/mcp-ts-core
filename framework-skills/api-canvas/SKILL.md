@@ -4,7 +4,7 @@ description: >
   DataCanvas primitive reference — a Tier 3 SQL/analytical workspace for tabular MCP servers, backed by DuckDB. Use when registering tables from upstream APIs, running ad-hoc SQL across them, and exporting results. Covers the acquire → register → query → export flow, per-table TTL, the token-sharing pattern for multi-agent collaboration, env config, and Cloudflare Workers fail-closed behavior.
 metadata:
   author: cyanheads
-  version: "2.20"
+  version: "2.21"
   audience: external
   type: reference
 ---
@@ -392,7 +392,7 @@ Rows are returned via DuckDB's `getRowObjectsJson()` for JSON-safe serialization
 | `UNION` | `{ tag, value }` |
 | `NULL` | `null` |
 
-The coarse `type` tag `describe()` reports does not predict this form: a `BIGINT` column's values are strings, and a `UINTEGER` column, tagged `BIGINT`, returns numbers. Read a column's `engineType` against this table.
+The coarse `type` tag `describe()` reports does not predict this form: a `BIGINT` column's values are strings, and a `UINTEGER` column, tagged `BIGINT`, returns numbers. Read a column's `engineType` against this table. Note also that DuckDB 2's `BIGNUM` (`VARINT`) is exact for comparisons, ordering, `+`, `-`, and `SUM`, but silently coerces to `DOUBLE` on `*`, `/`, `//`, and `%` (losing precision past 2^53); steer callers needing an exact `*`, `//`, or `%` on up to 38-digit integers to `TRY_CAST(... AS HUGEINT)`, where only `/` still returns a `DOUBLE`.
 
 If your tool surfaces row data via `structuredContent`, the JSON-safe shape flows through unchanged.
 
