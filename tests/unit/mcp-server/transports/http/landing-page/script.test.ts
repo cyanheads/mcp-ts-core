@@ -35,6 +35,7 @@ const TOOLS = [
 
 /** The members of each element the script and these tests touch. */
 interface PageElement {
+  focus: () => void;
   hidden: boolean;
   id: string;
   textContent: string;
@@ -49,18 +50,28 @@ interface Row extends PageElement {
 /** Loads the page at `hash` and runs its script with the browser objects it reaches for. */
 function load({
   hash = '',
+  tools = TOOLS,
   writeText = vi.fn(async (_text: string) => {}),
 }: {
   hash?: string;
+  tools?: ManifestTool[];
   writeText?: (text: string) => Promise<void>;
 } = {}) {
   const page = renderLandingPage(
-    { ...defaultServerManifest, definitions: { tools: TOOLS, resources: [], prompts: [] } },
+    { ...defaultServerManifest, definitions: { tools, resources: [], prompts: [] } },
     'https://example.com',
   );
   const { document, Event } = parseHTML(page);
   const rows = [...document.querySelectorAll('[data-tool]')] as unknown as Row[];
   for (const row of rows) row.scrollIntoView = vi.fn();
+  // linkedom has no `checked`. Checking one option of a radio group turns the others off.
+  const filters = [...document.querySelectorAll('[name=access]')];
+  const check = (chosen: unknown) => {
+    for (const filter of filters) filter.toggleAttribute('checked', filter === chosen);
+  };
+  for (const filter of filters) {
+    Object.defineProperty(filter, 'checked', { set: () => check(filter) });
+  }
 
   const location = { hash, pathname: '/', search: '' };
   const history = {
@@ -89,6 +100,8 @@ function load({
     (target as EventTarget).dispatchEvent(
       Object.assign(new Event(type, { bubbles: true, cancelable: true }), init) as never,
     );
+  /** What a browser fires when it shows the page, on load or on Back. */
+  const show = () => windowListeners.get('pageshow')?.();
   return {
     document,
     fire,
@@ -96,16 +109,15 @@ function load({
     location,
     rows,
     selection,
+    show,
     navigate: (to: string) => {
       location.hash = to;
       windowListeners.get('hashchange')?.();
     },
     /** What a browser does to the filter on Back: checks the option left on, fires no `change`, shows the page. */
     restoreFilter: (access: string) => {
-      for (const option of document.querySelectorAll('[name=access]')) {
-        option.toggleAttribute('checked', option.getAttribute('value') === access);
-      }
-      windowListeners.get('pageshow')?.();
+      check(document.querySelector(`[name=access][value=${access}]`));
+      show();
     },
     search: (query: string) => {
       const input = document.querySelector('[data-search]') as unknown as PageElement;
@@ -157,6 +169,29 @@ describe('search', () => {
     page.restoreFilter('all');
     expect(page.shown()).toHaveLength(TOOLS.length);
   });
+
+  test('runs on a page too small for a search box or filter, and on one with no tools', () => {
+    const small = load({ tools: [makeTool('only')] });
+    expect(small.document.querySelector('[data-search], [name=access]')).toBeNull();
+    small.show();
+    small.navigate('#tool-only');
+    expect(small.shown()).toEqual(['tool-only']);
+    expect(small.rows[0]?.open).toBe(true);
+
+    expect(() => load({ tools: [] }).show()).not.toThrow();
+  });
+
+  test('focuses the search box on "/", except while typing in it', () => {
+    const page = load();
+    const input = page.document.querySelector('[data-search]') as unknown as PageElement;
+    input.focus = vi.fn();
+
+    // `dispatchEvent` returns false for a key the page took.
+    expect(page.fire(input, 'keydown', { key: '/' })).toBe(true);
+    expect(input.focus).not.toHaveBeenCalled();
+    expect(page.fire(page.rows[0], 'keydown', { key: '/' })).toBe(false);
+    expect(input.focus).toHaveBeenCalledOnce();
+  });
 });
 
 describe('links to a tool', () => {
@@ -183,6 +218,14 @@ describe('links to a tool', () => {
     expect(input.value).toBe('');
   });
 
+  test('takes the filter off for the tool it names, so showing the page again keeps it in view', () => {
+    const page = load();
+    page.restoreFilter('write');
+    page.navigate('#tool-wx_drop');
+    page.show();
+    expect(page.shown()).toHaveLength(TOOLS.length);
+  });
+
   test('keeps the address on the open tool and clears it on close', () => {
     const page = load();
     const row = page.rows[0] as Row;
@@ -190,6 +233,12 @@ describe('links to a tool', () => {
 
     row.open = true;
     page.fire(row, 'toggle');
+    expect(page.location.hash).toBe('#tool-wx_forecast');
+
+    // Closing some other tool leaves the address alone.
+    const other = page.rows[1] as Row;
+    other.getBoundingClientRect = () => ({ top: 200 });
+    page.fire(other, 'toggle');
     expect(page.location.hash).toBe('#tool-wx_forecast');
 
     row.open = false;

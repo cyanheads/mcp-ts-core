@@ -226,6 +226,9 @@ describe('isSensitiveKey', () => {
     'EISSN',
     'print_issn',
     'printissn',
+    'onlineissn',
+    'electronicissn',
+    'journalissns',
     'peer_review_issn',
   ])('leaves %s unredacted', (key) => {
     expect(isSensitiveKey(key)).toBe(false);

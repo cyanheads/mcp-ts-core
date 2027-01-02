@@ -2090,6 +2090,8 @@ describe('createToolHandler', () => {
         near: z.string().nullish().describe('Near.'),
         // Zod's parser flags a preprocess optional, yet leaving the field out fails.
         zip: z.preprocess((value) => value, z.string()).describe('ZIP.'),
+        // Leaving this one out passes, yet `tools/list` advertises it as required.
+        unit: z.string().catch('km').describe('Unit.'),
       });
 
       const nearby = tool('objects_by_type', {
@@ -2116,7 +2118,7 @@ describe('createToolHandler', () => {
       });
 
       const PLACE =
-        'location accepts: country, zip, city (optional), radiusKm (optional), near (optional).';
+        'location accepts: country, zip, unit, city (optional), radiusKm (optional), near (optional).';
 
       it('names the fields, required ones first and the rest marked optional', async () => {
         const result = await reject(nearby, { location: 'Chicago, IL' });
