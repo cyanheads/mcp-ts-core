@@ -67,15 +67,20 @@ export function buildClients(manifest: ServerManifest, endpoint: string): Connec
   const authorization = `Bearer ${TOKEN_PLACEHOLDER}`;
   const headers = needsToken && { headers: { Authorization: authorization } };
   const headerFlag = needsToken ? ` --header "Authorization: ${authorization}"` : '';
-  const inTerminal = needsToken
-    ? html`Put your token in place of <code>${TOKEN_PLACEHOLDER}</code>, then run in a terminal`
-    : html`Run in a terminal`;
   const { npmPackage, envExample, connectSnippets } = manifest.landing;
+  const placeToken = html`Put your token in place of <code>${TOKEN_PLACEHOLDER}</code>`;
+  /** Where a command goes, after `tokenStep` if it has the `standIn` that step names. An override may not. */
+  const inTerminal = (id: ConnectSnippetTab, standIn: string, tokenStep: SafeHtml): SafeHtml => {
+    const override = connectSnippets[id];
+    return needsToken && (!override || override.includes(standIn))
+      ? html`${tokenStep}, then run in a terminal`
+      : html`Run in a terminal`;
+  };
 
   const derived: Record<ConnectSnippetTab, Snippet> = {
     claude: {
       label: 'Claude Code',
-      how: inTerminal,
+      how: inTerminal('claude', TOKEN_PLACEHOLDER, placeToken),
       code: `claude mcp add --transport http ${name} ${url}${headerFlag}`,
     },
     'claude-app': {
@@ -88,9 +93,11 @@ export function buildClients(manifest: ServerManifest, endpoint: string): Connec
     },
     codex: {
       label: 'Codex',
-      how: needsToken
-        ? html`Put your token in the <code>${CODEX_TOKEN_VAR}</code> environment variable, then run in a terminal`
-        : inTerminal,
+      how: inTerminal(
+        'codex',
+        CODEX_TOKEN_VAR,
+        html`Put your token in the <code>${CODEX_TOKEN_VAR}</code> environment variable`,
+      ),
       code: `codex mcp add ${name} --url ${url}${needsToken ? ` --bearer-token-env-var ${CODEX_TOKEN_VAR}` : ''}`,
     },
     vscode: {
@@ -103,7 +110,7 @@ export function buildClients(manifest: ServerManifest, endpoint: string): Connec
     },
     antigravity: {
       label: 'Antigravity',
-      how: html`${inTerminal}. The Antigravity app and IDE read the same config`,
+      how: html`${inTerminal('antigravity', TOKEN_PLACEHOLDER, placeToken)}. The Antigravity app and IDE read the same config`,
       // Its CLI rejects a flag placed after the name.
       code: `agy mcp add${headerFlag} ${name} ${url}`,
     },

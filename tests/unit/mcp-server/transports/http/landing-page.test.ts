@@ -326,9 +326,27 @@ describe('renderLandingPage — header', () => {
       '4 tools: 1 read-only, 1 that writes, 1 that can delete or overwrite, 1 with no declared access. No account needed.',
     ],
     [
+      'several of a kind',
+      [
+        makeTool('a', { annotations: { readOnlyHint: false } }),
+        makeTool('b', { annotations: { readOnlyHint: false } }),
+        makeTool('c', { disabled: { reason: 'Off.' } }),
+        makeTool('d', { disabled: { reason: 'Off.' } }),
+      ],
+      '2 tools: 2 that write. 2 more are turned off here. No account needed.',
+    ],
+    [
       'only disabled tools',
       [makeTool('a', { disabled: { reason: 'Off.' } })],
       '1 tool is turned off here. No account needed.',
+    ],
+    [
+      'several disabled tools and no other',
+      [
+        makeTool('a', { disabled: { reason: 'Off.' } }),
+        makeTool('b', { disabled: { reason: 'Off.' } }),
+      ],
+      '2 tools are turned off here. No account needed.',
     ],
   ])('sums up %s', (_label, tools, expected) => {
     expect(summaryOf(manifestWith({ definitions: { tools } }))).toBe(expected);
@@ -341,6 +359,9 @@ describe('renderLandingPage — header', () => {
     expect(summaryOf(oauth)).toBe('Your client will ask you to sign in at auth.example.com.');
     expect(renderDocument(oauth).querySelector('.summary a')?.getAttribute('href')).toBe(
       'https://auth.example.com/realms/main',
+    );
+    expect(summaryOf(manifestWith({ auth: { mode: 'oauth' } }))).toBe(
+      'Your client will ask you to sign in.',
     );
     expect(summaryOf(manifestWith({ auth: { mode: 'jwt' } }))).toBe('You need a bearer token.');
   });
@@ -540,6 +561,7 @@ describe('renderLandingPage — connect panel', () => {
   test('derives each client command and config from the endpoint', () => {
     const document = renderDocument(published);
     const url = 'https://example.com/mcp';
+    expect(document.getElementById('endpoint')?.textContent).toBe(url);
     expect(snippetOf(document, 'claude')).toBe(
       `claude mcp add --transport http test-mcp-server ${url}`,
     );
@@ -643,6 +665,7 @@ describe('renderLandingPage — connect panel', () => {
     ['My Catalog', 'My-Catalog'],
     ['@acme/io.acme.catalog', 'io-acme-catalog'],
     [`Ada's "best" $(id)`, 'Ada-s-best-id'],
+    ['天気', 'mcp-server'],
   ])('lists a server named %s under letters, digits, hyphens, and underscores', (name, alias) => {
     const document = renderDocument(
       manifestWith({ server: { ...defaultServerManifest.server, name } }),
@@ -678,6 +701,46 @@ describe('renderLandingPage — connect panel', () => {
     // An unset tab still derives its own.
     expect(snippetOf(document, 'codex')).toContain('codex mcp add test-mcp-server');
   });
+
+  test.each([
+    {
+      id: 'claude',
+      standIn: 'YOUR_TOKEN',
+      sentence: 'Put your token in place of YOUR_TOKEN, then run in a terminal',
+      after: '',
+    },
+    {
+      id: 'codex',
+      standIn: 'MCP_BEARER_TOKEN',
+      sentence:
+        'Put your token in the MCP_BEARER_TOKEN environment variable, then run in a terminal',
+      after: '',
+    },
+    {
+      id: 'antigravity',
+      standIn: 'YOUR_TOKEN',
+      sentence: 'Put your token in place of YOUR_TOKEN, then run in a terminal',
+      after: '. The Antigravity app and IDE read the same config',
+    },
+  ] as const)(
+    'says where the token goes in the $id command, unless an override leaves $standIn out',
+    ({ id, standIn, sentence, after }) => {
+      const howWith = (override?: string, mode: 'jwt' | 'none' = 'jwt') =>
+        howOf(
+          renderDocument(
+            manifestWith({
+              auth: { mode },
+              landing: { connectSnippets: override ? { [id]: override } : {} },
+            }),
+          ),
+          id,
+        );
+      expect(howWith()).toBe(`${sentence}${after}`);
+      expect(howWith(`custom --token ${standIn}`)).toBe(`${sentence}${after}`);
+      expect(howWith('custom --token $DEMO_KEY')).toBe(`Run in a terminal${after}`);
+      expect(howWith(undefined, 'none')).toBe(`Run in a terminal${after}`);
+    },
+  );
 
   test('curl sends a legacy initialize handshake, never the modern per-request revision', () => {
     // What the real manifest advertises: the modern revision leads the ladder
@@ -802,6 +865,15 @@ describe('renderLandingPage — tools', () => {
       'MCP App',
       'Needs scope tool:t:read, tool:t:write',
     ]);
+  });
+
+  test('says nothing of repeating a read, or of the undeclared access of a disabled tool', () => {
+    const factsOf = (tool: ManifestTool) =>
+      [...rowOf(tool).querySelectorAll('.facts > span')].map(textOf);
+    expect(
+      factsOf(makeTool('t', { annotations: { readOnlyHint: true, idempotentHint: true } })),
+    ).toEqual(['Read-only']);
+    expect(factsOf(makeTool('t', { disabled: { reason: 'Off.' } }))).toEqual(['Turned off']);
   });
 
   test('explains a disabled tool and how to turn it on, without an example call', () => {
@@ -1087,6 +1159,25 @@ describe('renderLandingPage — gated page', () => {
       "The tools aren't listed here. Connect a client to see them.",
     );
     expect(document.toString()).not.toMatch(/hidden_(tool|resource|prompt)|vendor\/hidden/);
+  });
+
+  test('shows the snippets and env values the operator set', () => {
+    const document = renderDocument(
+      manifestWith({
+        landing: {
+          connectSnippets: { claude: 'claude mcp add custom' },
+          envExample: [{ key: 'API_KEY', value: 'your-api-key' }],
+          npmPackage: { name: '@acme/x', url: 'https://www.npmjs.com/package/@acme/x' },
+        },
+      }),
+      { degraded: true },
+    );
+    expect(document.getElementById('connect-snippet-claude')?.textContent).toBe(
+      'claude mcp add custom',
+    );
+    expect(document.getElementById('connect-snippet-stdio')?.textContent).toContain(
+      '"API_KEY": "your-api-key"',
+    );
   });
 });
 
