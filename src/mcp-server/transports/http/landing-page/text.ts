@@ -11,13 +11,16 @@ import { type HtmlInterpolation, html, type SafeHtml } from '@/utils/formatting/
 
 const segmenter = new Intl.Segmenter('en', { granularity: 'sentence' });
 
-/** Abbreviations the segmenter reads as a sentence end when a capital or digit follows. */
-const ABBREVIATION_END = /(?:^|[\s("'])(?:e\.g|i\.e|cf|vs|approx|No|U\.S)\.$/;
+/**
+ * What the segmenter reads as a sentence end when a capital or digit follows: a
+ * common abbreviation, or the number that opens a list item (`1. Search`).
+ */
+const FALSE_END = /(?:^|[\s("'])(?:e\.g|i\.e|cf|vs|approx|No|U\.S)\.$|^\d+\.$/;
 
 /**
  * Splits a description into its sentences, one per entry; an author's line
- * break always ends one. A boundary inside a `code span` or after a common
- * abbreviation is not taken.
+ * break always ends one. A boundary inside a `code span`, after a common
+ * abbreviation, or after a list number is not taken.
  */
 export function splitSentences(text: string): string[] {
   const sentences: string[] = [];
@@ -27,7 +30,7 @@ export function splitSentences(text: string): string[] {
       open += segment;
       const sentence = open.trim();
       const insideCode = (sentence.match(/`/g)?.length ?? 0) % 2 === 1;
-      if (sentence === '' || insideCode || ABBREVIATION_END.test(sentence)) continue;
+      if (sentence === '' || insideCode || FALSE_END.test(sentence)) continue;
       sentences.push(sentence);
       open = '';
     }

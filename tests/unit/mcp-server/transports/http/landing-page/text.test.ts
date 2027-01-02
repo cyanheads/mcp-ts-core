@@ -31,6 +31,11 @@ describe('splitSentences', () => {
       ['Use `a. B` to join.', 'Then stop.'],
     ],
     ['author line breaks', 'Heading\n- first\n\n- second', ['Heading', '- first', '- second']],
+    [
+      'a numbered list',
+      'Steps:\n1. Search first. Then stop.\n12. Fetch each of the 10. Done.',
+      ['Steps:', '1. Search first.', 'Then stop.', '12. Fetch each of the 10.', 'Done.'],
+    ],
     ['a decimal and a version', 'Needs 0.05 or v1.2 here.', ['Needs 0.05 or v1.2 here.']],
     ['an unclosed backtick', 'Broken `span. Next one.', ['Broken `span. Next one.']],
     ['nothing', '', []],
