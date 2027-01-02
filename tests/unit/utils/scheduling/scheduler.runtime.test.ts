@@ -61,7 +61,7 @@ describe('schedulerService (missing node-cron peer)', () => {
     const err = caught as McpErrorType;
     expect(err.message).toMatch(/node-cron/);
     expect(err.message).toMatch(/peer dependency/);
-    expect(err.message).toMatch(/\^4\.2\.1/);
+    expect(err.message).toMatch(/not installed/);
     expect(err.code).toBe(JsonRpcErrorCode.ConfigurationError);
     expect(err.cause).toBeInstanceOf(Error);
     expect(err.data).toBeUndefined();

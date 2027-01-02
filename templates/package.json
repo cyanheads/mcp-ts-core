@@ -72,8 +72,8 @@
     "@vitest/coverage-istanbul": "^5.1.2",
     "depcheck": "^1.4.7",
     "fast-check": "^5.0.1",
-    "ignore": "^7.0.18",
-    "tsc-alias": "^1.9.12",
+    "ignore": "^7.0.19",
+    "tsc-alias": "^1.9.13",
     "typescript": "^7.1.2",
     "vitest": "^5.1.2"
   }
